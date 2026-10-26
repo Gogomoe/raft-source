@@ -1,5 +1,6 @@
 /** Pause and resume this raftdev environment without reseeding or deleting data. */
 import { spawnSync } from "node:child_process";
+import { createECDH } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync, chmodSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -11,6 +12,7 @@ const name = basename(root);
 const session = `slock-${name}`;
 const stateDir = join(root, ".slockdev", name);
 const stateFile = join(stateDir, "persistent-session.json");
+const vapidFile = join(stateDir, "vapid-keys.json");
 const computerHome = join(homedir(), ".raft-computer-obsidian");
 const computer = join(computerHome, "bin", "raft-computer");
 const serverPort = 13072;
@@ -20,6 +22,8 @@ const optionalContainers = [`slock-dev-${name}-risingwave`, `slock-dev-${name}-o
 
 type Window = { name: string; command: string; cwd: string };
 type SavedSession = { version: 1; name: string; windows: Window[] };
+type VapidKeys = { publicKey: string; privateKey: string };
+const vapidSubject = "mailto:contact@raft.build";
 
 function run(command: string, args: string[], options: { check?: boolean; capture?: boolean; env?: NodeJS.ProcessEnv } = {}) {
   const result = spawnSync(command, args, {
@@ -106,6 +110,43 @@ function loadSession(): Window[] {
   return data.windows;
 }
 
+function ensureVapidKeys(): VapidKeys {
+  if (existsSync(vapidFile)) {
+    const keys = JSON.parse(readFileSync(vapidFile, "utf8")) as VapidKeys;
+    if (!/^[A-Za-z0-9_-]{87}$/.test(keys.publicKey) || !/^[A-Za-z0-9_-]{43}$/.test(keys.privateKey)) {
+      throw new Error(`Invalid VAPID keypair in ${vapidFile}`);
+    }
+    return keys;
+  }
+  const ecdh = createECDH("prime256v1");
+  ecdh.generateKeys();
+  const keys: VapidKeys = {
+    publicKey: ecdh.getPublicKey("base64url", "uncompressed"),
+    privateKey: ecdh.getPrivateKey("base64url"),
+  };
+  mkdirSync(stateDir, { recursive: true });
+  const fd = openSync(vapidFile, "wx", 0o600);
+  try { writeFileSync(fd, JSON.stringify(keys)); } finally { closeSync(fd); }
+  console.log(`Created local web push keys in ${vapidFile}`);
+  return keys;
+}
+
+function withVapidKeys(command: string, keys: VapidKeys): string {
+  const values = [
+    ["VAPID_PUBLIC_KEY", keys.publicKey],
+    ["VAPID_PRIVATE_KEY", keys.privateKey],
+    ["VAPID_SUBJECT", vapidSubject],
+  ] as const;
+  let updated = command;
+  for (const [key, value] of values) {
+    updated = updated.replace(new RegExp(`${key}=[^\\s'\"]+`, "g"), `${key}=${value}`);
+  }
+  const missing = values.filter(([key]) => !updated.includes(`${key}=`));
+  return missing.length
+    ? `${missing.map(([key, value]) => `${key}=${value}`).join(" ")} ${updated}`
+    : updated;
+}
+
 function portOpen(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = connect({ host: "127.0.0.1", port });
@@ -133,7 +174,15 @@ function computerCommand(verb: "start" | "stop" | "status"): void {
 
 async function start(): Promise<void> {
   await ensureDocker();
+  const vapidKeys = ensureVapidKeys();
   if (hasSession()) {
+    const runningCommand = run("tmux", ["display-message", "-p", "-t", `${session}:server`, "#{pane_start_command}"], { capture: true }).stdout;
+    if (!runningCommand.includes(`VAPID_PUBLIC_KEY=${vapidKeys.publicKey}`)) {
+      console.log("Restarting the local stack to apply web push keys...");
+      await stop();
+      await start();
+      return;
+    }
     saveSession();
     await waitForPort(serverPort);
     await waitForPort(webPort);
@@ -143,7 +192,13 @@ async function start(): Promise<void> {
   }
   if (!existsSync(stateFile)) {
     if (requiredContainers.some(containerExists)) throw new Error("Existing containers have data but no saved session; refusing to reseed them");
-    run(join(root, "raftdev"), ["start"], { env: { ...process.env, RAFTDEV_COMPUTER: "1", SLOCKDEV_IDLE_TTL_SECONDS: "0", SLOCKDEV_TUNNEL: "0" } });
+    run(join(root, "raftdev"), ["start"], { env: {
+      ...process.env,
+      RAFTDEV_COMPUTER: "1", SLOCKDEV_IDLE_TTL_SECONDS: "0", SLOCKDEV_TUNNEL: "0",
+      VAPID_PUBLIC_KEY: vapidKeys.publicKey,
+      VAPID_PRIVATE_KEY: vapidKeys.privateKey,
+      VAPID_SUBJECT: vapidSubject,
+    } });
     saveSession();
   } else {
     const windows = loadSession();
@@ -165,7 +220,9 @@ async function start(): Promise<void> {
       const args = index === 0
         ? ["new-session", "-d", "-s", session]
         : ["new-window", "-t", session];
-      args.push("-n", window.name, "-c", window.cwd, decodeTmuxCommand(window.command));
+      const command = decodeTmuxCommand(window.command);
+      args.push("-n", window.name, "-c", window.cwd,
+        window.name === "server" ? withVapidKeys(command, vapidKeys) : command);
       run("tmux", args);
     }
   }

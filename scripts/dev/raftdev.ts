@@ -2935,6 +2935,11 @@ function cmdStart(args: string[]): void {
       "SLOCK_MCP_CREDENTIAL_KEY",
       "SLOCK_E2E_AUTO_VERIFY_EMAIL",
     ]) serverCmd += `${passthrough(v)} `;
+    // Local web push can be enabled by the developer's own VAPID keypair.
+    // Leave the normal default-off command unchanged when no keys are set.
+    for (const v of ["VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "VAPID_SUBJECT"]) {
+      if (process.env[v]) serverCmd += `${envAssign(v, process.env[v])} `;
+    }
     serverCmd += "pnpm --filter @botiverse/raft-server dev";
     return serverCmd;
   };

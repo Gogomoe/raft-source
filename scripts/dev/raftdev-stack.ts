@@ -147,6 +147,17 @@ function withVapidKeys(command: string, keys: VapidKeys): string {
     : updated;
 }
 
+function withComputerVersion(command: string): string {
+  if (!command.includes("pnpm --filter @botiverse/raft-daemon dev --")) return command;
+  const { version } = JSON.parse(readFileSync(join(root, "packages/computer/package.json"), "utf8"));
+  if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version)) {
+    throw new Error("Invalid workspace Computer version");
+  }
+  return command.includes("--computer-version ")
+    ? command.replace(/--computer-version (?:'[^']*'|"[^"]*"|[^\s;]+)/, `--computer-version ${version}`)
+    : command.replace(" --server-url ", ` --computer-version ${version} --server-url `);
+}
+
 function portOpen(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = connect({ host: "127.0.0.1", port });
@@ -182,6 +193,12 @@ async function start(): Promise<void> {
       await stop();
       await start();
       return;
+    }
+    const daemonCommand = run("tmux", ["display-message", "-p", "-t", `${session}:daemon`, "#{pane_start_command}"], { capture: true }).stdout.trimEnd();
+    const decodedDaemon = decodeTmuxCommand(daemonCommand);
+    const updatedDaemon = withComputerVersion(decodedDaemon);
+    if (updatedDaemon !== decodedDaemon) {
+      run("tmux", ["respawn-window", "-k", "-t", `${session}:daemon`, "-c", root, updatedDaemon]);
     }
     saveSession();
     await waitForPort(serverPort);
@@ -220,7 +237,7 @@ async function start(): Promise<void> {
       const args = index === 0
         ? ["new-session", "-d", "-s", session]
         : ["new-window", "-t", session];
-      const command = decodeTmuxCommand(window.command);
+      const command = withComputerVersion(decodeTmuxCommand(window.command));
       args.push("-n", window.name, "-c", window.cwd,
         window.name === "server" ? withVapidKeys(command, vapidKeys) : command);
       run("tmux", args);

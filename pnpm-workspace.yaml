@@ -131,6 +131,8 @@ overrides:
 # It also points the deb's .desktop Exec at /usr/bin/raft-desktop instead of
 # the quoted "/opt/Raft Desktop/raft-desktop": xdg-open's generic fallback cuts
 # a quoted Exec at the space, so raft:// links opened the browser.
+# This release mirror omits apps/desktop, which consumes the patch below.
+allowUnusedPatches: true
 patchedDependencies:
   app-builder-lib@26.18.0: patches/app-builder-lib@26.18.0.patch
 

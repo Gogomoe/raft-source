@@ -7,7 +7,7 @@ import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandContext, CommandRuntimeOptions } from "../../core/context";
 import { cliError } from "../../core/errors";
 import { writeText, adoptCliReplyText } from "../../core/renderer";
-import { isReminderDueItem, matchesReminderId, readLocalReminderState } from "./sealGuard";
+import { isReminderDueItem, matchesReminderId, parseReminderIdInput, readLocalReminderState } from "./sealGuard";
 
 interface AckOpts {
   id: string;
@@ -26,10 +26,6 @@ type AcknowledgedAppSource = {
 const REMINDER_INBOX_APP_ID = "system.reminder";
 const REMINDER_DUE_NOTIFICATION_CLASS = "due";
 
-function matchesReminderItem(itemId: string, query: string): boolean {
-  return itemId === query || itemId.startsWith(query);
-}
-
 function isExactAcknowledgement(
   ack: AcknowledgedAppSource,
   item: AgentInboxAppItem,
@@ -43,16 +39,49 @@ function isExactAcknowledgement(
     && ack.sourceRef.revision === item.sourceRef.revision;
 }
 
-function parseAckOptions(opts: AckOpts): { id: string; revision: string } {
-  const id = opts.id?.trim();
-  if (!id) {
-    throw cliError("INVALID_ARG", "--id is required");
+const FULL_REMINDER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/**
+ * A failed daemon ack as the agent reads it. The daemon says whether the
+ * reminder is still not acked and whether the same ack is safe to run again
+ * (its `suggested_next_action`); ACK_UNREACHABLE: it could not reach the Server.
+ */
+// refusal-ok: the local daemon's inbox API (its own codes item_not_found and
+// app_source_ack_unavailable), not the Raft Server; its sentence and step are shown as sent.
+function ackFailure(ack: { status: number; error?: string | null; errorCode?: string | null; suggestedNextAction?: string | null }): Error {
+  return cliError(
+    ack.errorCode === "app_source_ack_unavailable"
+      ? undefined
+      : ack.status >= 500 ? "SERVER_5XX" : undefined,
+    ack.error ?? `HTTP ${ack.status}`,
+    ack.suggestedNextAction ? { suggestedNextAction: ack.suggestedNextAction } : {},
+  );
+}
+
+/**
+ * `--id` as the Inbox prints it may carry the revision (`reminder:<id>:<rev>`);
+ * it stands in for `--revision`, and a different `--revision` is refused.
+ */
+function parseIdAndRevision(opts: { id?: string; revision?: string }): { id: string; revision?: string } {
+  const parsed = parseReminderIdInput(opts.id);
+  if (!parsed.id) throw cliError("INVALID_ARG", "--id is required");
+  const flagRevision = opts.revision?.trim() || undefined;
+  if (flagRevision && parsed.revision && flagRevision !== parsed.revision) {
+    throw cliError(
+      "INVALID_ARG",
+      `--id names revision ${parsed.revision} but --revision is ${flagRevision}; pass the revision once`,
+    );
   }
-  const revision = opts.revision?.trim();
+  const revision = flagRevision ?? parsed.revision;
+  return { id: parsed.id, ...(revision ? { revision } : {}) };
+}
+
+function parseAckOptions(opts: AckOpts): { id: string; revision: string } {
+  const { id, revision } = parseIdAndRevision(opts);
   if (!/^[1-9][0-9]*$/.test(revision ?? "")) {
     throw cliError("INVALID_ARG", "--revision must be a positive integer");
   }
-  return { id, revision };
+  return { id, revision: revision! };
 }
 
 function findReminderSeal(
@@ -72,7 +101,7 @@ function sealedReminderError(seal: AgentInboxSourceSeal): Error {
     ? "id-only"
     : `registered revision ${seal.sourceRef.revision}`;
   return cliError(
-    "ACK_FAILED",
+    undefined,
     `Reminder ${seal.sourceRef.id} is sealed (${identity}) by ${seal.owner} until ${seal.until}; run raft reminder unseal explicitly first`,
   );
 }
@@ -81,7 +110,7 @@ async function runReminderAck(ctx: CommandContext, opts: AckOpts): Promise<void>
     const { id, revision } = parseAckOptions(opts);
     const agentContext = ctx.loadAgentContext();
     if (agentContext.clientMode !== "managed-runner") {
-      throw cliError("ACK_FAILED", "Reminder Inbox acknowledgements are only available in managed runners");
+      throw cliError(undefined, "Reminder Inbox acknowledgements are only available in managed runners");
     }
 
     const client = ctx.createApiClient(agentContext);
@@ -89,7 +118,7 @@ async function runReminderAck(ctx: CommandContext, opts: AckOpts): Promise<void>
     const snapshot = await daemonApi.inbox.check();
     if (!snapshot.ok) {
       throw cliError(
-        snapshot.status >= 500 ? "SERVER_5XX" : "ACK_FAILED",
+        snapshot.status >= 500 ? "SERVER_5XX" : undefined,
         snapshot.error ?? `HTTP ${snapshot.status}`,
       );
     }
@@ -102,34 +131,60 @@ async function runReminderAck(ctx: CommandContext, opts: AckOpts): Promise<void>
     const reminderItems = items.filter((item): item is AgentInboxAppItem =>
       item.source === "app"
       && isReminderDueItem(item)
-      && (matchesReminderId(item.sourceRef.id, id) || matchesReminderItem(item.itemId, id)),
+      && matchesReminderId(item.sourceRef.id, id),
     );
     const reminderAcknowledgements = acknowledgedSources.filter((ack) =>
       ack.appId === REMINDER_INBOX_APP_ID
       && ack.notificationClass === REMINDER_DUE_NOTIFICATION_CLASS
       && ack.sourceRef.kind === "reminder"
       && ack.sourceRef.revision !== undefined
-      && (matchesReminderId(ack.sourceRef.id, id) || matchesReminderItem(ack.itemId, id)),
+      && matchesReminderId(ack.sourceRef.id, id),
     );
     const distinctReminderIds = new Set([
       ...reminderItems.map((item) => item.sourceRef.id),
       ...reminderAcknowledgements.map((ack) => ack.sourceRef.id),
     ]);
     if (distinctReminderIds.size > 1) {
-      throw cliError("ACK_FAILED", `Reminder prefix ${id} is ambiguous across active or acknowledged Reminder Inbox items`);
+      throw cliError(undefined, `Reminder prefix ${id} is ambiguous across active or acknowledged Reminder Inbox items`);
     }
 
     const exact = reminderItems.find((item) => item.sourceRef.revision === revision);
     if (!exact) {
       const acknowledged = reminderAcknowledgements.find((ack) => ack.sourceRef.revision === revision);
       if (acknowledged) {
+        // Acked here, perhaps only here (a daemon before reminder-server-ack@1):
+        // the daemon sends the Server the ack; its answer is the answer, and
+        // "already acknowledged" there is a success.
+        const forwarded = await daemonApi.inbox.ack({ itemId: acknowledged.itemId });
+        if (!forwarded.ok && !(forwarded.status === 404 && forwarded.errorCode === "item_not_found")) {
+          throw ackFailure(forwarded);
+        }
         writeText(ctx.io, adoptCliReplyText(`Reminder ${acknowledged.sourceRef.id} revision ${revision} was already acknowledged for this fired item.\n`));
         return;
       }
-      if (reminderItems.length > 0) {
-        throw cliError("ACK_FAILED", `No active reminder Inbox item matches ${id} revision ${revision}`);
+      if (distinctReminderIds.size === 0 && !FULL_REMINDER_ID.test(id)) {
+        throw cliError(
+          undefined,
+          `No reminder Inbox item on this Computer matches ${id} revision ${revision}, so the short id cannot be resolved`,
+          { suggestedNextAction: "Run the ack with the full reminder id from its ack: line in raft inbox check." },
+        );
       }
-      throw cliError("ACK_FAILED", `No active or acknowledged reminder Inbox item matches ${id} revision ${revision}`);
+      // Not held here (a lost store, another machine): ack the exact source on
+      // the Server, by the full id.
+      const reminderId = distinctReminderIds.size === 1 ? [...distinctReminderIds][0]! : id;
+      const sourceRef = { kind: "reminder", id: reminderId, revision };
+      const forwarded = await daemonApi.inbox.ack({
+        itemId: `reminder:${reminderId}:${revision}`,
+        source: { appId: REMINDER_INBOX_APP_ID, notificationClass: REMINDER_DUE_NOTIFICATION_CLASS, sourceRef },
+      });
+      if (!forwarded.ok) {
+        if (forwarded.status === 404 && forwarded.errorCode === "item_not_found") {
+          throw cliError(undefined, `No active or acknowledged reminder Inbox item matches ${id} revision ${revision}`);
+        }
+        throw ackFailure(forwarded);
+      }
+      writeText(ctx.io, adoptCliReplyText(`Reminder ${reminderId} revision ${revision} fired item acknowledged.\n`));
+      return;
     }
     const protectingSeal = findReminderSeal(seals, exact.sourceRef.id);
     if (protectingSeal) throw sealedReminderError(protectingSeal);
@@ -139,27 +194,24 @@ async function runReminderAck(ctx: CommandContext, opts: AckOpts): Promise<void>
       const refreshed = await daemonApi.inbox.check();
       if (!refreshed.ok) {
         throw cliError(
-          refreshed.status >= 500 ? "SERVER_5XX" : "ACK_FAILED",
+          refreshed.status >= 500 ? "SERVER_5XX" : undefined,
           refreshed.error ?? `HTTP ${refreshed.status}`,
         );
       }
       const refreshedAcknowledgements = (refreshed.data?.acknowledged_app_sources ?? []) as AcknowledgedAppSource[];
       if (!refreshedAcknowledgements.some((acknowledged) => isExactAcknowledgement(acknowledged, exact))) {
-        throw cliError("ACK_FAILED", `No durable acknowledgement was recorded for reminder ${exact.sourceRef.id} revision ${revision}`);
+        throw cliError(undefined, `No durable acknowledgement was recorded for reminder ${exact.sourceRef.id} revision ${revision}`);
       }
     } else if (!ack.ok) {
-      throw cliError(
-        ack.status >= 500 ? "SERVER_5XX" : "ACK_FAILED",
-        ack.error ?? `HTTP ${ack.status}`,
-      );
+      throw ackFailure(ack);
     }
 
     writeText(ctx.io, adoptCliReplyText(`Reminder ${exact.sourceRef.id} revision ${revision} fired item acknowledged.\n`));
 }
 
 const reminderAckOptions = [
-  { flags: "--id <id>", description: "Reminder id (full uuid or short prefix)" },
-  { flags: "--revision <revision>", description: "Exact reminder source revision to acknowledge" },
+  { flags: "--id <id>", description: "Reminder id (full uuid, short prefix, or reminder:<id> as raft inbox check prints it)" },
+  { flags: "--revision <revision>", description: "Exact reminder source revision to acknowledge (not needed when --id ends in :<rev>)" },
 ];
 
 export const reminderAckCommand = defineCommand(
@@ -196,13 +248,14 @@ interface SealOpts {
 }
 
 function validateSealSelector(opts: SealOpts): { id: string; revision?: string; allPending: boolean } {
-  const id = opts.id?.trim();
-  if (!id) throw cliError("INVALID_ARG", "--id is required");
   const allPending = opts.allPending === true;
-  const revision = opts.revision?.trim();
-  if (allPending && revision) {
+  if (allPending && opts.revision?.trim()) {
     throw cliError("INVALID_ARG", "Pass at most one of --revision or --all-pending");
   }
+  const parsed = parseIdAndRevision(opts);
+  // --all-pending covers every revision, so a pasted `reminder:<id>:<rev>` only names the reminder.
+  const id = parsed.id;
+  const revision = allPending ? undefined : parsed.revision;
   if (revision && !/^[1-9][0-9]*$/.test(revision)) {
     throw cliError("INVALID_ARG", "--revision must be a positive integer");
   }
@@ -234,8 +287,8 @@ export const reminderSealCommand = defineCommand(
     name: "seal",
     description: "Seal a local reminder id against destructive actions",
     options: [
-      { flags: "--id <id>", description: "Reminder id (full uuid or short prefix)" },
-      { flags: "--revision <revision>", description: "Exact evidence revision (optional)" },
+      { flags: "--id <id>", description: "Reminder id (full uuid, short prefix, or reminder:<id> as raft inbox check prints it)" },
+      { flags: "--revision <revision>", description: "Exact evidence revision (optional; or end --id in :<rev>)" },
       { flags: "--all-pending", description: "Seal every pending revision for this reminder" },
       { flags: "--owner <owner>", description: "Accountable seal owner, e.g. @Stone" },
       { flags: "--until <condition>", description: "Explicit unseal condition" },
@@ -296,8 +349,8 @@ export const reminderUnsealCommand = defineCommand(
     name: "unseal",
     description: "Remove a local reminder Inbox seal",
     options: [
-      { flags: "--id <id>", description: "Reminder id (full uuid or short prefix)" },
-      { flags: "--revision <revision>", description: "Exact evidence revision (optional)" },
+      { flags: "--id <id>", description: "Reminder id (full uuid, short prefix, or reminder:<id> as raft inbox check prints it)" },
+      { flags: "--revision <revision>", description: "Exact evidence revision (optional; or end --id in :<rev>)" },
       { flags: "--all-pending", description: "Unseal every pending revision for this reminder" },
     ],
   },

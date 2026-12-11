@@ -1,122 +1,181 @@
-import { useCallback, useMemo } from "react";
+import { useCallback } from "react";
 import { useIntl } from "react-intl";
 import { Bell, BellOff, Check, MessageSquareCheck, MessageSquareDot } from "lucide-react";
-import { ContextMenuPopup } from "@botiverse/raft-ui";
-import { useInboxStore } from "../../store/inboxStore";
+import {
+  ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuItemLabel, ContextMenuSeparator, ContextMenuShortcut,
+} from "@botiverse/raft-ui";
+import { FollowThreadIcon, OpenInNewWindowIcon, UnfollowThreadIcon } from "@botiverse/ricons";
+import {
+  canOpenActivityItemInNewWindow,
+  chatNewWindowShortcutMessageId,
+  tryOpenActivityItemInWindow,
+  useChatObjectWindowEnabled,
+} from "../../features/objectWindows";
+import { canToggleActivityMute } from "../../store/channelDomain";
+import { useChannelStore } from "../../store/channelStore";
+import { findStoredChannel } from "../../store/storedChannel";
 import type { InboxItem } from "../../store/inboxStore";
-import { useThreadStore } from "../../store/threadStore";
-import api from "../../api/client";
-import MenuItem from "../ui/MenuItem";
-import type { InboxContextMenuPosition } from "./inboxContextMenuPosition";
+import { inboxItemChannelId } from "../../store/inboxItem";
+import { useScopeMarkedUnread } from "../../store/markedUnreadStore";
+import { canToggleActivityRowRead, followActivityThread, toggleActivityMuteReporting, toggleActivityRowRead } from "./inboxRowActions";
+import type { ThreadInboxItem } from "./inboxRowActions";
+import { itemFilterChannelLabel } from "./inboxChannelFilter";
+import { loungeTitleNow } from "../agent/agentLounge";
+import { ANCHORED_MENU_CLASS, cancelUnmanagedPopoverDismiss, useAnchorHiddenCloseRef } from "../ui/useAnchorHiddenClose";
+import { useShortcutLayer } from "../../features/shortcuts/useShortcutLayer";
+import type { PopupAnchorTarget } from "../ui/popupAnchor";
+import { trackActivityAction } from "../../analytics/entries";
 
-function itemChannelId(item: InboxItem): string {
-  if (item.kind === "mention_action") return item.channelId;
-  return item.kind === "thread" ? item.threadChannelId : item.channelId;
+export interface InboxContextMenuState {
+  anchor: PopupAnchorTarget;
+  item: InboxItem;
 }
 
-export function InboxContextMenu({ ctxMenu, onClose }: { ctxMenu: InboxContextMenuPosition; onClose: () => void }) {
+export function InboxContextMenu({ ctxMenu, onClose, onDone, onUnfollow }: {
+  ctxMenu: InboxContextMenuState;
+  onClose: () => void;
+  /** The row's Mark as Done handler (with its Undo toast), so the menu, the row's button and the swipe do the same thing. */
+  onDone: (item: InboxItem) => void;
+  /** The swipe's Unfollow (with its Undo toast); `conversation` names where the thread is. */
+  onUnfollow: (item: ThreadInboxItem, conversation: string) => void;
+}) {
   const { formatMessage } = useIntl();
-  const markRead = useInboxStore((s) => s.markRead);
-  const markDone = useInboxStore((s) => s.markDone);
-  const refreshInbox = useInboxStore((s) => s.refreshInbox);
-  const markThreadUnfollowed = useInboxStore((s) => s.markThreadUnfollowed);
-  const markThreadRefollowed = useInboxStore((s) => s.markThreadRefollowed);
-  const followThread = useThreadStore((s) => s.followThread);
-  const unfollowThread = useThreadStore((s) => s.unfollowThread);
   const item = ctxMenu.item;
+  // A channel row "stops being followed" the way a thread row's Unfollow
+  // does: Activity mute. The design system puts it in every device's row
+  // menu, and among a phone's swipe buttons (raft-design #785).
+  // `channel` and `dm` rows: only a DM with an App bot can be muted (the
+  // server's `activityMuteSupported`), and a `mention_action` row is a
+  // direct mention, which a mute does not hold back. The state comes from
+  // the channel and DM lists the sidebar already loaded; an unjoined or
+  // unknown conversation gets no item rather than a guess.
+  const muteChannel = useChannelStore((s) => (
+    item.kind === "channel" ? findStoredChannel(s, item.channelId)
+      : item.kind === "dm" ? s.dmChannels.find((dm) => dm.id === item.channelId)
+        : undefined
+  ));
+  const canMute = canToggleActivityMute(muteChannel);
 
-  const style = useMemo(() => ({
-    left: ctxMenu.x,
-    top: ctxMenu.y,
-    width: 184,
-    maxWidth: ctxMenu.maxWidth,
-    maxHeight: ctxMenu.maxHeight,
-  }), [ctxMenu.x, ctxMenu.y, ctxMenu.maxWidth, ctxMenu.maxHeight]);
+  // Marked unread with no count is unread too: its item is Mark as Read.
+  const markedUnread = useScopeMarkedUnread(inboxItemChannelId(item));
+  const showsUnread = item.unreadCount > 0 || markedUnread;
 
-  const handleToggleRead = useCallback(async () => {
-    const channelId = itemChannelId(item);
-    if (item.unreadCount > 0) {
-      await markRead(item);
-    } else {
-      await api.post(`/channels/${channelId}/unread`).catch(() => {});
-    }
-    await refreshInbox();
+  // The same action as a phone's right swipe (inboxRowActions). The menu
+  // closes at once, as every other item's does: the row already shows the
+  // change, and the save (with its reload) can take seconds (xxchan,
+  // #triage:#101: "I click it and the menu doesn't go away").
+  // Each item records activity_action_selected (row_menu) on choosing it; activity_mark still records the outcome.
+  const handleToggleRead = useCallback(() => {
+    trackActivityAction(showsUnread ? "mark_read" : "mark_unread", "row_menu");
     onClose();
-  }, [item, markRead, onClose, refreshInbox]);
+    void toggleActivityRowRead(item, showsUnread, formatMessage);
+  }, [formatMessage, item, onClose, showsUnread]);
 
   const handleDone = useCallback(() => {
-    void markDone(item);
+    trackActivityAction("done", "row_menu");
+    onDone(item);
     onClose();
-  }, [item, markDone, onClose]);
+  }, [item, onClose, onDone]);
 
-  const handleUnfollow = useCallback(async () => {
+  // The row leaves the list, so it waits out an Undo toast as the swipe's does.
+  const handleUnfollow = useCallback(() => {
+    trackActivityAction("unfollow", "row_menu");
     onClose();
-    if (item.kind === "thread") {
-      try {
-        await unfollowThread(item.threadChannelId);
-        // Unfollow changes future delivery, not Activity history. Keep
-        // this exact row and expose its new follow state.
-        markThreadUnfollowed(item);
-      } catch {
-        // Persistence failed; preserve the canonical followed row and
-        // reconcile any unrelated concurrent Activity changes.
-        await refreshInbox();
-      }
-    }
-  }, [item, markThreadUnfollowed, onClose, refreshInbox, unfollowThread]);
+    if (item.kind !== "thread") return;
+    const { channels, dmChannels } = useChannelStore.getState();
+    // A thread in an agent's Lounge is labelled with the Lounge's name, as its row is.
+    onUnfollow(item, loungeTitleNow(formatMessage, item.parentChannelId)
+      ?? itemFilterChannelLabel(item, channels, dmChannels));
+  }, [formatMessage, item, onClose, onUnfollow]);
 
   const handleFollow = useCallback(async () => {
+    trackActivityAction("follow", "row_menu");
     onClose();
-    if (item.kind === "thread") {
-      try {
-        await followThread(item.parentMessageId);
-        // Refollow preserves this exact row as an active followed
-        // thread.
-        markThreadRefollowed(item.threadChannelId);
-      } catch {
-        // Persistence failed; keep the unfollowed row and reconcile the
-        // rest of Activity without fabricating a successful refollow.
-        await refreshInbox();
-      }
-    }
-  }, [followThread, item, markThreadRefollowed, onClose, refreshInbox]);
+    if (item.kind === "thread") await followActivityThread(item);
+  }, [item, onClose]);
+
+  const handleToggleMute = useCallback(async () => {
+    onClose();
+    if (!muteChannel) return;
+    trackActivityAction(muteChannel.activityMuted === true ? "unmute" : "mute", "row_menu");
+    await toggleActivityMuteReporting(muteChannel, formatMessage);
+  }, [formatMessage, muteChannel, onClose]);
+
+  const chatWindowEnabled = useChatObjectWindowEnabled();
+  const showOpenInNewWindow = chatWindowEnabled && canOpenActivityItemInNewWindow(item);
+  const handleOpenInNewWindow = useCallback(() => {
+    const anchorEl = ctxMenu.anchor instanceof Element ? ctxMenu.anchor : (ctxMenu.anchor.contextElement ?? null);
+    const from = anchorEl?.querySelector<HTMLElement>('[data-testid="inbox-row-open"]')
+      ?? anchorEl?.closest<HTMLElement>("button, [tabindex]")
+      ?? anchorEl;
+    onClose();
+    tryOpenActivityItemInWindow(item, { from }, formatMessage);
+  }, [ctxMenu.anchor, formatMessage, item, onClose]);
+
+  const anchorHiddenRef = useAnchorHiddenCloseRef(ctxMenu.anchor, onClose);
+  // Esc closes the menu first: a "menu" layer on the shortcut registry, above what is under it.
+  useShortcutLayer("menu", true, { ignoreDefaultPrevented: true, onEscape: () => { onClose(); } });
 
   return (
-    <ContextMenuPopup
-      className="fixed z-[60] overflow-y-auto overflow-x-hidden select-none"
-      style={style}
-      data-testid="activity-context-menu"
-    >
-      {(ctxMenu.item.kind !== "thread" || ctxMenu.item.isFollowing !== false) && (
-        <MenuItem
-          icon={ctxMenu.item.unreadCount > 0 ? <MessageSquareCheck size={14} /> : <MessageSquareDot size={14} />}
-          onClick={handleToggleRead}
-        >
-          {ctxMenu.item.unreadCount > 0 ? formatMessage({ id: "thread.contextMenu.markAsRead" }) : formatMessage({ id: "thread.contextMenu.markAsUnread" })}
-        </MenuItem>
-      )}
-      <MenuItem
-        icon={<Check size={14} />}
-        onClick={handleDone}
+    <ContextMenu open onOpenChange={cancelUnmanagedPopoverDismiss}>
+      <ContextMenuContent
+        ref={anchorHiddenRef}
+        anchor={ctxMenu.anchor}
+        className={`${chatWindowEnabled ? "min-w-72 max-w-(--available-width)" : "min-w-[184px] max-w-(--available-width)"} ${ANCHORED_MENU_CLASS}`}
+        data-testid="activity-context-menu"
       >
-        {formatMessage({ id: "thread.contextMenu.done" })}
-      </MenuItem>
-      {ctxMenu.item.kind === "thread" && ctxMenu.item.isFollowing !== false && (
-        <MenuItem
-          icon={<BellOff size={14} />}
-          onClick={handleUnfollow}
-        >
-          {formatMessage({ id: "thread.contextMenu.unfollow" })}
-        </MenuItem>
-      )}
-      {ctxMenu.item.kind === "thread" && ctxMenu.item.isFollowing === false && (
-        <MenuItem
-          icon={<Bell size={14} />}
-          onClick={handleFollow}
-        >
-          {formatMessage({ id: "thread.contextMenu.follow" })}
-        </MenuItem>
-      )}
-    </ContextMenuPopup>
+        {/* An object row has no Mark as unread (the contract has no such route). */}
+        {canToggleActivityRowRead(ctxMenu.item) && (
+          <ContextMenuItem onClick={handleToggleRead}>
+            {showsUnread ? <MessageSquareCheck /> : <MessageSquareDot />}
+            <ContextMenuItemLabel>
+              {showsUnread ? formatMessage({ id: "thread.contextMenu.markAsRead" }) : formatMessage({ id: "thread.contextMenu.markAsUnread" })}
+            </ContextMenuItemLabel>
+          </ContextMenuItem>
+        )}
+        <ContextMenuItem onClick={handleDone}>
+          <Check />
+          <ContextMenuItemLabel>{formatMessage({ id: "thread.row.markAsDone" })}</ContextMenuItemLabel>
+        </ContextMenuItem>
+        {ctxMenu.item.kind === "thread" && ctxMenu.item.isFollowing !== false && (
+          // The message menu's Unfollow/Follow icons: bell is Mute's, and the
+          // swipe shows the menu's icon (raft-design responsive.md, #782).
+          <ContextMenuItem onClick={handleUnfollow}>
+            <UnfollowThreadIcon />
+            <ContextMenuItemLabel>{formatMessage({ id: "thread.contextMenu.unfollow" })}</ContextMenuItemLabel>
+          </ContextMenuItem>
+        )}
+        {ctxMenu.item.kind === "thread" && ctxMenu.item.isFollowing === false && (
+          <ContextMenuItem onClick={handleFollow}>
+            <FollowThreadIcon />
+            <ContextMenuItemLabel>{formatMessage({ id: "thread.contextMenu.follow" })}</ContextMenuItemLabel>
+          </ContextMenuItem>
+        )}
+        {/* Mute Activity: its own group, after the row's read / done / follow. */}
+        {canMute && muteChannel && (
+          <>
+            <ContextMenuSeparator />
+            <ContextMenuItem onClick={handleToggleMute}>
+              {muteChannel.activityMuted === true ? <Bell /> : <BellOff />}
+              <ContextMenuItemLabel>
+                {muteChannel.activityMuted === true
+                  ? formatMessage({ id: "thread.contextMenu.unmuteActivity" })
+                  : formatMessage({ id: "thread.contextMenu.muteActivity" })}
+              </ContextMenuItemLabel>
+            </ContextMenuItem>
+          </>
+        )}
+        {showOpenInNewWindow ? (
+          <>
+            <ContextMenuSeparator />
+            <ContextMenuItem onClick={handleOpenInNewWindow} data-testid="activity-ctx-open-in-new-window">
+              <OpenInNewWindowIcon />
+              <ContextMenuItemLabel>{formatMessage({ id: "objectWindow.openInNewWindow" })}</ContextMenuItemLabel>
+              <ContextMenuShortcut aria-hidden="true">{formatMessage({ id: chatNewWindowShortcutMessageId() })}</ContextMenuShortcut>
+            </ContextMenuItem>
+          </>
+        ) : null}
+      </ContextMenuContent>
+    </ContextMenu>
   );
 }

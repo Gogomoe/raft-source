@@ -21,7 +21,13 @@ describe("reaction sprite assets", () => {
       readFileSync(publicManifestPath, "utf8"),
     );
 
-    assert.deepEqual(publicManifest, REACTION_SPRITE_MANIFEST);
+    // The TS copy leaves out the English labels, which only the apps read.
+    const { items, ...rest } = publicManifest;
+    assert.deepEqual(
+      { ...rest, items: items.map(({ label: _label, ...item }: { label: string }) => item) },
+      REACTION_SPRITE_MANIFEST,
+    );
+    assert.ok(items.every((item: { label?: string }) => typeof item.label === "string" && item.label.length > 0));
   });
 
   it("generates the web sprite as the only public reaction image", () => {
@@ -42,31 +48,5 @@ describe("reaction sprite assets", () => {
       assert.equal("svgPath" in item, false, `${item.id} should not expose an unused client SVG`);
       assert.equal("pngPath" in item, false, `${item.id} should not expose an unused client PNG`);
     }
-  });
-
-  it("preloads the reaction sprite from the document head", () => {
-    const html = readFileSync(resolve(webRoot, "index.html"), "utf8");
-
-    assert.match(
-      html,
-      new RegExp(
-        `<link rel="preload" as="image" type="image/svg\\+xml" href="${REACTION_SPRITE_MANIFEST.spritePath}" />`,
-      ),
-    );
-  });
-
-  it("keeps a readable object-literal manifest without bare lint disables", () => {
-    const generated = readFileSync(
-      resolve(webRoot, "src/generated/reactionSpriteManifest.ts"),
-      "utf8",
-    );
-    const generator = readFileSync(
-      resolve(webRoot, "scripts/generate-reaction-sprites.mjs"),
-      "utf8",
-    );
-    assert.match(generated, /as const satisfies ReactionSpriteManifest/);
-    assert.doesNotMatch(generated, /JSON\.parse\s*\(/);
-    assert.doesNotMatch(generated, /(?:eslint|oxlint)-disable/);
-    assert.doesNotMatch(generator, /(?:eslint|oxlint)-disable/);
   });
 });

@@ -19,8 +19,10 @@ import {
   MessageForwardedBundleItemMeta,
   MessageForwardedBundleItems,
   MessageForwardedBundleSource,
+  MessageForwardedBundleSourceLabel,
   MessageImageGalleryPreview,
 } from "@botiverse/raft-ui";
+import { stripQuoteReplyRefsForPreview } from "@botiverse/raft-shared";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import MarkdownContent from "../markdown/MarkdownContent";
 import AttachmentTooltip from "./attachmentTooltip";
@@ -28,63 +30,28 @@ import { fetchInlineAttachmentUrls } from "./inlineAttachmentUrlCache";
 import { AttachmentChip } from "./AttachmentChip";
 import { isDocumentPreviewAttachment } from "./attachmentPreview";
 import type { MessageAttachment } from "../../store/messageStore";
-
-export interface ForwardedBundleAttachmentSnapshot {
-  id?: string;
-  filename: string;
-  mimeType?: string | null;
-  sizeBytes?: number;
-  width?: number | null;
-  height?: number | null;
-}
-
-export interface ForwardedBundleSenderSnapshot {
-  type?: "user" | "agent" | string;
-  id?: string;
-  name?: string;
-  uniqueName?: string;
-}
-
-export interface ForwardedBundleTargetSnapshot {
-  id: string | null;
-  type?: string;
-  label: string;
-  labelVisibility?: "public" | "restricted" | string;
-}
-
-export interface ForwardedBundleItem {
-  index?: number;
-  sourceMessageSeq?: number | null;
-  sourceIsThreadParent?: boolean;
-  sourceTargetId?: string | null;
-  sourceThreadId?: string | null;
-  parentChannelId?: string | null;
-  sourceMessageId?: string | null;
-  sourceAuthorSnapshot?: ForwardedBundleSenderSnapshot;
-  sourceCreatedAt?: string;
-  sourceTargetSnapshot?: ForwardedBundleTargetSnapshot;
-  contentSnapshot: string;
-  attachmentSnapshots?: ForwardedBundleAttachmentSnapshot[];
-  attachmentPolicy?: "excluded" | string;
-  provenanceState?: "available" | "original_unavailable" | string;
-}
-
-export interface ForwardedBundleMetadata {
-  kind: "forwarded-bundle";
-  version?: number;
-  forwardedItems?: ForwardedBundleItem[];
-}
-
-export function isForwardedBundleMetadata(value: unknown): value is ForwardedBundleMetadata {
-  return !!value
-    && typeof value === "object"
-    && (value as { kind?: unknown }).kind === "forwarded-bundle";
-}
+import { getMessageBodyFontSizeClass, getMessageBodyFontSizeStyle, useAppearanceStore } from "../../store/appearanceStore";
+import { isHeicImageMimeType } from "../../utils/imageMimeTypes";
+import type {
+  ForwardedBundleAttachmentSnapshot,
+  ForwardedBundleItem,
+  ForwardedBundleMetadata,
+} from "./forwardedBundleMetadata";
+export { isForwardedBundleMetadata } from "./forwardedBundleMetadata";
+export type {
+  ForwardedBundleAttachmentSnapshot,
+  ForwardedBundleItem,
+  ForwardedBundleMetadata,
+  ForwardedBundleSenderSnapshot,
+  ForwardedBundleTargetSnapshot,
+} from "./forwardedBundleMetadata";
 
 
 function isForwardedImagePreview(attachment: ForwardedBundleAttachmentSnapshot) {
   const mimeType = attachment.mimeType?.split(";")[0]?.trim().toLowerCase();
-  if (mimeType === "image/svg+xml") return false;
+  // The gallery loads the raw file: SVG is active content and HEIC does not
+  // decode outside Safari, so both stay file chips.
+  if (mimeType === "image/svg+xml" || isHeicImageMimeType(mimeType)) return false;
   if (mimeType?.startsWith("image/")) return true;
   return /\.(?:avif|gif|jpe?g|png|webp)$/i.test(attachment.filename);
 }
@@ -154,6 +121,9 @@ function sourceLabel(item: ForwardedBundleItem | undefined, formatMessage: IntlS
         ? formatMessage({ id: "message.forwardedBundle.fromSource" }, { target: target.label })
         : formatMessage({ id: "message.forwardedBundle.fromThread" }, { target: target.label });
     }
+    // A task discussion: `from #android:#7 · <task title>`; without the title (older bundles), as today.
+    const taskTitle = target.type === "task" ? item?.sourceTaskTitle?.trim() : undefined;
+    if (taskTitle) return formatMessage({ id: "message.forwardedBundle.fromTask" }, { target: target.label, title: taskTitle });
     return formatMessage({ id: "message.forwardedBundle.fromSource" }, { target: target.label });
   }
   return null;
@@ -169,10 +139,15 @@ function canOpenSourceLabel(item: ForwardedBundleItem | undefined) {
 }
 
 function ForwardedBundleContent({ item }: { item: ForwardedBundleItem }) {
-  const content = item.contentSnapshot || "";
+  const content = stripQuoteReplyRefsForPreview(item.contentSnapshot || "");
+  const messageBodyFontSize = useAppearanceStore((s) => s.messageBodyFontSize);
 
   return (
-    <MessageForwardedBundleItemContent data-testid="forwarded-bundle-content">
+    <MessageForwardedBundleItemContent
+      data-testid="forwarded-bundle-content"
+      className={getMessageBodyFontSizeClass(messageBodyFontSize)}
+      style={getMessageBodyFontSizeStyle(messageBodyFontSize)}
+    >
       <MarkdownContent source={content} density="compact" enableMermaid />
     </MessageForwardedBundleItemContent>
   );
@@ -229,10 +204,13 @@ function ForwardedBundleImageTile({
   const handleOpen = useCallback(() => {
     onOpen?.(attachment);
   }, [onOpen, attachment]);
+  // A source that failed to load shows the placeholder icon, not a broken image.
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const handleImageError = useCallback(() => setFailedSrc(resolvedSrc ?? null), [resolvedSrc]);
   return (
     <MessageForwardedBundleGalleryTile data-testid="forwarded-bundle-image">
-      {resolvedSrc ? (
-        <img src={resolvedSrc} alt={attachment.filename} loading="lazy" />
+      {resolvedSrc && resolvedSrc !== failedSrc ? (
+        <img src={resolvedSrc} alt={attachment.filename} loading="lazy" onError={handleImageError} />
       ) : (
         <div className="flex h-full w-full items-center justify-center bg-fill-muted text-foreground-hint">
           <ImageIcon aria-hidden size={18} />
@@ -316,7 +294,7 @@ function ForwardedBundleAttachments({
     : attachments;
 
   return (
-    <div className="mt-1.5 space-y-1.5">
+    <div className="mt-1.5 stack-y-1.5">
       {imageAttachments.length > 0 ? (
         <ForwardedBundleImageGallery attachments={imageAttachments} onOpen={onOpenAttachment} />
       ) : null}
@@ -397,9 +375,9 @@ export default function ForwardedBundleCard({
             </MessageForwardedBundleSource>
           </AttachmentTooltip>
         ) : label ? (
-          <MessageForwardedBundleSource data-testid="forwarded-bundle-source-label">
+          <MessageForwardedBundleSourceLabel data-testid="forwarded-bundle-source-label">
             {label}
-          </MessageForwardedBundleSource>
+          </MessageForwardedBundleSourceLabel>
         ) : null}
       </MessageForwardedBundleHeader>
       <MessageForwardedBundleItems collapsed={forceExpanded ? false : undefined}>

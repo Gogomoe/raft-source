@@ -3,7 +3,7 @@ import type { FollowedThread } from "../store/threadStore";
 type FollowedThreadUnreadFields = Pick<
   FollowedThread,
   "threadChannelId" | "parentChannelId" | "unreadCount" | "hasMention" | "lastReplyAt" | "parentMessageCreatedAt"
->;
+> & Partial<Pick<FollowedThread, "conversationKind">>;
 
 /** Followed-thread unread folded onto one parent channel. Never part of the channel's own unreadCount. */
 export type ParentThreadUnread = {
@@ -30,7 +30,10 @@ export function groupThreadUnreadByParent(
   if (cached) return cached;
   const byParent = new Map<string, ParentThreadUnread>();
   for (const thread of threads) {
-    if (thread.unreadCount <= 0) continue;
+    // A task conversation (task v2) shows its unread in Activity only
+    // (stdrc): the channel can neither lead to it nor mark it read
+    // (conversation read-all covers threads), so it never counts here.
+    if (thread.unreadCount <= 0 || thread.conversationKind === "task") continue;
     const current = byParent.get(thread.parentChannelId);
     byParent.set(thread.parentChannelId, {
       count: (current?.count ?? 0) + 1,
@@ -52,6 +55,29 @@ export function summarizeParentThreadUnread(
   parentChannelId: string,
 ): ParentThreadUnread {
   return groupThreadUnreadByParent(threads).get(parentChannelId) ?? NO_PARENT_THREAD_UNREAD;
+}
+
+/** Unread replies in the followed threads of one conversation, and whether one of them mentions the user. */
+export type ParentThreadUnreadReplies = { unread: number; mentioned: boolean };
+
+/**
+ * The unread of a conversation whose unread is its followed threads' (an
+ * agent's Lounge, for a person): replies, the number a sidebar count shows,
+ * where summarizeParentThreadUnread counts threads for a channel row's mark.
+ * The same threads count: unread ones, never a task conversation.
+ */
+export function sumParentThreadUnreadReplies(
+  threads: readonly FollowedThreadUnreadFields[],
+  parentChannelId: string,
+): ParentThreadUnreadReplies {
+  let unread = 0;
+  let mentioned = false;
+  for (const thread of threads) {
+    if (thread.parentChannelId !== parentChannelId || thread.unreadCount <= 0 || thread.conversationKind === "task") continue;
+    unread += thread.unreadCount;
+    mentioned ||= thread.hasMention === true;
+  }
+  return { unread, mentioned };
 }
 
 function timeOrLast(value: string | null | undefined): number {
@@ -79,6 +105,7 @@ export function orderParentUnreadThreadsForJump<T extends FollowedThreadUnreadFi
   parentChannelId: string,
 ): T[] {
   return threads
-    .filter((thread) => thread.parentChannelId === parentChannelId && thread.unreadCount > 0)
+    // A task conversation (task v2) is not counted, as in the sidebar mark.
+    .filter((thread) => thread.parentChannelId === parentChannelId && thread.unreadCount > 0 && thread.conversationKind !== "task")
     .sort((a, b) => channelPositionTime(a) - channelPositionTime(b));
 }

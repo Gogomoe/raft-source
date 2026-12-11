@@ -6,9 +6,12 @@ import { promptConfig } from "../testing/promptFixture";
 // Store shared copy once and lossless unified diffs for each real driver's output.
 // These detect copy changes, not whether a model follows the instructions.
 // Local runs update snapshots; review and commit the diff. CI only checks.
+// The common copy is a daemon that runs `raft proc` jobs (every platform but
+// Windows), so only the Windows variants show the Background jobs entry gone.
 function commonPrompt(): string {
   return buildCliSystemPrompt(promptConfig(), {
     extraCriticalRules: [],
+    procJobs: true,
   });
 }
 
@@ -25,8 +28,8 @@ test("shared standing instructions", async () => {
 });
 
 test.each([
-  "claude", "codex", "grok", "copilot", "cursor",
-  "gemini", "kimi", "kimi-sdk", "opencode", "pi", "builtin",
+  "claude", "codex", "grok", "cursor",
+  "kimi-sdk", "opencode", "pi", "builtin",
 ])("%s standing prompt (POSIX)", async (runtime) => {
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
   try {
@@ -55,7 +58,7 @@ test("configured role, context and release notice output", async () => {
     runtimeContext: {
       agentId: "agent-1",
       serverId: "server-1",
-      machineId: "computer-1",
+      machineId: "3f2b8c1e-5a47-4d09-9e63-0c1d2a7b8f45",
       machineName: "Example Computer",
       machineHostname: "example-host",
       machineOs: "linux x64",
@@ -69,6 +72,21 @@ test("configured role, context and release notice output", async () => {
     },
   }), {
     extraCriticalRules: ["- Example runtime restriction."],
+    procJobs: true,
   });
   await expectVariant("configured", prompt);
+});
+
+test("Artifacts app on: its commands in entry 6, no entry of its own, artifact-share out of the installed apps", async () => {
+  const prompt = buildCliSystemPrompt(promptConfig({
+    enabledApps: ["artifacts"],
+    installedApps: [
+      { name: "Raft Artifacts", description: "Versioned pages with comments.", whenToUse: "Publish a page that gets feedback.", service: "artifact-share" },
+      { name: "Sentinel", description: "Watches deploys.", whenToUse: "Check a deploy.", service: "sentinel-abc" },
+    ],
+  }), {
+    extraCriticalRules: [],
+    procJobs: true,
+  });
+  await expectVariant("artifacts-app", prompt);
 });

@@ -1,83 +1,40 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import type { Ref } from "react";
 import { useIntl } from "react-intl";
-import { clearClockTimeout, getMachineRuntimeDisplayOptions, getSetupRuntimeOptions, setClockTimeout } from "@botiverse/raft-shared";
+import { getRuntimeInfo, RECOMMENDED_RUNTIME_IDS, setClockTimeout } from "@botiverse/raft-shared";
 import type { RuntimeInfo, RuntimeSelectionOption } from "@botiverse/raft-shared";
-import { Check, ChevronRight, Copy, KeyRound, Monitor, Terminal, X } from "lucide-react";
-import type { ServerSetupRuntimeStatus } from "./serverSetupProjection";
+import { Check, Monitor, Terminal, X } from "lucide-react";
+import type { HostedCindyTestEntryFailureCode, ServerSetupRuntimeStatus } from "./serverSetupProjection";
+import { connectionMotionReducer, startConnectionMotion } from "./connectionMotion";
 import { formatRelativeTime } from "../../utils/relativeTime";
+import { compareRuntimeCatalogOrder } from "../../utils/runtimeCatalogOrder";
+import { isLimitedRuntime, isMachineReportedCapabilities, runtimeCapabilityHintId } from "../../utils/runtimeCapabilityHint";
+import type { MessageId } from "../../i18n/messages/en";
 import ComputerCommandGuide from "../machine/ComputerCommandGuide";
+import type { CopyTarget } from "../machine/ComputerCommandGuide";
+import { ComputerAccessNotice } from "../machine/ComputerAccessNotice";
 import Banner from "../ui/Banner";
-import SectionEyebrow from "../ui/SectionEyebrow";
-import { Badge, Button, Card, CardDescription, CardHeader, CardTitle, DialogSurface, Separator, Spinner, Status } from "@botiverse/raft-ui";
-import TextLink from "../ui/TextLink";
-import Tooltip from "../ui/Tooltip";
+import { Button, Card, CardDescription, CardHeader, CardTitle, DialogSurface, ScrollArea, Separator, Spinner, Status, TextLink, helperText } from "@botiverse/raft-ui";
 import SetupSessionFooter from "./SetupSessionFooter";
-
-const RECOMMENDED_RUNTIME_IDS = ["claude", "codex"] as const;
-const RUNTIME_INSTALL_COMMANDS: Record<string, string> = {
-  claude: "npm install -g @anthropic-ai/claude-code",
-  codex: "npm install -g @openai/codex",
-};
-
-type ConnectionMotionPhase = "idle" | "success" | "handoff" | "settled";
-type ConnectionMotionState = {
-  computerExpanded: boolean;
-  phase: ConnectionMotionPhase;
-};
-type ConnectionMotionAction =
-  | { type: "toggle" }
-  | { type: "start" }
-  | { type: "handoff" }
-  | { type: "settle" }
-  | { type: "skip" }
-  | { type: "cancel" };
-
-function connectionMotionReducer(state: ConnectionMotionState, action: ConnectionMotionAction): ConnectionMotionState {
-  switch (action.type) {
-    case "toggle":
-      return { ...state, computerExpanded: !state.computerExpanded };
-    case "start":
-      return { computerExpanded: true, phase: "success" };
-    case "handoff":
-      return { computerExpanded: false, phase: "handoff" };
-    case "settle":
-      return { ...state, phase: "settled" };
-    case "skip":
-      return { computerExpanded: false, phase: "settled" };
-    case "cancel":
-      return { computerExpanded: true, phase: "settled" };
-  }
-}
-
-/**
- * The connection motion timers are scheduled in parallel from one start, not
- * chained: `handoff` at 1400ms and `settle` at 2040ms are independent. `settle`
- * is the moment the step stops animating and hands the screen back to the user,
- * so its arrival time is the quantity worth pinning — see the timing assertion
- * in `serverSetupComputerRuntimeMotion.behavior.test.tsx`.
- *
- * Exported for that test: the schedule is real behavior, and asserting it from
- * source text would only prove the code was written, not that it still runs.
- */
-export function startConnectionMotion(
-  dispatch: (action: ConnectionMotionAction) => void,
-  reducedMotion: boolean,
-): () => void {
-  if (reducedMotion) {
-    dispatch({ type: "skip" });
-    return () => undefined;
-  }
-
-  dispatch({ type: "start" });
-  const handoffTimer = setClockTimeout(() => dispatch({ type: "handoff" }), 1_400);
-  const settleTimer = setClockTimeout(() => dispatch({ type: "settle" }), 2_040);
-
-  return () => {
-    clearClockTimeout(handoffTimer);
-    clearClockTimeout(settleTimer);
-  };
-}
+import { RecoveryCommandRow } from "./RecoveryCommandRow";
+import { useLocalComputerHost } from "../machine/localComputer/useLocalComputerHost";
+import UseThisComputerCard from "../machine/localComputer/UseThisComputerCard";
+import { AddThisMac } from "../machine/localComputer/AddThisMac";
+import { InstallOnAnotherComputer } from "../machine/localComputer/InstallOnAnotherComputer";
+import { localComputerOnboardingErrorMessage } from "../machine/localComputer/localComputerCopy";
+import { useServerStore } from "../../store/serverStore";
+import { useMachineStore } from "../../store/machineStore";
+import type { MachineRuntimeDetection } from "../../store/machineStore";
+import { useRuntimeAuthView } from "../machine/useRuntimeAuthView";
+import { runtimeAuthClient as defaultRuntimeAuthClient } from "../../utils/runtimeAuthClient";
+import type { RuntimeAuthClient } from "../../utils/runtimeAuthClient";
+import { pickSignedInRuntime, runtimeSignInState } from "../../utils/runtimeSignInState";
+import type { RuntimeSignInState } from "../../utils/runtimeSignInState";
+import { OwnApiKeyRow, RuntimeGroupLabel, RuntimeRow } from "./ServerSetupRuntimeRows";
+import { RuntimesNotReportedHint } from "./RuntimesNotReportedHint";
+import { runtimeDetectionAnswerKey, useRuntimeRescan } from "../machine/useRuntimeRescan";
+import { SetupDesktopDownload } from "./SetupDesktopDownload";
+import { useDesktopFirstOffer } from "./useDesktopFirstOffer";
 
 export type ServerSetupComputer = {
   id: string;
@@ -86,11 +43,19 @@ export type ServerSetupComputer = {
   runtimeIds: readonly string[];
   /** A managed Computer, not a legacy daemon machine. */
   isComputer?: boolean;
+  /** The Computer's own runtime detection state (task #1268); absent / null from an older Computer that reports none. */
+  runtimeDetection?: Pick<MachineRuntimeDetection, "status" | "updatedAtMs"> | null;
+  /** May ask it to detect again: its creator or the Edit Machines capability (the rescan route's rule). */
+  canRescanRuntimes?: boolean;
 };
 
 export type ServerSetupRuntimeCatalogEntry = RuntimeInfo & {
   detected: boolean;
   recommended: boolean;
+  /** What it lacks in Raft, under its name (runtimeCapabilityHint.ts); none for a recommended or deprecated one. */
+  capabilityHintId: MessageId | null;
+  /** Can't take new messages while working (isLimitedRuntime): a Limited badge after its name. */
+  limited: boolean;
 };
 
 export type ServerSetupComputerRuntimeStepProps = {
@@ -139,21 +104,60 @@ export type ServerSetupComputerRuntimeStepProps = {
    */
   canReset?: boolean;
   onStartOver?: () => void;
+  /**
+   * Staging-only: the owner can skip the computer and have Cindy run in the cloud
+   * (`hostedCindyTestEntry` from the server). Absent everywhere else, so the footer link
+   * does not exist outside staging.
+   */
+  hostedCindyTestEntry?: boolean;
+  hostingCindy?: boolean;
+  hostedCindyFailure?: HostedCindyTestEntryFailureCode | null;
+  onUseCloudAgent?: () => void;
   onNext: () => void;
+  /**
+   * The setup gate's funnel (#proj-onboarding:#7): which connect command was copied and
+   * "use this computer", and which footer way out was taken. Previews leave them out.
+   */
+  onCopyCommand?: (target: CopyTarget) => void;
+  onUseThisComputer?: () => void;
+  /** In a browser: the Raft Desktop installer link (`download_app`) or "Install with a command" (`install_myself`). */
+  onChooseConnectWay?: (way: "download_app" | "install_myself") => void;
+  onLeaveSetup?: (way: "switch_server" | "server_settings") => void;
+  /** The server, for the Computer's runtime sign-in read (rows and Sign In). Absent: no sign-in state. */
+  serverId?: string | null;
+  /** Tests only: the runtime-auth client. */
+  runtimeAuthClient?: RuntimeAuthClient;
+  /** Tests only: the hint's Check again request (default: the store's runtime rescan). */
+  onRetryRuntimes?: () => Promise<unknown>;
 };
+
+/** The server's rows the bundled catalog can name, in the catalog's order. */
+function namedRuntimeRows(runtimeOptions: readonly RuntimeSelectionOption[]): { runtime: RuntimeInfo; option: RuntimeSelectionOption }[] {
+  return runtimeOptions
+    .flatMap((option) => {
+      const runtime = getRuntimeInfo(option.runtimeId);
+      return runtime?.supported ? [{ runtime, option }] : [];
+    })
+    .sort((left, right) => compareRuntimeCatalogOrder(left.runtime.id, right.runtime.id));
+}
 
 export function getServerSetupRuntimeCatalog(runtimeOptions: readonly RuntimeSelectionOption[]): {
   recommended: ServerSetupRuntimeCatalogEntry[];
   supported: ServerSetupRuntimeCatalogEntry[];
 } {
-  const visible = runtimeOptions.flatMap((option) => {
-    const runtime = getSetupRuntimeOptions().find((candidate) => candidate.id === option.runtimeId);
-    return runtime ? [{ runtime, option }] : [];
-  });
+  // The server's setup rows decide what is offered; the bundled catalog only names them.
+  const visible = namedRuntimeRows(runtimeOptions);
   const toEntry = ({ runtime, option }: { runtime: RuntimeInfo; option: RuntimeSelectionOption }): ServerSetupRuntimeCatalogEntry => ({
     ...runtime,
     detected: option.capabilityStatus === "available",
     recommended: RECOMMENDED_RUNTIME_IDS.some((id) => id === runtime.id),
+    capabilityHintId: option.admissionReason === "deprecated"
+      || (RECOMMENDED_RUNTIME_IDS.includes(runtime.id) && !isMachineReportedCapabilities(option.raftCapabilities))
+      ? null
+      : runtimeCapabilityHintId(runtime.id, option.raftCapabilities),
+    limited: option.admissionReason !== "deprecated"
+      && !RECOMMENDED_RUNTIME_IDS.includes(runtime.id)
+      && isLimitedRuntime(runtime.id, option.raftCapabilities),
   });
   const recommended = RECOMMENDED_RUNTIME_IDS.flatMap((id) => {
     const entry = visible.find(({ runtime }) => runtime.id === id);
@@ -166,23 +170,25 @@ export function getServerSetupRuntimeCatalog(runtimeOptions: readonly RuntimeSel
   return { recommended, supported };
 }
 
-function getPreferredReadyRuntime(runtimeOptions: readonly RuntimeSelectionOption[]) {
-  const selectable = new Set(
-    runtimeOptions.filter((option) => option.canSelectInThisContext).map((option) => option.runtimeId),
-  );
-  return getSetupRuntimeOptions().find((runtime) => selectable.has(runtime.id)) ?? null;
+/**
+ * The runtime Screen B leads with: of the selectable rows in catalog order, the
+ * first known signed in, else the first not known signed out; null when every
+ * selectable one is signed out (pickSignedInRuntime). A bundled runtime is
+ * always "available" and so selectable, signed in or not (mail #214).
+ */
+function getPreferredReadyRuntime(runtimeOptions: readonly RuntimeSelectionOption[], signInOf: (runtimeId: string) => RuntimeSignInState) {
+  const selectable = namedRuntimeRows(runtimeOptions).filter(({ option }) => option.canSelectInThisContext).map(({ runtime }) => runtime);
+  const id = pickSignedInRuntime(selectable.map((runtime) => runtime.id), signInOf);
+  return { preferred: selectable.find((runtime) => runtime.id === id) ?? null, firstSelectable: selectable[0] ?? null };
 }
 
 // Everything the computer actually found. The log used to name only the first one
 // ("Runtime detected: Claude Code.") on a machine that also had Codex, OpenCode and Pi —
 // it reads as though detection stopped at the first hit.
-function getDetectedRuntimeNames(runtimeOptions: readonly RuntimeSelectionOption[]): string[] {
-  const detected = new Set(
-    runtimeOptions.filter((option) => option.capabilityStatus === "available").map((option) => option.runtimeId),
-  );
-  return getMachineRuntimeDisplayOptions()
-    .filter((runtime) => detected.has(runtime.id) && runtime.id !== "builtin")
-    .map((runtime) => runtime.displayName);
+function getDetectedRuntimes(runtimeOptions: readonly RuntimeSelectionOption[]): RuntimeInfo[] {
+  return namedRuntimeRows(runtimeOptions)
+    .filter(({ runtime, option }) => option.capabilityStatus === "available" && runtime.id !== "builtin")
+    .map(({ runtime }) => runtime);
 }
 
 const NO_OFFLINE_COMPUTERS: NonNullable<ServerSetupComputerRuntimeStepProps["offlineComputers"]> = [];
@@ -206,9 +212,41 @@ export default function ServerSetupComputerRuntimeStep({
   onOpenApiKeySettings,
   canReset = false,
   onStartOver,
+  hostedCindyTestEntry = false,
+  hostingCindy = false,
+  hostedCindyFailure = null,
+  onUseCloudAgent,
   onNext,
+  onCopyCommand,
+  onUseThisComputer,
+  onChooseConnectWay,
+  onLeaveSetup,
+  serverId = null,
+  runtimeAuthClient = defaultRuntimeAuthClient,
+  onRetryRuntimes,
 }: ServerSetupComputerRuntimeStepProps) {
-  const { formatMessage } = useIntl();
+  const intl = useIntl();
+  const { formatMessage } = intl;
+  // Inside an app that is itself the Computer host (Raft Desktop), connecting
+  // is one click on this machine: no CLI install, terminal or browser approval.
+  const computerHost = useLocalComputerHost();
+  const currentServerSlug = useServerStore((s) => s.current?.slug ?? null);
+  const hostServerSlug = serverSlug ?? currentServerSlug;
+  const hostServerName = useServerStore((s) => s.servers.find((server) => server.slug === hostServerSlug)?.name ?? s.current?.name ?? null) ?? `/${hostServerSlug ?? ""}`;
+  const onboardingErrorText = useCallback((error: unknown) => localComputerOnboardingErrorMessage(error, intl), [intl]);
+  // Only for a machine Desktop may add (Raft Computer is installed, or Desktop
+  // can install it here): otherwise the CLI guide, which works for it.
+  // Until the bridge has answered, neither shows: it answers within a moment
+  // and on most desktops the answer is "Use this Mac", so showing the guide
+  // meanwhile would flash a terminal walkthrough and swap it out. Every read
+  // settles, failed or not, so this never holds the step blank.
+  const hostPending = !!computerHost && !computerHost.ready && !!hostServerSlug;
+  const useHost = !!computerHost && computerHost.ready && computerHost.canAttach && !!hostServerSlug;
+  // On Raft Desktop the person may still pick a different machine (a server,
+  // another laptop): "Install on another computer" shows the command guide here.
+  const [anotherMachine, setAnotherMachine] = useState(false);
+  const showAnotherMachine = useCallback(() => setAnotherMachine(true), []);
+  const desktopOffer = useDesktopFirstOffer(onChooseConnectWay); // In a browser: Raft Desktop first (SetupDesktopDownload.tsx).
   // The connect step is no longer collapsible, so only the motion phase is read
   // from here; `computerExpanded` still drives the reducer's phase transitions.
   const [{ phase: connectionMotionPhase }, dispatchConnectionMotion] = useReducer(connectionMotionReducer, {
@@ -226,8 +264,42 @@ export default function ServerSetupComputerRuntimeStep({
   const connectionMotionPlayedRef = useRef(false);
   const verifyingComputer = !!computer && !computerOnline;
   const catalog = getServerSetupRuntimeCatalog(runtimeOptions);
-  const preferredRuntime = getPreferredReadyRuntime(runtimeOptions);
-  const detectedRuntimeNames = getDetectedRuntimeNames(runtimeOptions);
+  // The Computer's sign-in state per runtime (the same read as the runtime picker's notice).
+  const signInTarget = useMemo(() => (computerOnline && computer && serverId
+    ? { serverId, machineId: computer.id, client: runtimeAuthClient }
+    : null), [computer, computerOnline, runtimeAuthClient, serverId]);
+  const { view: runtimeAuthView } = useRuntimeAuthView(runtimeAuthClient, serverId ?? "", computer?.id ?? "", signInTarget !== null);
+  const signInOf = useCallback((runtimeId: string) => runtimeSignInState(runtimeAuthView, runtimeId), [runtimeAuthView]);
+  const { preferred: preferredRuntime, firstSelectable } = getPreferredReadyRuntime(runtimeOptions, signInOf);
+  // Check again: ask the Computer to detect its runtimes again; the gate re-reads on the change.
+  const rescanRuntimes = useMachineStore((state) => state.rescanRuntimes);
+  const computerId = computer?.id ?? null;
+  const retryRuntimes = useCallback(
+    () => (computerId ? rescanRuntimes(computerId, serverId) : Promise.resolve()),
+    [computerId, rescanRuntimes, serverId],
+  );
+  // The Computer's answer to a Check again: its next detection report (status
+  // and the server's report time), or for an older Computer that reports none,
+  // a different runtime list. By content: a refetch hands over equal copies.
+  const runtimeDetection = computer?.runtimeDetection ?? null;
+  const answerKey = `${runtimeDetectionAnswerKey(runtimeDetection)}|${(computer?.runtimeIds ?? []).join(",")}`;
+  const { state: recheckState, rescan: recheck } = useRuntimeRescan(answerKey, onRetryRuntimes ?? retryRuntimes);
+  // The hint (and its Check again) unmounts on a press: focus goes to the
+  // connect log, which says "Detecting runtime…", and to Check again when it
+  // comes back, if it is still on the log (the person hasn't moved on). Where
+  // none comes back (403), it stays on the log.
+  const connectLogRef = useRef<HTMLOListElement>(null);
+  const checkAgain = useCallback(() => {
+    connectLogRef.current?.focus();
+    recheck();
+  }, [recheck]);
+  const checkAgainRef = useCallback((button: HTMLButtonElement | null) => {
+    if (button && connectLogRef.current && document.activeElement === connectLogRef.current) button.focus();
+  }, []);
+  // A detected runtime the Computer reports signed out says so in the log too (Cat): "Kimi Code (not signed in)".
+  const detectedRuntimeNames = useMemo(() => getDetectedRuntimes(runtimeOptions).map((runtime) => (signInOf(runtime.id) === "signed_out"
+    ? formatMessage({ id: "onboarding.computerRuntime.runtimeNameNotSignedIn" }, { runtime: runtime.displayName })
+    : runtime.displayName)), [formatMessage, runtimeOptions, signInOf]);
   // ONE question, ONE answer — and five possible answers, not two.
   //
   // The server decides; the browser draws. The first pass of this change replaced only
@@ -243,7 +315,10 @@ export default function ServerSetupComputerRuntimeStep({
   // server has issued no verdict, so the screen shows "Detecting runtime…" and nothing
   // else. That absence is the whole point — an un-answered question is not a finding.
   const runtimeAnswered = runtimeStatus === "not_ready" || runtimeStatus === "error";
-  const defaultExpandedRuntimeId = preferredRuntime?.id ?? "claude";
+  // Usable runtimes, every one of them signed out: put the person on Sign In,
+  // the recommended one open, instead of a Next that starts a silent agent.
+  const signInNeeded = ready && !preferredRuntime && firstSelectable !== null;
+  const defaultExpandedRuntimeId = preferredRuntime?.id ?? firstSelectable?.id ?? "claude";
   const activeExpandedRuntimeId = expandedRuntimeId ?? defaultExpandedRuntimeId;
   const runtimeVisible = computerOnline && connectionMotionPhase !== "success";
   // They connected a computer before; it is just not running. Do NOT hand them the install
@@ -253,17 +328,46 @@ export default function ServerSetupComputerRuntimeStep({
   // and onboarding simply never used the answer. Two screens, one fact, two attitudes: the
   // computer page recognised the user, this one asked who they were.
   const recovering = !computerOnline && hasConnectedComputer;
+  // Snapshotted at mount: a fresh connect keeps the notice once online; a return with a connected computer never shows it.
+  const [showAccessNotice] = useState(() => !hasConnectedComputer);
+  const desktopFirst = !computerHost && !recovering && desktopOffer.offered;
   const recoveringMany = recovering && offlineComputers.length > 1;
   // The computer has actually answered the runtime question (whatever the answer was),
   // as opposed to being online but not having reported yet.
   // The computer has ANSWERED the runtime question (whatever the answer was) — per the
   // server, not per whatever the store happens to be holding.
-  const runtimesReported = runtimeAnswered || ready;
+  // No usable list yet and the Computer is detecting (it said pending, or a
+  // Check again waits for its answer): "Detecting runtime…" and nothing else,
+  // whatever the last verdict was (#587: no hint, no failure card meanwhile).
+  const detectingRuntimes = computerOnline && !ready
+    && (runtimeDetection?.status === "pending" || recheckState.status === "running");
+  const runtimesReported = (runtimeAnswered || ready) && !detectingRuntimes;
+  // The hint: an incomplete detection at once. No verdict from the server
+  // while the Computer reports no detection state (an older Computer) or says
+  // it finished (the server's verdict should follow): after a wait. Never
+  // while detecting.
+  const runtimesHintReason = !computerOnline || ready || detectingRuntimes
+    ? null
+    : runtimeDetection?.status === "incomplete"
+      ? "incomplete" as const
+      : !runtimeAnswered
+        ? "quiet" as const
+        : null;
+  // Raft Desktop adding this Mac: once the server lists it, the inline card
+  // stays, finished, with these lines (no separate log under it).
+  const hostOutcome = useMemo(() => connectProgressLines(formatMessage, {
+    showApproval: false, computerName: computer?.name ?? null, computerOnline, waiting: verifyingComputer,
+    // Its Steps have no warning state: the names say "(not signed in)", the mark stays the check.
+    runtimeReady: ready, runtimeNames: detectedRuntimeNames, runtimesReported,
+  }), [computer?.name, computerOnline, detectedRuntimeNames, formatMessage, ready, runtimesReported, verifyingComputer]);
   const recoveryComputers = useMemo(() => (offlineComputers.length > 0
     ? offlineComputers
     : computer
       ? [{ id: computer.id, name: computer.name, lastHeartbeat: null, isComputer: computer.isComputer }]
       : []), [computer, offlineComputers]);
+  // The offline computer is this one (C4): its own buttons, not four commands.
+  const recoveringThisDevice = recovering && !!computerHost && computerHost.ready && !!hostServerSlug && recoveryComputers.some((c) =>
+    c.id === computerHost.self.machineId || computerHost.self.servers.some((row) => row.machineId === c.id));
   const toggleExpandedRuntime = useCallback((runtimeId: string) => {
     setExpandedRuntimeId(activeExpandedRuntimeId === runtimeId ? "" : runtimeId);
   }, [activeExpandedRuntimeId]);
@@ -317,8 +421,35 @@ export default function ServerSetupComputerRuntimeStep({
         </p>
       </header>
 
-      <div className="space-y-3 px-5 py-4 sm:px-9 md:min-h-0 md:flex-1 md:overflow-y-auto">
+      {/* The body scrolls between header and footer, in a raft-ui ScrollArea, wherever the
+          step has a fixed height: from md, and in the phone's sheet (data-narrow=sheet, 90dvh,
+          clipped), where a body that kept its content's height left everything under the fold,
+          footer included, out of reach. Below md on the dedicated page it keeps its content's
+          height (no shrink) and the page scrolls. */}
+      <ScrollArea
+        className="shrink-0 md:min-h-0 md:flex-1 in-data-[narrow=sheet]:min-h-0 in-data-[narrow=sheet]:flex-1"
+        contentClassName="stack-y-3 px-5 py-4 sm:px-9"
+        data-testid="server-setup-computer-body"
+      >
         {error ? <Banner intent="warning" density="sm">{error}</Banner> : null}
+        {/* The cloud attempt failed. Say which thing did NOT happen and what is still true:
+            nothing was created, and connecting a computer is untouched. A silent failure
+            would leave the owner of an empty server staring at the same screen forever. */}
+        {hostedCindyFailure ? (
+          <Banner intent="warning" density="sm" withIcon data-testid="onboarding-use-cloud-agent-failed">
+            {formatMessage({
+              id: hostedCindyFailure === "hosted_cindy_cap_reached"
+                ? "onboarding.computerRuntime.useCloudAgentCapReached"
+                : hostedCindyFailure === "hosted_cindy_name_taken"
+                  ? "onboarding.computerRuntime.useCloudAgentNameTaken"
+                  : hostedCindyFailure === "hosted_runtime_unavailable"
+                    ? "onboarding.computerRuntime.useCloudAgentRuntimeUnavailable"
+                    : hostedCindyFailure === "onboarding_agent_exists"
+                      ? "onboarding.computerRuntime.useCloudAgentAgentExists"
+                      : "onboarding.computerRuntime.useCloudAgentFailed",
+            })}
+          </Banner>
+        ) : null}
 
         {/* The connect step is one linear flow, not a collapsible section: its
             title is already the modal's heading, and wrapping it in a second
@@ -330,14 +461,22 @@ export default function ServerSetupComputerRuntimeStep({
             from under them, and leaves nothing to point at if they have to run it
             again on a second machine. The log prints underneath it, line by line. */}
         <div
-          className={`space-y-3 ${connectionMotionPhase === "success" ? "onboarding-connect-success-reveal" : ""}`}
+          className={`stack-y-3 ${connectionMotionPhase === "success" ? "onboarding-connect-success-reveal" : ""}`}
           data-motion-state={connectionMotionPhase}
           data-testid={computerOnline ? "onboarding-computer-connected" : undefined}
         >
+          {showAccessNotice && !recovering ? <ComputerAccessNotice density="sm" /> : null}
           {/* The SAME component Add Computer uses. Platform-specific shell commands stay in
               the shared builder/guide so onboarding cannot invent a WSL or daemon-only
               Windows path that disagrees with the Computer page. */}
-          {recovering ? (
+          {recoveringThisDevice && computerHost && hostServerSlug ? (
+            <UseThisComputerCard
+              host={computerHost}
+              serverSlug={hostServerSlug}
+              serverName={hostServerName}
+            />
+          ) : null}
+          {recovering && !recoveringThisDevice ? (
             <OfflineComputerRecovery
               computers={recoveryComputers}
               serverSlug={serverSlug ?? null}
@@ -349,7 +488,15 @@ export default function ServerSetupComputerRuntimeStep({
               onStartOver={onStartOver}
             />
           ) : null}
-          {recovering ? null : (
+          {!recovering && useHost && computerHost && hostServerSlug ? (
+            // The one "Add This Mac" flow, inline: the same steps as Add Computer's dialog.
+            <AddThisMac host={computerHost} serverSlug={hostServerSlug} serverName={hostServerName} onStart={onUseThisComputer} errorText={onboardingErrorText} testId="onboarding-desktop-enable" listedOutcome={hostOutcome} />
+          ) : null}
+          {!recovering && useHost && !anotherMachine ? (
+            <InstallOnAnotherComputer onOpen={showAnotherMachine} className="mt-3" />
+          ) : null}
+          {desktopFirst && !computerOnline ? <SetupDesktopDownload offer={desktopOffer} /> : null}
+          {recovering || (useHost && !anotherMachine) || hostPending || desktopFirst ? null : (
             <>
               <ComputerCommandGuide
                 computerCommand={setupCommand}
@@ -358,23 +505,45 @@ export default function ServerSetupComputerRuntimeStep({
                 windowsComputerCommand={windowsComputerSetupCommand}
                 windowsComputerInstallCommand={windowsComputerInstallCommand}
                 onPlatformChange={setPlatform}
+                onCopy={onCopyCommand}
               />
               {/* Instructions are for someone who has not run it yet; once the computer is
                   online they are just history. The log takes over. */}
               {computerOnline ? null : <ConnectComputerInstructions platform={platform} />}
             </>
           )}
-          {recovering ? null : (
+          {recovering || (useHost && !anotherMachine) || (desktopFirst && !computerOnline) ? null : (
           <ConnectProgressLog
+            listRef={connectLogRef}
+            showApproval={(!useHost || anotherMachine) && !hostPending && !desktopFirst}
             computerName={computer?.name ?? null}
             computerOnline={computerOnline}
             waiting={verifyingComputer}
             runtimeReady={ready}
             runtimeNames={detectedRuntimeNames}
             runtimesReported={runtimesReported}
+            runtimeSignInNeeded={signInNeeded}
           />
           )}
         </div>
+
+        {/* Online, and no usable runtime list: detection did not finish, or an
+            older Computer stayed quiet. Mounted per wait, so each new quiet wait
+            (offline -> online again, or after an answer) starts its own 15 s; a
+            Check again that came back without an answer shows it at once. */}
+        {runtimesHintReason ? (
+          <RuntimesNotReportedHint
+            // A different Computer is a new wait.
+            key={computer?.id}
+            reason={runtimesHintReason}
+            immediate={recheckState.status === "failed"}
+            computerName={computer?.name ?? formatMessage({ id: "onboarding.computerRuntime.yourComputer" })}
+            canCheckAgain={computer?.canRescanRuntimes === true && !(recheckState.status === "failed" && recheckState.error === "forbidden")}
+            onCheckAgain={checkAgain}
+            checkAgainRef={checkAgainRef}
+            onStartOver={canReset ? onStartOver : undefined}
+          />
+        ) : null}
 
         {/* No separate "Detect Runtime" step. Runtime detection is not something the
             user does, it is something that happens; the log above ticks it off as it
@@ -387,16 +556,18 @@ export default function ServerSetupComputerRuntimeStep({
             not a finding, it is simply an unanswered question — rendering the box there
             made it appear and vanish again the moment the list landed. The log's
             "Detecting runtime…" spinner is the honest thing to show while we wait. */}
-        {runtimeVisible && !ready && runtimeAnswered ? (
+        {runtimeVisible && ((!ready && runtimeAnswered && !detectingRuntimes) || signInNeeded) ? (
         <Card
           variant="inset"
           className={connectionMotionPhase === "handoff" ? "onboarding-runtime-reveal" : undefined}
           data-motion-state={connectionMotionPhase}
         >
           <CardHeader>
-            <CardTitle render={<h2>{formatMessage({ id: "onboarding.computerRuntime.noRuntimeTitle" })}</h2>} className="text-subhead font-bold" />
+            <CardTitle render={<h2>{formatMessage({ id: signInNeeded ? "onboarding.computerRuntime.signInTitle" : "onboarding.computerRuntime.noRuntimeTitle" })}</h2>} className="text-subhead font-bold" />
             <CardDescription render={<p />}>
-              {formatMessage({ id: "onboarding.computerRuntime.noRuntimeBody" })}
+              {helperText(signInNeeded
+                ? formatMessage({ id: "onboarding.computerRuntime.signInBody" }, { computer: computer?.name ?? formatMessage({ id: "onboarding.computerRuntime.yourComputer" }), name: formatMessage({ id: "agent.create.cindyName" }) })
+                : formatMessage({ id: "onboarding.computerRuntime.noRuntimeBody" }), { why: "recovery", about: "runtime" })}
             </CardDescription>
           </CardHeader>
 
@@ -412,6 +583,8 @@ export default function ServerSetupComputerRuntimeStep({
               expanded={activeExpandedRuntimeId === runtime.id}
               onToggle={toggleExpandedRuntime}
               onCopyInstallCommand={onCopyInstallCommand}
+              signIn={signInOf(runtime.id)}
+              signInTarget={signInTarget}
             />
           ))}
 
@@ -426,6 +599,8 @@ export default function ServerSetupComputerRuntimeStep({
               onToggle={toggleExpandedRuntime}
               onCopyInstallCommand={onCopyInstallCommand}
               quiet={!runtime.detected}
+              signIn={signInOf(runtime.id)}
+              signInTarget={signInTarget}
             />
           ))}
           {showOwnApiKey ? (
@@ -438,11 +613,18 @@ export default function ServerSetupComputerRuntimeStep({
           </div>
         </Card>
         ) : null}
-      </div>
+      </ScrollArea>
 
-      <footer className="flex shrink-0 flex-col-reverse gap-3 border-t border-line-seam px-5 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-9">
+      {/* Stacked below md, the phone breakpoint: the pink button full width, the escape links under it. */}
+      <footer className="flex shrink-0 flex-col-reverse gap-3 border-t border-line-seam px-5 py-3 sm:px-9 md:flex-row md:items-center md:justify-between">
         <div className="flex min-w-0 items-center gap-3">
-          <SetupSessionFooter disabled={loading} showServerSettings />
+          <SetupSessionFooter
+            disabled={loading}
+            showServerSettings
+            onUseCloudAgent={hostedCindyTestEntry ? onUseCloudAgent : undefined}
+            useCloudAgentBusy={hostingCindy}
+            onLeave={onLeaveSetup}
+          />
         </div>
         <Button
           type="button"
@@ -450,7 +632,7 @@ export default function ServerSetupComputerRuntimeStep({
           disabled={loading || !ready}
           size="lg"
           variant="accent"
-          className="w-full sm:w-auto"
+          className="w-full md:w-auto"
         >
           {formatMessage({
             id: loading ? "onboarding.computerRuntime.saving" : "onboarding.computerRuntime.next",
@@ -482,43 +664,6 @@ export default function ServerSetupComputerRuntimeStep({
  * says so in the same words; onboarding is finally reusing the answer instead of shipping
  * a second opinion.
  */
-function RecoveryCommandRow({
-  command,
-  testId,
-  copied,
-  onCopy,
-}: {
-  command: string;
-  testId: string;
-  copied: string | null;
-  onCopy: (command: string) => void;
-}) {
-  const { formatMessage } = useIntl();
-  const handleCopy = useCallback(() => onCopy(command), [command, onCopy]);
-  return (
-    <div className="flex items-center gap-2">
-      <code
-        className="min-h-10 min-w-0 flex-1 rounded-control border border-line-hairline bg-layer-code px-3 py-2.5 font-mono text-mono-code text-foreground break-all"
-        data-testid={testId}
-      >
-        {command}
-      </code>
-      <Tooltip content={formatMessage({ id: "onboarding.computerRuntime.copyCommand" }, { command })}>
-        <Button
-          type="button"
-          onClick={handleCopy}
-          size="icon-sm"
-          variant="outline"
-          className="shrink-0"
-          aria-label={formatMessage({ id: "onboarding.computerRuntime.copyCommand" }, { command })}
-        >
-          {copied === command ? <Check size={14} /> : <Copy size={14} />}
-        </Button>
-      </Tooltip>
-    </div>
-  );
-}
-
 function OfflineComputerRecovery({
   computers,
   serverSlug,
@@ -558,7 +703,7 @@ function OfflineComputerRecovery({
   const anyLegacyDaemon = computers.some((c) => c.isComputer === false);
 
   return (
-    <div className="space-y-4" data-testid="onboarding-offline-recovery">
+    <div className="stack-y-4" data-testid="onboarding-offline-recovery">
       <div className="flex items-center gap-2">
         <Terminal size={18} className="shrink-0 text-foreground-muted" />
         <p className="text-subhead font-bold text-foreground">
@@ -572,7 +717,7 @@ function OfflineComputerRecovery({
       </div>
 
       {computers.length > 0 ? (
-        <ul className="space-y-2" data-testid="onboarding-offline-computer-list">
+        <ul className="stack-y-2" data-testid="onboarding-offline-computer-list">
           {computers.map((c) => {
             const lastSeen = formatRelativeTime(c.lastHeartbeat, locale);
             return (
@@ -631,7 +776,7 @@ function OfflineComputerRecovery({
                   drift the catalog ratchet just caught. */}
               {formatMessage({ id: "machine.detail.offlineDiagnosticsPrompt" })}
             </p>
-            <div className="space-y-2">
+            <div className="stack-y-2">
               <RecoveryCommandRow command="raft-computer status" testId="onboarding-recovery-status" copied={copied} onCopy={copy} />
               <RecoveryCommandRow command="raft-computer doctor" testId="onboarding-recovery-doctor" copied={copied} onCopy={copy} />
               <RecoveryCommandRow command="raft-computer restart" testId="onboarding-recovery-restart" copied={copied} onCopy={copy} />
@@ -656,7 +801,7 @@ function OfflineComputerRecovery({
                 : "onboarding.computerRuntime.startOverPromptOne",
             })}
           </span>
-          <TextLink onClick={onStartOver} data-testid="onboarding-recovery-start-over">
+          <TextLink variant="strong" onClick={onStartOver} data-testid="onboarding-recovery-start-over">
             {formatMessage({ id: "onboarding.computerRuntime.startOver" })}
           </TextLink>
         </div>
@@ -665,14 +810,10 @@ function OfflineComputerRecovery({
   );
 }
 
-function ConnectProgressLog({
-  computerName,
-  computerOnline,
-  waiting,
-  runtimeReady,
-  runtimeNames,
-  runtimesReported = false,
-}: {
+interface ConnectProgressInput {
+  // The first line narrates the CLI's browser approval; a host app connects
+  // without one, so it has nothing to report there.
+  showApproval?: boolean;
   computerName: string | null;
   computerOnline: boolean;
   waiting: boolean;
@@ -680,9 +821,19 @@ function ConnectProgressLog({
   runtimeNames: readonly string[];
   // The computer has answered the runtime question, whatever the answer was.
   runtimesReported?: boolean;
-}) {
-  const { formatMessage } = useIntl();
-  const lines: Array<{ key: string; text: string; done: boolean; pending: boolean; failed?: boolean }> = [
+  /** Detected, and every usable runtime is signed out: the runtime line takes the rows' warning mark. */
+  runtimeSignInNeeded?: boolean;
+}
+
+export type ConnectProgressLine = { key: string; text: string; done: boolean; pending: boolean; failed?: boolean; attention?: boolean };
+
+/** What the connect step reports, line by line (the log; on Raft Desktop, Add This Mac's finished state). */
+function connectProgressLines(
+  formatMessage: ReturnType<typeof useIntl>["formatMessage"],
+  { showApproval = true, computerName, computerOnline, waiting, runtimeReady, runtimeNames, runtimesReported = false, runtimeSignInNeeded = false }: ConnectProgressInput,
+): ConnectProgressLine[] {
+  const lines: ConnectProgressLine[] = [];
+  if (showApproval) lines.push(
     {
       key: "approve",
       text: formatMessage({
@@ -693,7 +844,7 @@ function ConnectProgressLog({
       done: waiting || computerOnline,
       pending: !waiting && !computerOnline,
     },
-  ];
+  );
 
   if (waiting || computerOnline) {
     lines.push({
@@ -737,15 +888,24 @@ function ConnectProgressLog({
               ? "onboarding.computerRuntime.logNoRuntime"
               : "onboarding.computerRuntime.logDetecting",
           }),
-      done: runtimeReady,
+      done: runtimeReady && !runtimeSignInNeeded,
       pending: !runtimeReady && !detectionFailed,
       failed: detectionFailed,
+      attention: runtimeReady && runtimeSignInNeeded,
     });
   }
+  return lines;
+}
 
+function ConnectProgressLog({ listRef, ...props }: ConnectProgressInput & { listRef?: Ref<HTMLOListElement> }) {
+  const { formatMessage } = useIntl();
+  const lines = connectProgressLines(formatMessage, props);
   return (
     <ol
-      className="space-y-1.5 font-mono text-mono-meta"
+      ref={listRef}
+      // Focusable from code only: a pressed Check again hands focus here.
+      tabIndex={-1}
+      className="stack-y-1.5 font-mono text-mono-meta outline-none"
       aria-live="polite"
       data-testid="onboarding-connect-log"
     >
@@ -754,7 +914,7 @@ function ConnectProgressLog({
           key={line.key}
           className="flex items-start gap-2"
           data-line={line.key}
-          data-state={line.done ? "done" : line.failed ? "failed" : line.pending ? "pending" : "idle"}
+          data-state={line.done ? "done" : line.failed ? "failed" : line.attention ? "attention" : line.pending ? "pending" : "idle"}
         >
           <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center" aria-hidden="true">
             {line.done ? (
@@ -765,11 +925,14 @@ function ConnectProgressLog({
               <span className="flex size-4 items-center justify-center rounded-sticker border-[1.5px] border-sticker-ink bg-warning text-sticker-ink">
                 <X size={10} strokeWidth={3} />
               </span>
+            ) : line.attention ? (
+              // The rows' "not signed in" mark (DS Status, warning).
+              <Status variant="warning" />
             ) : line.pending ? (
               <Spinner size="sm"  aria-label={formatMessage({ id: "common.loadingLabel" })} />
             ) : null}
           </span>
-          <span className={line.done || line.failed ? "font-bold text-foreground" : "text-foreground-muted"}>{line.text}</span>
+          <span className={line.done || line.failed || line.attention ? "font-bold text-foreground" : "text-foreground-muted"}>{line.text}</span>
         </li>
       ))}
     </ol>
@@ -804,7 +967,7 @@ function ConnectComputerInstructions({ platform }: { platform: "mac-linux" | "wi
 
   return (
     <ol
-      className="space-y-2 text-callout text-foreground-muted"
+      className="stack-y-2 text-callout text-foreground-muted"
       aria-label={formatMessage({ id: "onboarding.computerRuntime.instructionsAria" })}
       data-testid="onboarding-computer-instructions"
     >
@@ -823,160 +986,3 @@ function ConnectComputerInstructions({ platform }: { platform: "mac-linux" | "wi
   );
 }
 
-
-function RuntimeGroupLabel({ children, note }: { children: ReactNode; note?: string }) {
-  return (
-    <div className="px-3.5 pb-1 pt-3">
-      <SectionEyebrow>{children}</SectionEyebrow>
-      {note ? <span className="ml-2 text-caption text-foreground-hint">{note}</span> : null}
-    </div>
-  );
-}
-
-function RuntimeRow({
-  runtime,
-  computerName,
-  expanded,
-  onToggle,
-  onCopyInstallCommand,
-  quiet = false,
-}: {
-  runtime: ServerSetupRuntimeCatalogEntry;
-  computerName: string | null;
-  expanded: boolean;
-  onToggle: (runtimeId: string) => void;
-  onCopyInstallCommand?: (runtimeId: string, command: string) => void;
-  quiet?: boolean;
-}) {
-  const { formatMessage } = useIntl();
-  const command = RUNTIME_INSTALL_COMMANDS[runtime.id];
-  const runtimeId = runtime.id;
-  const handleToggle = useCallback(() => onToggle(runtimeId), [onToggle, runtimeId]);
-  // Says so where the click happened, instead of throwing a toast across the screen.
-  const [copied, setCopied] = useState(false);
-  return (
-    <>
-    <Separator />
-    <div className={expanded ? "bg-info-soft" : ""}>
-      <button
-        type="button"
-        className={`flex min-h-11 w-full items-center gap-2.5 px-3.5 py-2 text-left outline-none hover:bg-fill-pressed focus-visible:shadow-[inset_0_0_0_2px_var(--foreground)] ${quiet ? "text-foreground-hint" : "text-foreground"}`}
-        aria-expanded={expanded}
-        onClick={handleToggle}
-      >
-        <span className={`flex shrink-0 items-center justify-center rounded-sticker bg-fill-muted font-mono text-mono-meta font-bold text-foreground-muted ${runtime.recommended ? "size-[27px]" : "size-6"}`}>
-          {runtime.abbreviation}
-        </span>
-        <span className={`min-w-0 flex-1 font-semibold ${runtime.recommended ? "text-callout" : "text-footnote"}`}>
-          {runtime.displayName}
-        </span>
-        {/* DS StatusChip: a soft wash, a square pixel, one word. */}
-        <Badge variant={runtime.detected ? "success" : "muted"} appearance="soft" className="shrink-0">
-          <Status variant={runtime.detected ? "success" : "default"} aria-hidden="true" />
-          {formatMessage({
-            id: runtime.detected
-              ? "onboarding.computerRuntime.detected"
-              : "onboarding.computerRuntime.notDetected",
-          })}
-        </Badge>
-        <ChevronRight size={16} className={`shrink-0 text-foreground-muted transition-transform ${expanded ? "rotate-90" : ""}`} />
-      </button>
-      {expanded ? (
-        <div className="px-3.5 pb-3 pl-12 text-footnote text-foreground-muted">
-          {runtime.detected ? (
-            <p>
-              {/* Was a sentence plus a leading-space fragment concatenated in JSX.
-                  Two whole messages instead: a translation cannot be expected to
-                  produce a trailing clause that happens to start with a space. */}
-              {formatMessage(
-                {
-                  id: runtime.id === "claude"
-                    ? "onboarding.computerRuntime.runtimeFoundBestTested"
-                    : "onboarding.computerRuntime.runtimeFound",
-                },
-                {
-                  computer: computerName ?? formatMessage({ id: "onboarding.computerRuntime.yourComputer" }),
-                  b: (chunks: ReactNode) => <strong key="b" className="text-foreground">{chunks}</strong>,
-                },
-              )}
-            </p>
-          ) : (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p>
-                {formatMessage(
-                  { id: "onboarding.computerRuntime.runtimeInstallHint" },
-                  {
-                    runtime: runtime.displayName,
-                    b: (chunks: ReactNode) => <strong key="b" className="text-foreground">{chunks}</strong>,
-                  },
-                )}
-              </p>
-              {command && onCopyInstallCommand ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onCopyInstallCommand(runtime.id, command);
-                    setCopied(true);
-                    setClockTimeout(() => setCopied(false), 2_000);
-                  }}
-                  className="inline-flex items-center gap-1 rounded-control font-semibold text-foreground underline decoration-[1.5px] underline-offset-[3px] outline-none focus-visible:shadow-focus"
-                >
-                  {copied ? <Check size={12} strokeWidth={3} /> : <Copy size={12} />}
-                  {formatMessage({
-                    id: copied
-                      ? "onboarding.computerRuntime.copied"
-                      : "onboarding.computerRuntime.copyInstallCommand",
-                  })}
-                </button>
-              ) : null}
-            </div>
-          )}
-        </div>
-      ) : null}
-    </div>
-    </>
-  );
-}
-
-function OwnApiKeyRow({
-  expanded,
-  onToggle,
-  onOpenSettings,
-}: {
-  expanded: boolean;
-  onToggle: () => void;
-  onOpenSettings?: () => void;
-}) {
-  const { formatMessage } = useIntl();
-  return (
-    <>
-    <Separator />
-    <div className={expanded ? "bg-info-soft" : ""}>
-      <button type="button" className="flex min-h-11 w-full items-center gap-2.5 px-3.5 py-2 text-left text-foreground outline-none hover:bg-fill-pressed focus-visible:shadow-[inset_0_0_0_2px_var(--foreground)]" aria-expanded={expanded} onClick={onToggle}>
-        <span className="flex size-6 shrink-0 items-center justify-center rounded-sticker bg-fill-muted text-foreground-muted">
-          <KeyRound size={14} />
-        </span>
-        <span className="min-w-0 flex-1 text-footnote font-semibold">
-          {formatMessage({ id: "onboarding.computerRuntime.ownApiKey" })}
-        </span>
-        <Badge variant="muted" appearance="soft" className="shrink-0">
-          {formatMessage({ id: "onboarding.computerRuntime.notSet" })}
-        </Badge>
-        <ChevronRight size={16} className={`shrink-0 text-foreground-muted transition-transform ${expanded ? "rotate-90" : ""}`} />
-      </button>
-      {expanded ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 pb-3 pl-12 text-footnote text-foreground-muted">
-          <p>
-            {formatMessage({ id: "onboarding.computerRuntime.ownApiKeyHint" })}
-          </p>
-          {onOpenSettings ? (
-            <button type="button" onClick={onOpenSettings} className="rounded-control font-semibold text-foreground underline decoration-[1.5px] underline-offset-[3px] outline-none focus-visible:shadow-focus">
-              {formatMessage({ id: "onboarding.computerRuntime.addApiKey" })}
-            </button>
-          ) : null}
-        </div>
-      ) : null}
-    </div>
-    </>
-  );
-}

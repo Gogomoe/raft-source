@@ -1,25 +1,57 @@
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
-import { errorClassOf, safeAddTraceEvent } from "../tracing/semanticTrace";
+import { errorClassOf, recordTraceEvent, safeAddTraceEvent } from "../tracing/semanticTrace";
 import type http from "node:http";
-import { SOCKET_NOT_SERVER_MEMBER_ERROR } from "@botiverse/raft-shared";
+import type { CorsOptions } from "cors";
+import {
+  AGENT_ACTIVITY_SUBSCRIBE_EVENT,
+  AGENT_ACTIVITY_SUBSCRIBE_MAX_IDS,
+  AGENT_ACTIVITY_SUBSCRIBED_EVENT,
+  AGENT_ACTIVITY_SUBSCRIPTIONS_CAPABILITY,
+  AGENT_ACTIVITY_UNSUBSCRIBE_EVENT,
+  agentActivityCapableServerRoom,
+  agentActivityRoom,
+  asServerId,
+  SOCKET_NOT_SERVER_MEMBER_ERROR,
+  SOCKET_SSO_REQUIRED_ERROR,
+  socketHandshakeCapabilities,
+} from "@botiverse/raft-shared";
 import { hostname } from "node:os";
 import { Server, type Socket } from "socket.io";
 import { createAdapter } from "@socket.io/redis-adapter";
-import { verifyActiveAccessToken, verifyToken } from "../middleware/auth";
+import { verifyActiveAccessTokenWithAccount, verifyToken } from "../middleware/auth";
 import { isRedisAvailable, getRedisPub, getRedisSub } from "../redis";
 import * as serverService from "../services/serverService";
 import * as channelService from "../services/channelService";
+import * as agentService from "../services/agentService";
+import type { AgentFinder } from "../services/agentMemberListPolicy";
 import * as messageService from "../services/messageService";
-import { socketConnectedClients, socketDisconnects, syncResumeTotal } from "../metrics";
-import { parseSocketClientKind, socketClientKindRoom, socketServerGuestsRoom, socketUserServerRoom, type SocketClientKind } from "./platformScope";
+import { socketConnectedClients, socketDisconnects } from "../metrics";
+import { attachSyncHandlers } from "./syncResume";
+import { isSocketClientKind, parseSocketClientKind, SOCKET_CLIENT_KINDS, socketClientKindRoom, socketServerGuestsRoom, socketUserServerRoom, type SocketClientKind } from "./platformScope";
 import { fanoutWithAck } from "./fanout";
-import { attachDesktopAttentionHandler } from "./desktopAttentionEvents";
+import { attachPresenceActivityHandler } from "./presenceEvents";
+import { registerNotificationSocketServer } from "../services/notifications/dispatcher";
 import { onSocketAccessRevoked, type SocketAccessRevocation } from "./accessRevocation";
+import { socketsFailingSso, SSO_SOCKET_RECHECK_MS } from "../services/sso/ssoEnforcement";
+import { isDraining, recordDrainRefusal } from "../services/drainState";
 import { publishLocalChannelUpdate } from "../services/channelRealtimeEvents";
 import { getActorServerRoleInServer } from "../lib/actorPermissions";
+import { registerThreadFollowerSocketServer, unregisterThreadFollowerSocketServer } from "../services/threadFollowerRealtimeService";
+import { registeredObjectKind } from "../apps/firstPartyApps";
+import { attachObjectWatchHandlers, type ObjectWatchResolver } from "./objectWatch";
 
 const HEARTBEAT_INTERVAL_MS = 15_000;
-const RESUME_LIMIT = 500;
+
+/**
+ * `object:watch`'s check (socket/objectWatch.ts): the registered kind's own
+ * read rule (AppObjectKind.watch) as the socket's person in its server; a
+ * kind that registered none is never watched.
+ */
+const resolveObjectWatch: ObjectWatchResolver = async (kind, viewer, ref) => {
+  const watch = registeredObjectKind(kind)?.objectKind.watch;
+  if (!watch) return null;
+  return watch({ userId: viewer.userId, serverId: asServerId(viewer.serverId), sessionFamilyId: viewer.sessionFamilyId }, ref);
+};
 const socketHost = hostname();
 
 type SocketHandshakeAuth =
@@ -68,25 +100,233 @@ export function stripSocketTraceMetadata(value: unknown, depth = 0): unknown {
   return output;
 }
 
+/** The connect-time member room lookup retries from this, doubling, up to the max (plus jitter). */
+export const MEMBER_ROOM_JOIN_RETRY_BASE_MS = 1_000;
+export const MEMBER_ROOM_JOIN_RETRY_MAX_MS = 60_000;
+/** Emitted once when the first member room lookup fails: the socket is degraded until `rooms:joined`. */
+export const SOCKET_ROOMS_JOIN_FAILED_EVENT = "rooms:join_failed";
+
+/** The wait before retry `failures` (1-based): exponential, capped, with jitter in [50%, 100%]. */
+export function memberRoomJoinRetryDelayMs(failures: number, random: () => number = Math.random): number {
+  const capped = Math.min(MEMBER_ROOM_JOIN_RETRY_BASE_MS * 2 ** (failures - 1), MEMBER_ROOM_JOIN_RETRY_MAX_MS);
+  return Math.round(capped * (0.5 + random() * 0.5));
+}
+
+type MemberRoomSocket = {
+  readonly connected: boolean;
+  join(room: string): unknown;
+  emit(event: string, ...args: unknown[]): unknown;
+};
+
+function sleepUnlessAborted(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    }
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+/**
+ * Join every channel and DM room the member belongs to, then emit
+ * `rooms:joined` (the client's signal that a gap sync is safe). A failed
+ * lookup is retried in the background for the socket's lifetime (1 s
+ * doubling to 60 s, with jitter) and the socket stays connected: dropping it
+ * would have every client reconnect, and query again, in a loop while the
+ * database is slow. The first failure emits `rooms:join_failed` once; the
+ * client treats the connection as degraded (no channel `message:new` yet)
+ * and re-reads what is on screen on each heartbeat until `rooms:joined`.
+ * Stops when the socket disconnects (`signal`).
+ */
+export async function joinMemberConversationRooms(
+  socket: MemberRoomSocket,
+  listConversations: () => Promise<Array<{ id: string }>>,
+  options: {
+    signal?: AbortSignal;
+    sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+    random?: () => number;
+    onAttemptFailed?: (attempt: number, error: unknown) => void;
+  } = {},
+): Promise<"joined" | "gone"> {
+  const sleep = options.sleep ?? sleepUnlessAborted;
+  const live = () => socket.connected && !options.signal?.aborted;
+  for (let failures = 0; live(); ) {
+    try {
+      const conversations = await listConversations();
+      if (!live()) return "gone";
+      for (const conversation of conversations) socket.join(`channel:${conversation.id}`);
+      // Signal client that room setup is complete — safe to gap-sync
+      socket.emit("rooms:joined");
+      return "joined";
+    } catch (error) {
+      failures += 1;
+      options.onAttemptFailed?.(failures, error);
+      if (!live()) return "gone";
+      if (failures === 1) socket.emit(SOCKET_ROOMS_JOIN_FAILED_EVENT);
+      await sleep(memberRoomJoinRetryDelayMs(failures, options.random), options.signal);
+    }
+  }
+  return "gone";
+}
+
 /** Every channel type goes through canUserAccessChannel on join:channel;
  * kept as an explicit contract for the socket tests. */
 export function requiresSocketChannelAccessCheck(_channelType: string): boolean {
   return true;
 }
 
-export function setupSocket(server: http.Server, corsOrigin: string | string[]) {
-  const io = new Server(server, {
-    cors: {
-      origin: corsOrigin,
-      credentials: true,
-    },
-  });
+/** The agent ids of a subscribe/unsubscribe body (`{ agentIds }`): strings only, deduped, at most AGENT_ACTIVITY_SUBSCRIBE_MAX_IDS. */
+export function parseAgentActivitySubscriptionIds(value: unknown): string[] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+  const ids = (value as Record<string, unknown>).agentIds;
+  if (!Array.isArray(ids)) return [];
+  return [...new Set(ids.filter((id): id is string => typeof id === "string" && id.length > 0 && id.length <= 64))].slice(0, AGENT_ACTIVITY_SUBSCRIBE_MAX_IDS);
+}
+
+/**
+ * Join this socket to the detailed-activity rooms of the agents it may see:
+ * only a capable, non-guest member socket, and only agents of its own server
+ * that its user may find (exactly the agents whose detail the server room
+ * carries for them: another person's assistant is not one, agentEventRoom;
+ * joint agents keep their stripped projection push). Answers with the ids
+ * joined.
+ */
+export async function subscribeSocketToAgentActivity(
+  socket: Pick<Socket, "join" | "emit" | "connected">,
+  input: { userId: string; serverId: string | null; serverRole: string | null | undefined; capable: boolean; body: unknown },
+  filterAgentIdsInServer: (serverId: string, ids: readonly string[], finder: AgentFinder) => Promise<Set<string>> = agentService.filterAgentIdsInServer,
+): Promise<string[]> {
+  const ids = parseAgentActivitySubscriptionIds(input.body);
+  let joined: string[] = [];
+  if (input.serverId && input.capable && input.serverRole !== "guest" && ids.length > 0) {
+    try {
+      const allowed = await filterAgentIdsInServer(input.serverId, ids, { userId: input.userId });
+      joined = ids.filter((id) => allowed.has(id));
+    } catch {
+      // A failed read fails closed: nothing joined.
+      joined = [];
+    }
+  }
+  if (!socket.connected) return [];
+  for (const id of joined) socket.join(agentActivityRoom(id));
+  socket.emit(AGENT_ACTIVITY_SUBSCRIBED_EVENT, { agentIds: joined });
+  return joined;
+}
+
+export const SOCKET_DISCONNECTED_EVENT = "server.socket.disconnected";
+
+// Every reason Socket.IO's server gives a "disconnect" listener. Anything else
+// is reported as "other", so the attribute stays a short fixed set.
+const SOCKET_DISCONNECT_REASONS: ReadonlySet<string> = new Set([
+  "transport error",
+  "transport close",
+  "forced close",
+  "ping timeout",
+  "parse error",
+  "server shutting down",
+  "forced server close",
+  "client namespace disconnect",
+  "server namespace disconnect",
+]);
+
+/**
+ * Attributes of the trace event for one browser or app socket disconnecting:
+ * why, how long it had been connected, and what kind of client it was. No
+ * user, server or socket id. The Prometheus counter beside it has the totals
+ * by reason; this adds the time and the task, so drops can be set against a
+ * deploy's drain (`slock.server.drain_started`) per old task.
+ */
+export function socketDisconnectTraceAttrs(input: {
+  reason: unknown;
+  transport: unknown;
+  clientKind: unknown;
+  connectedAtMs: number;
+  nowMs: number;
+}): Record<string, string | number> {
+  const reason = typeof input.reason === "string" && SOCKET_DISCONNECT_REASONS.has(input.reason)
+    ? input.reason.replaceAll(" ", "_")
+    : "other";
+  return {
+    event_kind: "socket_disconnect",
+    reason,
+    transport: input.transport === "websocket" || input.transport === "polling" ? input.transport : "other",
+    client_kind: isSocketClientKind(input.clientKind) ? input.clientKind : "other",
+    connected_ms: Math.max(0, Math.round(input.nowMs - input.connectedAtMs)),
+  };
+}
+
+/** Sockets this process holds right now, by client kind, as flat trace attributes. */
+export function countSocketClients(sockets: Iterable<{ data: { clientKind?: unknown } }>): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const kind of SOCKET_CLIENT_KINDS) counts[`socket_clients_${kind}`] = 0;
+  for (const socket of sockets) {
+    const key = `socket_clients_${isSocketClientKind(socket.data.clientKind) ? socket.data.clientKind : "other"}`;
+    counts[key] = (counts[key] ?? 0) + 1;
+  }
+  return counts;
+}
+
+/**
+ * Engine.IO middleware: once this task is draining, a NEW session (a request
+ * without a `sid`) is refused with 503 at the handshake. The going-away
+ * spread only closes the sockets open at drain start, and for a few seconds
+ * after it the ALB still routes reconnecting tabs here; a tab accepted then
+ * was hard-cut ~190 s later at deregistration expiry, a second drop
+ * (deployment thread 3f292dc3). Requests of sessions that already exist keep
+ * working until the spread closes them.
+ *
+ * Refused at the engine level, not with an `io.use` error: socket.io-client
+ * does not reconnect after a middleware error, but a failed handshake is a
+ * transport connect failure, so the client's reconnection backoff applies
+ * and keeps growing (the client never reached "connected", so it does not
+ * reset): no connect/close loop against the draining task.
+ */
+export function refuseSocketHandshakeWhileDraining(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  next: (err?: unknown) => void,
+): void {
+  if (!isDraining() || new URL(req.url ?? "", "http://localhost").searchParams.has("sid")) {
+    next();
+    return;
+  }
+  recordDrainRefusal("socketio");
+  const isUpgrade = (req as http.IncomingMessage & { upgrade?: boolean }).upgrade === true
+    || req.headers.upgrade?.toLowerCase() === "websocket";
+  if (isUpgrade) {
+    // WebSocket-first handshake: Engine.IO hands middlewares a stand-in
+    // response whose writeHead is a no-op, so the 503 goes on the raw socket.
+    const socket = res.socket;
+    if (socket) {
+      socket.on("error", () => {});
+      if (socket.writable) socket.write("HTTP/1.1 503 Service Unavailable\r\nSlock-Reason: server_draining\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      socket.destroy();
+    }
+    return;
+  }
+  res.writeHead(503, { "Content-Type": "application/json", Connection: "close" });
+  res.end(JSON.stringify({ code: "server_draining", message: "This server is restarting; reconnect" }));
+}
+
+/** `cors`: the API's (webCorsOptions), so a polling preflight is answered as any API path's. */
+export function setupSocket(server: http.Server, cors: CorsOptions) {
+  const io = new Server(server, { cors });
+  io.engine.use(refuseSocketHandshakeWhileDraining);
 
   // Use Redis adapter for multi-replica broadcast when Redis is available
   if (isRedisAvailable()) {
     io.adapter(createAdapter(getRedisPub(), getRedisSub()));
     console.log("[Socket] Redis adapter enabled — multi-replica broadcasts active");
   }
+  // The notification dispatcher's socket transports emit on this server.
+  registerNotificationSocketServer(io);
+  // So does a thread's `thread:followers-updated` when an agent follows it again.
+  registerThreadFollowerSocketServer(io);
+  server.once("close", () => unregisterThreadFollowerSocketServer(io));
 
   // Track only pending transports, not a global epoch or permanent per-user
   // tombstones. An unrelated user's revocation cannot poison this handshake.
@@ -105,7 +345,8 @@ export function setupSocket(server: http.Server, corsOrigin: string | string[]) 
         if (affected && members) affected = typeof socket.data.userId !== "string" || !members.has(socket.data.userId);
       } else {
         affected = socket.data.userId === revocation.userId
-          && (!revocation.familyId || socket.data.familyId === revocation.familyId);
+          && (!revocation.familyId || socket.data.familyId === revocation.familyId)
+          && (!revocation.entryServerId || socket.data.serverId === revocation.entryServerId);
       }
       if (!affected) continue;
       socket.data.accessRevoked = true;
@@ -129,6 +370,15 @@ export function setupSocket(server: http.Server, corsOrigin: string | string[]) 
     await fanoutWithAck(io, "access:revoked", revocation);
   });
   server.once("close", unsubscribeRevocation);
+  // Require SSO (RFC 083 §6.2): this replica's own sockets, re-checked every few minutes.
+  const ssoRecheck = setInterval(() => {
+    const live = [...io.of("/").sockets.values()].filter((socket) => typeof socket.data.userId === "string" && typeof socket.data.familyId === "string");
+    void socketsFailingSso(live.map((socket) => ({ socket, userId: socket.data.userId as string, familyId: socket.data.familyId as string })))
+      .then((failing) => { for (const { socket } of failing) socket.conn.close(); })
+      .catch((error) => console.error("[Socket] SSO re-check failed:", serializeErrorForLog(error)));
+  }, SSO_SOCKET_RECHECK_MS);
+  ssoRecheck.unref();
+  server.once("close", () => clearInterval(ssoRecheck));
   io.on("channel:publish", async (
     channel: { id: string; serverId: string },
     acknowledge: (result: { ok: boolean }) => void,
@@ -168,7 +418,8 @@ export function setupSocket(server: http.Server, corsOrigin: string | string[]) 
       socket.data.serverId = serverId;
       pendingHandshakes.add(socket);
       socket.conn.once("close", () => pendingHandshakes.delete(socket));
-      const payload = await verifyActiveAccessToken(token);
+      const verified = await verifyActiveAccessTokenWithAccount(token, { ssoFresh: true });
+      const payload = verified?.payload ?? null;
       if (!payload) {
         pendingHandshakes.delete(socket);
         return next(new Error("Invalid or expired token"));
@@ -188,6 +439,13 @@ export function setupSocket(server: http.Server, corsOrigin: string | string[]) 
         }
         socket.data.serverRole = await getActorServerRoleInServer(serverId, "user", payload.sub);
       }
+      // Require SSO (RFC 083 §6.2), for every socket of the person (its user room carries every
+      // Server's DMs and thread replies): refused here, and closed when the SSO sign-in stops counting.
+      if (verified!.ssoRequiredBy) {
+        pendingHandshakes.delete(socket);
+        return next(new Error(SOCKET_SSO_REQUIRED_ERROR));
+      }
+      socket.data.ssoExpiresAt = verified!.ssoExpiresAt?.getTime() ?? null;
 
       if (socket.data.accessRevoked) {
         pendingHandshakes.delete(socket);
@@ -220,6 +478,9 @@ export function setupSocket(server: http.Server, corsOrigin: string | string[]) 
       socket.conn.close();
       return;
     }
+    const ssoExpiresAt = typeof socket.data.ssoExpiresAt === "number" ? socket.data.ssoExpiresAt : null;
+    // setTimeout caps at ~24.8 days; a longer max age is re-checked at the next reconnect.
+    const ssoTimer = ssoExpiresAt ? setTimeout(() => socket.conn.close(), Math.min(Math.max(0, ssoExpiresAt - Date.now()), 2_147_000_000)) : null;
     socket.use((packet, next) => {
       for (let idx = 1; idx < packet.length; idx += 1) {
         packet[idx] = stripSocketTraceMetadata(packet[idx]);
@@ -227,6 +488,7 @@ export function setupSocket(server: http.Server, corsOrigin: string | string[]) 
       next();
     });
 
+    const connectedAtMs = Date.now();
     const transport = socket.conn.transport.name; // "websocket" or "polling"
     socketConnectedClients.labels(transport).inc();
 
@@ -237,6 +499,7 @@ export function setupSocket(server: http.Server, corsOrigin: string | string[]) 
     });
 
     const { userId, serverId, clientKind, serverRole } = socket.data;
+    const agentActivityCapable = socketHandshakeCapabilities(socket.handshake.auth).has(AGENT_ACTIVITY_SUBSCRIPTIONS_CAPABILITY);
     const userRoom = `user:${userId}`;
     const clientKindRoom = socketClientKindRoom(userId, clientKind);
 
@@ -260,53 +523,31 @@ export function setupSocket(server: http.Server, corsOrigin: string | string[]) 
       // the server without exposing the server-room broadcasts to them.
       socket.join(serverRole === "guest" ? socketServerGuestsRoom(serverId) : `server:${serverId}`);
       socket.join(socketUserServerRoom(userId, serverId));
+      // A client that declared the capability gets coarse agent state here
+      // and detailed activity only for the agents it subscribes to.
+      if (serverRole !== "guest" && agentActivityCapable) socket.join(agentActivityCapableServerRoom(serverId));
 
       // Join all channels and DMs so the client receives message:new for unread tracking
-      (async () => {
-        try {
-          const [chans, dms] = await Promise.all([
-            channelService.listChannels(serverId, userId),
-            channelService.listDMChannels(serverId, userId),
-          ]);
-          if (!socket.connected) return;
-          for (const ch of [...chans, ...dms]) {
-            socket.join(`channel:${ch.id}`);
-          }
-        } catch (err) {
-          console.error("[Socket] Failed to join channel rooms:", serializeErrorForLog(err));
-        }
-        // Signal client that room setup is complete — safe to gap-sync
-        if (socket.connected) socket.emit("rooms:joined");
-      })();
+      const roomJoin = new AbortController();
+      socket.once("disconnect", () => roomJoin.abort());
+      void joinMemberConversationRooms(socket, async () => {
+        const [chans, dms] = await Promise.all([
+          channelService.listChannels(serverId, userId),
+          channelService.listDMChannels(serverId, userId),
+        ]);
+        return [...chans, ...dms];
+      }, {
+        signal: roomJoin.signal,
+        onAttemptFailed: (attempt, err) => {
+          console.error("[Socket] Failed to join channel rooms:", { attempt, socketId: socket.id, serverId, error: serializeErrorForLog(err) });
+        },
+      });
     }
 
-    // P0: Session resume — client sends last known seq, server replays missed messages
-    socket.on("sync:resume", async ({ lastSeq }: { lastSeq: number }) => {
-      if (!lastSeq || lastSeq <= 0) return;
-      if (!serverId) return;
-
-      try {
-        const missed = await messageService.syncMessages(
-          lastSeq,
-          undefined, // all channels
-          RESUME_LIMIT,
-          serverId,
-          undefined,
-          userId,
-        );
-
-        const currentSeq = missed.length > 0
-          ? Math.max(...missed.map(m => m.seq))
-          : lastSeq;
-
-        const hasMore = missed.length >= RESUME_LIMIT;
-        syncResumeTotal.labels(hasMore ? "has_more" : "ok").inc();
-        if (socket.connected) socket.emit("sync:resume:response", { messages: missed, currentSeq, hasMore });
-      } catch (err) {
-        syncResumeTotal.labels("error").inc();
-        console.error("[Socket] sync:resume failed:", serializeErrorForLog(err));
-      }
-    });
+    // P0: Session resume — client sends last known seq (and its sync horizon),
+    // server replays missed messages; `sync:horizon` returns the current
+    // horizon. Contract and paging rule: ./syncResume.ts.
+    attachSyncHandlers(socket, { userId, serverId });
 
     // P2: Application-layer heartbeat with current max seq. Redis sync is kept
     // once per replica/server instead of once per connected socket.
@@ -318,25 +559,69 @@ export function setupSocket(server: http.Server, corsOrigin: string | string[]) 
       }, HEARTBEAT_INTERVAL_MS);
     }
 
+    // Acknowledges every join attempt with `channel:joined` or `channel:join_denied`
+    // ({ channelId }). Rooms joined here (thread rooms, rooms of channels the user
+    // is not a member of) are not covered by `rooms:joined`.
+    // `channel:joined` means only that this socket is now in `channel:<id>` and will
+    // receive every later broadcast TO THAT ROOM. It does not say what is broadcast
+    // there: thread replies reach `channel:<threadId>` only when the parent is a
+    // public channel (messageService); under a private/dm/joint parent they go to
+    // the followers' `user:<id>` rooms instead. Clients must combine the ack with
+    // that rule (mobile treats it as a delivery signal for public-parent threads only).
     socket.on("join:channel", async (channelId: string) => {
       if (typeof channelId !== "string" || !serverId) return;
+      let joined = false;
       try {
-        if (!await channelService.canUserAccessChannel(channelId, userId, serverId)) return;
-        if (socket.connected) socket.join(`channel:${channelId}`);
+        if (await channelService.canUserAccessChannel(channelId, userId, serverId) && socket.connected) {
+          socket.join(`channel:${channelId}`);
+          joined = true;
+        }
       } catch {
         // Malformed IDs and failed authorization reads must fail closed.
       }
+      if (socket.connected) socket.emit(joined ? "channel:joined" : "channel:join_denied", { channelId });
     });
 
     socket.on("leave:channel", (channelId: string) => {
       socket.leave(`channel:${channelId}`);
     });
 
-    attachDesktopAttentionHandler(socket, { userId, clientKind });
+    socket.on(AGENT_ACTIVITY_SUBSCRIBE_EVENT, (body: unknown) => {
+      void subscribeSocketToAgentActivity(socket, { userId, serverId, serverRole, capable: agentActivityCapable, body });
+    });
+
+    socket.on(AGENT_ACTIVITY_UNSUBSCRIBE_EVENT, (body: unknown) => {
+      for (const id of parseAgentActivitySubscriptionIds(body)) socket.leave(agentActivityRoom(id));
+    });
+
+    // An open page's object (an Artifact's viewer): its rooms, after the app's read check (./objectWatch.ts).
+    attachObjectWatchHandlers(socket, { userId, serverId: serverId ?? null, sessionFamilyId: typeof socket.data.familyId === "string" ? socket.data.familyId : null }, resolveObjectWatch);
+
+    // Agent read progress was removed (agent_read_progress_v0, #raft-feature-flag:#9).
+    // Older web and desktop clients still send these; accept and ignore them.
+    // They never needed an answer: the flag was off, and they ignore one.
+    socket.on("read_progress:watch", () => {});
+    socket.on("read_progress:unwatch", () => {});
+
+    attachPresenceActivityHandler(socket, { userId, clientKind });
 
     socket.on("disconnect", (reason) => {
+      if (ssoTimer) clearTimeout(ssoTimer);
       socketConnectedClients.labels(socket.conn.transport.name).dec();
       socketDisconnects.labels(reason).inc();
+      // Handlers here run outside a request's trace root, so this is recorded
+      // as an event of its own. It must never throw into the cleanup below.
+      try {
+        recordTraceEvent(SOCKET_DISCONNECTED_EVENT, socketDisconnectTraceAttrs({
+          reason,
+          transport: socket.conn.transport.name,
+          clientKind,
+          connectedAtMs,
+          nowMs: Date.now(),
+        }));
+      } catch (error) {
+        console.warn("[Socket] Failed to record disconnect trace event:", serializeErrorForLog(error));
+      }
       if (heartbeatTimer) {
         clearInterval(heartbeatTimer);
         heartbeatTimer = null;

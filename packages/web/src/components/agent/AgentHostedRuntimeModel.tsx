@@ -3,6 +3,7 @@ import { useIntl } from "react-intl";
 import { Spinner } from "@botiverse/raft-ui";
 import type { HostedAgentModelView } from "@botiverse/raft-shared";
 import api from "../../api/client";
+import { hostedPanelHidden } from "./hostedPanelRefusal";
 import SectionEyebrow from "../ui/SectionEyebrow";
 import { RuntimeChoiceCombobox } from "./RuntimeChoiceCombobox";
 import type { RuntimeOption } from "./RuntimeConfigFields";
@@ -29,10 +30,10 @@ function statusOf(err: unknown): number | undefined {
 
 /**
  * The model of a hosted (provider-backed) agent. The provider offers a fixed
- * list and a default; a pick is stored by the provider and used from the
- * agent's next turn (no restart). While an administrator decides the model
- * (`locked`), it is shown read-only. Hidden when the agent is not hosted or
- * the caller may not see it (4xx on load).
+ * list and a default; a pick is stored by the provider and takes effect right
+ * away. While an administrator decides the model (`locked`), it is shown
+ * read-only. Hidden when the agent is not hosted or the caller may not see it
+ * (4xx on load).
  */
 export function AgentHostedRuntimeModel({ agentId }: { agentId: string }) {
   const { formatMessage } = useIntl();
@@ -45,9 +46,8 @@ export function AgentHostedRuntimeModel({ agentId }: { agentId: string }) {
       const { data } = await api.get<HostedAgentModelView>(hostedRuntimeModelPath(agentId));
       setState({ kind: "ready", view: data });
     } catch (err) {
-      const status = statusOf(err);
       // 409 = not provisioned yet: show nothing until it is.
-      setState(status && status < 500 && status !== 429 ? { kind: "hidden" } : { kind: "error" });
+      setState(hostedPanelHidden(err) ? { kind: "hidden" } : { kind: "error" });
     }
   }, [agentId]);
 
@@ -89,6 +89,8 @@ export function AgentHostedRuntimeModel({ agentId }: { agentId: string }) {
     } catch (err) {
       const status = statusOf(err);
       setState({ kind: "ready", view });
+      // refusal-ok: status only: 422 the model isn't offered any more, 409 the choice is locked or the
+      // agent not ready (both re-read; a not-ready agent then hides the panel).
       setNotice(status === 422 ? "not_offered" : status === 409 ? "locked" : "failed");
       // The list or the lock changed under us: show what the provider has now.
       if (status === 422 || status === 409) await load();
@@ -102,7 +104,7 @@ export function AgentHostedRuntimeModel({ agentId }: { agentId: string }) {
   // Where the server may not pick (`antiproton_model_picker` off), Raft decides: no picker at all.
   if (state.kind === "hidden" || (state.kind === "ready" && !hostedModelPickerShown(view))) return null;
   return (
-    <div className="border-t border-line-hairline px-5 py-4" data-testid="agent-hosted-runtime-model">
+    <div className="border-t border-line-hairline px-(--surface-inset) py-4" data-testid="agent-hosted-runtime-model">
       <SectionEyebrow as="div" className="mb-2">
         {formatMessage({ id: "agent.detail.hostedModel.title" })}
       </SectionEyebrow>
@@ -113,14 +115,14 @@ export function AgentHostedRuntimeModel({ agentId }: { agentId: string }) {
           {formatMessage({ id: "agent.detail.hostedModel.loadFailed" })}
         </p>
       ) : view!.locked ? (
-        <div className="space-y-1" data-testid="agent-hosted-runtime-model-locked">
+        <div className="stack-y-1" data-testid="agent-hosted-runtime-model-locked">
           <p className={view!.label ? "text-callout text-foreground" : "break-all font-mono text-mono-meta text-foreground"}>{view!.label ?? view!.model}</p>
           <p className="text-caption text-foreground-hint">
             {formatMessage({ id: "agent.detail.hostedModel.locked" })}
           </p>
         </div>
       ) : (
-        <div className="space-y-1.5">
+        <div className="stack-y-1.5">
           <RuntimeChoiceCombobox
             options={options}
             value={view!.source === "default" ? "" : view!.model ?? ""}
@@ -135,19 +137,19 @@ export function AgentHostedRuntimeModel({ agentId }: { agentId: string }) {
               {formatMessage({ id: "agent.detail.hostedModel.adminDefault" })}
             </p>
           )}
-          <p className={!saving && (notice === "failed" || notice === "not_offered") ? "text-caption font-semibold text-warning-strong" : "text-caption text-foreground-hint"} aria-live="polite" data-testid="agent-hosted-runtime-model-notice">
-            {saving
-              ? formatMessage({ id: "agent.detail.hostedModel.saving" })
-              : notice === "saved"
-                ? formatMessage({ id: "agent.detail.hostedModel.saved" })
-                : notice === "not_offered"
-                  ? formatMessage({ id: "agent.detail.hostedModel.notOffered" })
-                  : notice === "locked"
-                    ? formatMessage({ id: "agent.detail.hostedModel.lockedOnSave" })
-                    : notice === "failed"
-                      ? formatMessage({ id: "agent.detail.hostedModel.saveFailed" })
-                      : formatMessage({ id: "agent.detail.hostedModel.hint" })}
-          </p>
+          {(saving || notice !== null) && (
+            <p className={!saving && (notice === "failed" || notice === "not_offered") ? "text-caption font-semibold text-warning-strong" : "text-caption text-foreground-hint"} aria-live="polite" data-testid="agent-hosted-runtime-model-notice">
+              {saving
+                ? formatMessage({ id: "agent.detail.hostedModel.saving" })
+                : notice === "saved"
+                  ? formatMessage({ id: "agent.detail.hostedModel.saved" })
+                  : notice === "not_offered"
+                    ? formatMessage({ id: "agent.detail.hostedModel.notOffered" })
+                    : notice === "locked"
+                      ? formatMessage({ id: "agent.detail.hostedModel.lockedOnSave" })
+                      : formatMessage({ id: "agent.detail.hostedModel.saveFailed" })}
+            </p>
+          )}
         </div>
       )}
     </div>

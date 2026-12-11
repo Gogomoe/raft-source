@@ -18,6 +18,7 @@
  * punching through it.
  */
 import { memo, useMemo } from "react";
+import type { MouseEvent } from "react";
 import { useIntl } from "react-intl";
 import { Pencil } from "lucide-react";
 import {
@@ -42,6 +43,8 @@ import type { ServerMember } from "../../store/serverStore";
 import type { ThreadReplyPreview } from "../../store/threadRepliesReadModel";
 import { resolveMessageSenderMember } from "../../utils/messageSenderMember";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
+import { extractQuoteReplyPreviewText } from "@botiverse/raft-shared";
+import { messageCardFallbackText } from "../../utils/messageCardFallbackText";
 
 const MAX_INLINE_PREVIEWS = 3;
 
@@ -57,7 +60,7 @@ export interface InlineThreadRepliesProps {
   replyCount: number;
   unreadCount: number;
   hasDraft: boolean;
-  onOpenThread: () => void;
+  onOpenThread: (event: MouseEvent<HTMLButtonElement>) => void;
   channelParticipantAgentsById?: ReadonlyMap<string, Agent>;
   channelParticipantMembersById?: ReadonlyMap<string, ServerMember>;
 }
@@ -127,9 +130,6 @@ function ReplyAvatar({
       context="compact-list"
       type="human"
       humanAvatarUrl={member?.avatarUrl ?? reply.senderAvatarUrl}
-      gravatarHash={member?.gravatarHash ?? null}
-      email={member?.email ?? null}
-      humanPlaceholder={!member?.avatarUrl && !member?.gravatarHash && !member?.email && !reply.senderAvatarUrl}
     />
   );
 }
@@ -201,7 +201,7 @@ export const InlineThreadReplies = memo(function InlineThreadReplies({
       // mb-px: the card frame's bottom sits one pixel above the text baseline
       // that the 24 rhythm is measured from; Josh's measure of the followed
       // case reads 23 without it. The DS replies block (fill-muted, 13/18,
-      // 480 max) is the recipe's.
+      // a content card's width, 560 max) is the recipe's.
       className="mb-px"
     >
       {countLabel}
@@ -226,7 +226,7 @@ export const InlineThreadReplies = memo(function InlineThreadReplies({
               {reply.senderDisplayName || reply.senderName}
             </MessageRepliesItemSender>
             <MessageRepliesItemContent className={previewSizeClass}>
-              {reply.preview}
+              {extractQuoteReplyPreviewText(messageCardFallbackText(reply.preview))}
             </MessageRepliesItemContent>
             <MessageRepliesItemTime
               dateTime={reply.createdAt}

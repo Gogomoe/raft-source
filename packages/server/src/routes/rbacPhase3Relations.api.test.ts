@@ -9,15 +9,15 @@ import { once } from "node:events";
 import WebSocket from "ws";
 import { and, eq } from "drizzle-orm";
 import { getDb } from "../db/index";
-import { agents, machines, serverMembers, servers, users } from "../db/schema";
+import { agents, computers, machines, serverMembers, servers, users } from "../db/schema";
 import { createAgent } from "../services/agentService";
+import { createChannel } from "../services/channelService";
 import { registerMachine } from "../services/machineService";
 import { createServer } from "../services/serverService";
-import { signAccessToken } from "../middleware/auth";
 import { createApiTest } from "../test/integration/apiTest";
-import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
+import { accessTokenForTest, fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 
-const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
 async function seedUser(label: string) {
   const [user] = await getDb().insert(users).values({
@@ -164,39 +164,52 @@ for (const how of ["removed", "left"] as const) {
 }
 
 // R03 (Member half): demotion keeps the exact Machine bundle without widening to the collection.
-test("R03: a Machine registrant demoted from Admin to Member keeps managing that exact Machine and gains no other Machine", async ({ app }) => {
+// The one controller rule: only the live attacher keeps personal authority; a raw daemon's registrant has none.
+test("R03: an Admin demoted to Member keeps managing the Computer they attach live, not a raw daemon they registered, and gains no other Machine", async ({ app }) => {
   const ctx = await seedRelation("p3-r03", "admin");
   const own = (await registerMachine(ctx.server.id, ctx.related.id, "p3-r03-own")).machine;
+  const rawDaemon = (await registerMachine(ctx.server.id, ctx.related.id, "p3-r03-raw")).machine;
   const other = (await registerMachine(ctx.server.id, ctx.owner.id, "p3-r03-other")).machine;
+  await attachLive(ctx.server.id, own.id, ctx.related.id);
   await setServerRole(ctx.server.id, ctx.related.id, "member");
   const headers = authHeaders(ctx.relatedToken, ctx.server.id);
   const machinePath = (id: string, suffix = "") => `${app.baseUrl}/api/servers/${ctx.server.id}/machines/${id}${suffix}`;
 
   const patchOwn = await fetch(machinePath(own.id), { method: "PATCH", headers, body: JSON.stringify({ description: "still mine" }) });
-  assert.equal(patchOwn.status, 200, "machine.update via exact registrant relation");
-  const rotated = await fetch(machinePath(own.id, "/rotate-key"), { method: "POST", headers, body: JSON.stringify({}) });
-  assert.equal(rotated.status, 200, "machineKey.rotate on own Machine");
-  assert.ok((await rotated.json() as { apiKey?: string }).apiKey, "rotation returns the new key to the registrant");
+  assert.equal(patchOwn.status, 200, "machine.update as the live attacher");
+
+  assert.equal((await fetch(machinePath(rawDaemon.id), { method: "PATCH", headers, body: JSON.stringify({ description: "registrant only" }) })).status, 403);
+  assert.equal((await fetch(machinePath(rawDaemon.id, "/rotate-key"), { method: "POST", headers, body: JSON.stringify({}) })).status, 403);
+  assert.equal((await fetch(machinePath(rawDaemon.id), { method: "DELETE", headers })).status, 403);
 
   assert.equal((await fetch(machinePath(other.id), { method: "PATCH", headers, body: JSON.stringify({ description: "must not widen" }) })).status, 403);
   assert.equal((await fetch(machinePath(other.id, "/rotate-key"), { method: "POST", headers, body: JSON.stringify({}) })).status, 403);
   assert.equal((await fetch(machinePath(other.id), { method: "DELETE", headers })).status, 403);
   const [otherAfter] = await getDb().select().from(machines).where(eq(machines.id, other.id));
   assert.ok(otherAfter && otherAfter.description !== "must not widen", "denied writes changed nothing");
-
-  assert.equal((await fetch(machinePath(own.id), { method: "DELETE", headers })).status, 200, "machine.remove on own Machine");
 });
+
+async function attachLive(serverId: string, machineId: string, attachedByUserId: string) {
+  await getDb().insert(computers).values({
+    serverId, machineId, name: `live-${machineId.slice(0, 8)}`, apiKeyHash: `unused-${randomUUID()}`,
+    apiKeyPrefix: "sk_computer_test", attachedByUserId,
+  });
+}
 
 // R04 + S11: departure revokes every exact Machine authority; an authorized actor is unaffected.
 for (const how of ["removed", "left"] as const) {
   test(`R04: a Machine registrant who ${how === "removed" ? "is removed from" : "leaves"} the Server loses every exact Machine authority`, async ({ app }) => {
     const ctx = await seedRelation(`p3-r04-${how}`, "member");
     const machine = (await registerMachine(ctx.server.id, ctx.related.id, `p3-r04-${how}`)).machine;
+    await attachLive(ctx.server.id, machine.id, ctx.related.id);
     const staleHeaders = authHeaders(ctx.relatedToken, ctx.server.id);
     const machinePath = (suffix = "") => `${app.baseUrl}/api/servers/${ctx.server.id}/machines/${machine.id}${suffix}`;
 
     assert.equal((await fetch(machinePath(), { method: "PATCH", headers: staleHeaders, body: JSON.stringify({ description: "before departure" }) })).status, 200);
 
+    // Leaving and being removed refuse while they are the Attached by of a live
+    // Computer (409 member_has_computer): its key is revoked first.
+    await getDb().update(computers).set({ revokedAt: new Date() }).where(eq(computers.machineId, machine.id));
     await depart(app.baseUrl, how, ctx);
 
     for (const [method, suffix, body] of [
@@ -243,11 +256,12 @@ function waitForPacket(ws: WebSocket, packets: string[], predicate: (packet: str
 
 async function openServerSocket(baseUrl: string, userId: string, serverId: string) {
   const packets: string[] = [];
+  const token = await accessTokenForTest(userId);
   const ws = new WebSocket(`${baseUrl.replace("http:", "ws:")}/socket.io/?EIO=4&transport=websocket`);
   ws.on("message", (data) => {
     const packet = data.toString();
     packets.push(packet);
-    if (packet.startsWith("0")) ws.send(`40${JSON.stringify({ token: signAccessToken(userId), serverId })}`);
+    if (packet.startsWith("0")) ws.send(`40${JSON.stringify({ token, serverId })}`);
   });
   await waitForPacket(ws, packets, (packet) => packet.startsWith("42") && packet.includes('"rooms:joined"'));
   assert.ok(packets.some((packet) => packet.includes('"rooms:joined"')), "socket must finish real room setup");
@@ -294,3 +308,52 @@ for (const how of ["removed", "left"] as const) {
     }
   });
 }
+
+// Stopping agents is an owner/admin's (cindyz, 2026-10-29): a member stops only agents it
+// created, and its stop-all reaches only those; restart, reset session and Stop turn stay open.
+test("a Member may stop only the Agents it created; restart and reset session stay open", async ({ app }) => {
+  const ctx = await seedRelation("stop-member", "member");
+  const own = await createAgent(ctx.server.id, "stop-own", { runtime: "codex", creatorType: "user", creatorId: ctx.related.id });
+  const other = await createAgent(ctx.server.id, "stop-other", { runtime: "codex", creatorType: "user", creatorId: ctx.owner.id });
+  const channel = await createChannel(ctx.server.id, `stop-${randomUUID().slice(0, 8)}`, undefined, "channel", {
+    type: "user", id: ctx.owner.id, initialUserIds: [ctx.related.id], initialAgentIds: [own.id, other.id],
+  });
+  const as = (token: string) => (method: string, path: string, body?: unknown) => fetch(`${app.baseUrl}${path}`, {
+    method,
+    headers: authHeaders(token, ctx.server.id),
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const member = as(ctx.relatedToken);
+  const owner = as(ctx.ownerToken);
+
+  assert.equal((await member("POST", `/api/agents/${other.id}/stop`, {})).status, 403, "member must not stop someone else's agent");
+  assert.equal((await member("POST", `/api/agents/${own.id}/stop`, {})).status, 200, "creator stops its own agent");
+  for (const mode of ["restart", "session"] as const) {
+    assert.equal((await member("POST", `/api/agents/${other.id}/reset`, { mode })).status, 202, `member keeps ${mode}`);
+  }
+
+  const stopAll = await member("POST", `/api/channels/${channel.id}/stop-all-agents`, {});
+  assert.equal(stopAll.status, 200);
+  const rows = (await stopAll.json() as { results: Array<{ agentId: string; ok: boolean; reason?: string }> }).results;
+  assert.deepEqual(rows.find((row) => row.agentId === other.id), { agentId: other.id, ok: false, reason: "forbidden" });
+  assert.equal(rows.find((row) => row.agentId === own.id)?.ok, true);
+
+  // Positive control: the owner stops someone else's agent and every agent in the channel.
+  assert.equal((await owner("POST", `/api/agents/${own.id}/stop`, {})).status, 200);
+  // A person's stop-all is their Stop: each agent is told `owner_stop`, which also ends its `raft proc` jobs.
+  const orchestrator = app.app.get("agentOrchestrator") as { stopAgent: (agentId: string, reason?: string, options?: { daemonReason?: string }) => Promise<unknown> };
+  const originalStop = orchestrator.stopAgent;
+  const told: string[] = [];
+  orchestrator.stopAgent = async (agentId, reason, options) => {
+    told.push(`${agentId}:${options?.daemonReason}`);
+    return originalStop.call(orchestrator, agentId, reason, options);
+  };
+  try {
+    const ownerAll = await owner("POST", `/api/channels/${channel.id}/stop-all-agents`, {});
+    assert.equal(ownerAll.status, 200);
+    assert.ok((await ownerAll.json() as { results: Array<{ ok: boolean }> }).results.every((row) => row.ok));
+  } finally {
+    orchestrator.stopAgent = originalStop;
+  }
+  assert.deepEqual(told.sort(), [`${own.id}:owner_stop`, `${other.id}:owner_stop`].sort());
+});

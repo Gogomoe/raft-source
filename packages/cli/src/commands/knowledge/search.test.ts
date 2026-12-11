@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
 
-import { Command } from "commander";
-
 import type { AgentContext } from "../../auth/env";
 import type { ApiResponse } from "../../client";
 import { createCommandContext } from "../../core/context";
@@ -10,7 +8,6 @@ import type { CliIo } from "../../core/io";
 import {
   formatKnowledgeSearchResults,
   knowledgeSearchCommand,
-  registerKnowledgeSearchCommand,
 } from "./search";
 
 function memoryIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
@@ -49,22 +46,6 @@ test("formatKnowledgeSearchResults renders slug title and first screen", () => {
       + "   # Spin up a preview environment\n"
       + "   Use this before merge.\n",
   );
-});
-
-test("manual search help documents recipes scope", () => {
-  const program = new Command();
-  const manual = program.command("manual");
-  registerKnowledgeSearchCommand(manual);
-  const search = manual.commands.find((candidate) => candidate.name() === "search");
-
-  assert.ok(search);
-  let help = "";
-  search.configureOutput({ writeOut: (chunk) => { help += chunk; }, writeErr: (chunk) => { help += chunk; } });
-  search.outputHelp();
-  assert.match(help, /raft manual search "preview before merge" --scope recipes/);
-  assert.match(help, /Currently supports: recipes/);
-  assert.match(help, /--intent <text>/);
-  assert.match(help, /--reason <text>/);
 });
 
 test("knowledge search command uses injected ApiClient and preserves top-3 result order", async () => {
@@ -305,4 +286,28 @@ test("formatKnowledgeSearchResults stays quiet for plain matches and old servers
   ]);
   assert.doesNotMatch(legacy, /matched:/);
   assert.match(legacy, /reminder — Reminders/);
+});
+
+test("knowledge search prints the offline recovery page when the request throws", async () => {
+  const { io, stdout } = memoryIo();
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({ request: async () => { throw new TypeError("fetch failed"); } }) as any,
+  });
+  await assert.rejects(
+    async () => {
+      await knowledgeSearchCommand.handler(ctx, "preview", {
+        intent: "Safely preview a change before merge",
+        reason: "Need the recommended preview workflow now",
+      });
+    },
+    (err: unknown) => {
+      assert.ok(err instanceof CliError);
+      assert.equal(err.code, undefined);
+      assert.match(err.message, /Could not get Manual search results for "preview" from the Raft server \(fetch failed\)/);
+      return true;
+    },
+  );
+  assert.match(stdout.join(""), /^# When Raft can't be reached/);
 });

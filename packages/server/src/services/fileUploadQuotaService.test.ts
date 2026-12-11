@@ -1,5 +1,5 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { openTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -10,16 +10,13 @@ import { createChannel } from "./channelService";
 import { isChannelReadOnlyByBillingFeature } from "./planService";
 import { createServer } from "./serverService";
 import {
+  FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE,
   FileUploadQuotaExceededError,
   buildFileUploadQuotaExceededResponse,
   getFileUploadQuotaSummary,
   withFileUploadQuota,
 } from "./fileUploadQuotaService";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 async function seedUser(label: string) {
   const [user] = await getDb().insert(users).values({
@@ -131,7 +128,7 @@ test("Free upload accounting from the trial is enforced after the trial ends", a
   );
 });
 
-test("Free upload quota exceeded response includes Billing URL and action hint", async () => {
+test("Free upload quota exceeded response includes Billing URL and a next action for a person or an agent", async () => {
   const previousAppUrl = process.env.APP_URL;
   process.env.APP_URL = "https://app.example.test";
   try {
@@ -148,11 +145,46 @@ test("Free upload quota exceeded response includes Billing URL and action hint",
       );
     assert.ok(err instanceof FileUploadQuotaExceededError);
 
-    const body = await buildFileUploadQuotaExceededResponse(server.id, err);
+    // A person (the web upload route) is told to ask an owner.
+    const body = await buildFileUploadQuotaExceededResponse(server.id, err, "human");
     assert.equal(body.errorCode, "FILE_UPLOAD_QUOTA_EXCEEDED");
     assert.equal(body.billingUrl, `https://app.example.test/s/${server.slug}/settings/billing`);
-    assert.match(body.suggestedNextAction, /Settings > Billing/);
-    assert.match(body.suggestedNextAction, new RegExp(`/s/${server.slug}/settings/billing`));
+    assert.equal(body.suggestedNextAction, `Ask a server owner to open Settings > Plan & billing and upgrade to Pro: https://app.example.test/s/${server.slug}/settings/billing`);
+    // An agent says why in the conversation, and may suggest Pro: Raft never requires payment (cindyz).
+    const agentBody = await buildFileUploadQuotaExceededResponse(server.id, err, "agent");
+    assert.deepEqual({ ...agentBody, suggestedNextAction: undefined }, { ...body, suggestedNextAction: undefined }, "only the next action differs");
+    assert.equal(
+      agentBody.suggestedNextAction,
+      `Say in the conversation that the file wasn't uploaded and why. If upgrading to Pro would help the person here, you can suggest that a server owner look at Settings > Plan & billing: https://app.example.test/s/${server.slug}/settings/billing`,
+    );
+  } finally {
+    if (previousAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = previousAppUrl;
+  }
+});
+
+test("AppSumo upload quota exceeded response names the AppSumo plan and Plan & billing, not Pro", async () => {
+  const previousAppUrl = process.env.APP_URL;
+  process.env.APP_URL = "https://app.example.test";
+  try {
+    await openTestDatabase("pglite://");
+    const owner = await seedUser("quota-appsumo-owner");
+    const server = await createServer("Quota AppSumo", `quota-appsumo-${randomUUID()}`, owner.id);
+    const now = new Date("2026-06-23T12:00:00Z");
+    await withFileUploadQuota(server.id, FREE_MONTHLY_FILE_UPLOAD_LIMIT_BYTES, async () => "ok", now);
+    const summary = await getFileUploadQuotaSummary(server.id, now);
+    // The summary an AppSumo server's refusal carries (its lifetime tier's allowance).
+    const err = new FileUploadQuotaExceededError({ ...summary, appsumo: { tier: 1, lifetime: true } }, 1);
+
+    for (const reader of ["human", "agent"] as const) {
+      const body = await buildFileUploadQuotaExceededResponse(server.id, err, reader);
+      assert.equal(body.error, FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE, reader);
+      assert.equal(
+        body.suggestedNextAction,
+        `Ask the server owner to review the AppSumo plan and storage usage in Settings > Plan & billing: https://app.example.test/s/${server.slug}/settings/billing`,
+        reader,
+      );
+    }
   } finally {
     if (previousAppUrl === undefined) delete process.env.APP_URL;
     else process.env.APP_URL = previousAppUrl;

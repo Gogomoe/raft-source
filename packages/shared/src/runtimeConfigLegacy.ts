@@ -13,6 +13,7 @@ import type {
   RuntimeModelConfig,
   RuntimeModelInfo,
 } from "./index";
+import { isCodexAccess, type CodexAccess } from "./runtimeConfigPrimitives";
 
 interface RuntimeConfigLegacyHydrationDeps {
   runtimeConfigVersion: RuntimeConfig["version"];
@@ -35,6 +36,7 @@ interface RuntimeConfigLegacyHydrationDeps {
     envVars?: Record<string, string> | null;
     command?: string | null;
     loadLocalPlugins?: boolean;
+    codexAccess?: CodexAccess;
   }): RuntimeConfig;
 }
 
@@ -188,14 +190,19 @@ function parseProviderConfig(
       && typeof value.apiKey === "string"
       && value.apiKey.trim()
     ) {
-      return { kind: "custom", apiUrl: value.apiUrl.trim(), apiKey: value.apiKey.trim() };
+      return {
+        kind: "custom",
+        apiUrl: value.apiUrl.trim(),
+        apiKey: value.apiKey.trim(),
+        ...(value.authType === "auth_token" ? { authType: "auth_token" as const } : {}),
+      };
     }
     if (value.kind === "custom" && legacyApiUrl?.trim() && legacyApiKey?.trim()) {
       return { kind: "custom", apiUrl: legacyApiUrl.trim(), apiKey: legacyApiKey.trim() };
     }
     return { kind: "default" };
   }
-  if (runtime === "pi") {
+  if (runtime === "pi" || runtime === "pi-sdk") {
     if (!isPlainRecord(value)) return { kind: "default" };
     if (
       value.kind === "pi-builtin"
@@ -226,7 +233,7 @@ function parseModelConfig(
 ): RuntimeModelConfig {
   if (!isPlainRecord(value)) return modelConfigFromLegacy(runtimeModels, runtime, fallback);
   if (value.kind === "custom" && typeof value.name === "string" && value.name.trim()) {
-    return { kind: "custom", name: value.name.trim() };
+    return { kind: "custom", name: value.name.trim(), ...(runtime === "builtin" ? storedCustomModelLimits(value) : {}) };
   }
   if (usesLegacyClaudeCustomProvider && runtime === "claude" && legacyCustomModel?.trim()) {
     return { kind: "custom", name: legacyCustomModel.trim() };
@@ -241,9 +248,29 @@ function parseModelConfig(
   return modelConfigFromLegacy(runtimeModels, runtime, fallback);
 }
 
+/**
+ * A stored custom model's declared limits (#proj-runtime:#50), kept when they
+ * are positive integers (strict writes already bounded them); anything else is
+ * dropped, so the model falls back to the catalog or Raft's default.
+ */
+function storedCustomModelLimits(value: Record<string, unknown>): { contextWindow?: number; maxOutputTokens?: number } {
+  const positive = (field: unknown): field is number => Number.isSafeInteger(field) && (field as number) > 0;
+  return {
+    ...(positive(value.contextWindow) ? { contextWindow: value.contextWindow } : {}),
+    ...(positive(value.maxOutputTokens) ? { maxOutputTokens: value.maxOutputTokens } : {}),
+  };
+}
+
+// index.ts RUNTIME_SERVICE_TIER_ID_PATTERN (this module takes only types from index).
+const SERVICE_TIER_ID_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
+
 function parseModeConfig(value: unknown): RuntimeModeConfig {
   if (!isPlainRecord(value)) return { kind: "default" };
-  if (value.kind === "fast") return { kind: "fast" };
+  if (value.kind === "fast") {
+    return typeof value.serviceTier === "string" && SERVICE_TIER_ID_PATTERN.test(value.serviceTier)
+      ? { kind: "fast", serviceTier: value.serviceTier }
+      : { kind: "fast" };
+  }
   return { kind: "default" };
 }
 
@@ -357,6 +384,10 @@ export function hydrateLegacyRuntimeConfigWithTrace(
     command,
     ...(runtime === "builtin" && typeof storedConfig?.loadLocalPlugins === "boolean"
       ? { loadLocalPlugins: storedConfig.loadLocalPlugins } : {}),
+    // Task #113: an unreadable stored value launches as All Access only on a
+    // Computer whose strict parse already refused it; the Server never stores one.
+    ...(runtime === "codex" && isCodexAccess(storedConfig?.codexAccess)
+      ? { codexAccess: storedConfig.codexAccess } : {}),
   });
   return {
     config,

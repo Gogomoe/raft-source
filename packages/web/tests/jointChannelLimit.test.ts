@@ -1,45 +1,54 @@
 import assert from "node:assert/strict";
 import { createIntl } from "react-intl";
-import { isJointChannelReadOnly, jointChannelGraceEndsAt, jointInviteAcceptErrorMessage } from "../src/utils/jointChannelLimit";
+import { externalFreezeUpcomingAt, isExternalFreezeActive, jointConvertErrorText, jointDisconnectErrorText, jointInviteAcceptErrorMessage, orphanedJointDisconnectErrorText } from "../src/utils/jointChannelLimit";
 import { en as enMessages } from "../src/i18n/messages/en";
-import { zhCn as zhMessages } from "../src/i18n/messages/zh-cn";
 
 const deadline = "2027-01-04T00:00:00.000Z";
 const deadlineMs = Date.parse(deadline);
 
-test("contract v0.3 §18.8: a joint is read-only when locked, or once the local clock reaches the deadline", () => {
-  const grace = { type: "joint", jointBillingLocked: false, jointOverLimitGraceEndsAt: deadline };
-  assert.equal(isJointChannelReadOnly(grace, deadlineMs - 1), false);
-  assert.equal(jointChannelGraceEndsAt(grace, deadlineMs - 1), deadline);
-  // Stale metadata fetched during grace still says unlocked after the deadline.
-  assert.equal(isJointChannelReadOnly(grace, deadlineMs), true);
-  assert.equal(jointChannelGraceEndsAt(grace, deadlineMs), null);
-  assert.equal(isJointChannelReadOnly({ type: "joint", jointBillingLocked: true, jointOverLimitGraceEndsAt: null }, 0), true);
+test("external channel freeze: any channel this server is frozen out of is read-only from externalFreezeAt", () => {
+  const ordinary = { type: "private", externalFreezeAt: deadline };
+  assert.equal(isExternalFreezeActive(ordinary, deadlineMs - 1), false);
+  assert.equal(externalFreezeUpcomingAt(ordinary, deadlineMs - 1), deadline, "the notice before it");
+  assert.equal(isExternalFreezeActive(ordinary, deadlineMs), true, "an ordinary channel too, not only a joint");
+  assert.equal(externalFreezeUpcomingAt(ordinary, deadlineMs), null);
+  assert.equal(isExternalFreezeActive({ type: "joint", externalFreezeAt: deadline }, deadlineMs), true);
+  // Not over: the server sends no time, and nothing changes.
+  assert.equal(isExternalFreezeActive({ type: "private", externalFreezeAt: null }, deadlineMs), false);
+  assert.equal(externalFreezeUpcomingAt({ type: "private" }, deadlineMs), null);
 });
 
-test("within the limit, or not a joint channel, is never read-only", () => {
-  assert.equal(isJointChannelReadOnly({ type: "joint", jointBillingLocked: false, jointOverLimitGraceEndsAt: null }), false);
-  assert.equal(isJointChannelReadOnly({ type: "joint", jointOverLimitGraceEndsAt: "" }), false);
-  assert.equal(isJointChannelReadOnly({ type: "channel", jointBillingLocked: true }), false);
-  assert.equal(jointChannelGraceEndsAt({ type: "joint", jointOverLimitGraceEndsAt: null }), null);
-});
-
-test("a failed joint invite accept explains the limit instead of failing silently", () => {
+// Refusal P3 slice B3 (#wg-ax:#13): the accept route's codes, the joint
+// limits and the guest refusals only picked wording; the server's sentence is
+// shown instead (it already keeps the host's plan from another organisation).
+test("a failed joint invite accept shows the server's sentence, in both shapes", () => {
   const en = createIntl({ locale: "en", messages: enMessages as Record<string, string> });
-  const zh = createIntl({ locale: "zh-cn", messages: zhMessages as Record<string, string> });
-  const failure = (data: Record<string, unknown>) => ({ response: { data } });
+  const refusal = (status: number, data: Record<string, unknown>) => ({ response: { status, data } });
+  const outsider = "This channel's server can't connect more servers right now. Ask the person who invited you.";
+  // The new shape: a sentence beside the code, whatever the code (listed or not).
+  assert.equal(jointInviteAcceptErrorMessage(refusal(409, { error: outsider, code: "joint_channel_plan_limit_reached" }), en.formatMessage), outsider);
+  assert.equal(jointInviteAcceptErrorMessage(refusal(409, { error: "Joint channels are limited to 30 servers.", code: "joint_server_limit" }), en.formatMessage), "Joint channels are limited to 30 servers.");
+  assert.equal(jointInviteAcceptErrorMessage(refusal(409, { error: "This server is already in a channel shared with another server or guests. Upgrade it to connect it to more.", code: "free_external_limit", limitSide: "connecting" }), en.formatMessage), "This server is already in a channel shared with another server or guests. Upgrade it to connect it to more.");
+  assert.equal(jointInviteAcceptErrorMessage(refusal(404, { code: "joint_invite_not_found", error: "Joint channel invite not found" }), en.formatMessage), "Joint channel invite not found");
+  // A codeless sentence (the name collision) as sent.
+  assert.equal(jointInviteAcceptErrorMessage(refusal(409, { error: "Channel name \"ops\" is already taken" }), en.formatMessage), "Channel name \"ops\" is already taken");
+  // The old shape (the code as `error`), a 5xx and no answer: the generic line.
+  assert.equal(jointInviteAcceptErrorMessage(refusal(409, { error: "joint_invite_not_acceptable" }), en.formatMessage), enMessages["channel.joint.acceptFailed"]);
+  assert.equal(jointInviteAcceptErrorMessage(refusal(500, { error: "Failed to accept joint channel invite" }), en.formatMessage), enMessages["channel.joint.acceptFailed"]);
+  assert.equal(jointInviteAcceptErrorMessage(new Error("network"), en.formatMessage), enMessages["channel.joint.acceptFailed"]);
+});
 
-  const freeLimit = failure({ error: "server text", code: "joint_free_server_limit" });
-  assert.equal(
-    jointInviteAcceptErrorMessage(freeLimit, en.formatMessage),
-    "This Joint Channel already has 2 free servers. Upgrade either side to Pro, or have a free server leave, to continue (30 servers max).",
-  );
-  assert.equal(
-    jointInviteAcceptErrorMessage(freeLimit, zh.formatMessage),
-    "这个联合频道已满 2 个免费服务器。把任一方升级到 Pro，或有免费服务器退出后，可以继续加入（总服务器上限 30 个）",
-  );
-  assert.match(jointInviteAcceptErrorMessage(failure({ code: "joint_server_limit" }), en.formatMessage), /limited to 30 servers/);
-  // Other failures keep the server's reason (expired, already taken, not an admin).
-  assert.equal(jointInviteAcceptErrorMessage(failure({ error: "Joint channel invite has expired" }), en.formatMessage), "Joint channel invite has expired");
-  assert.equal(jointInviteAcceptErrorMessage(new Error("network"), en.formatMessage), "Couldn't accept the Joint Channel invite.");
+test("converting and disconnecting a joint channel: the server's sentence; the old shape and a 5xx get the local line", () => {
+  const en = createIntl({ locale: "en", messages: enMessages as Record<string, string> });
+  const refusal = (status: number, data: Record<string, unknown>) => ({ response: { status, data } });
+  const partyLimit = "#launch has too many guests for another server to connect. Remove some guests, then try again.";
+  const guests = "#launch has guests, so this server can't disconnect from it. Remove the guests first, or archive the channel.";
+  assert.equal(jointConvertErrorText(refusal(409, { error: partyLimit, code: "joint_party_limit" }), en.formatMessage), partyLimit);
+  assert.equal(jointConvertErrorText(refusal(409, { error: "joint_party_limit" }), en.formatMessage), enMessages["channel.edit.failedConvertJoint"]);
+  assert.equal(jointDisconnectErrorText(refusal(409, { error: guests, code: "guests_present" }), "Acme", en.formatMessage), guests);
+  assert.equal(jointDisconnectErrorText(refusal(409, { error: "guests_present" }), "Acme", en.formatMessage), "Couldn't disconnect Acme. Try again.");
+  assert.equal(jointDisconnectErrorText(refusal(500, { error: "Failed to disconnect joint channel" }), "Acme", en.formatMessage), "Couldn't disconnect Acme. Try again.");
+  assert.equal(orphanedJointDisconnectErrorText(refusal(409, { error: guests, code: "guests_present" }), en.formatMessage), guests);
+  assert.equal(orphanedJointDisconnectErrorText(refusal(409, { error: "guests_present" }), en.formatMessage), enMessages["settings.orphanedJointChannels.failedDisconnect"]);
+  assert.equal(orphanedJointDisconnectErrorText(new Error("network"), en.formatMessage), enMessages["settings.orphanedJointChannels.failedDisconnect"]);
 });

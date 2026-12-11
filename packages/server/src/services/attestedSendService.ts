@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { and, desc, eq, gt, inArray, lte, not, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, lte, ne, not, sql } from "drizzle-orm";
 
 import { getDb } from "../db/index";
 import {
@@ -13,6 +13,8 @@ import {
   users,
 } from "../db/schema";
 import { addTraceEvent } from "../tracing/semanticTrace";
+import { isWorkerLaunchId } from "@botiverse/raft-shared";
+import { HISTORY_ONLY_SYSTEM_SUBTYPES } from "./systemMessageBornReadRegistry";
 
 export type AttestedSendEventType = "gate_triggered" | "continue" | "silence" | "e1_exempt";
 export type AttestedSendTargetType = "channel" | "dm" | "thread";
@@ -43,6 +45,19 @@ export type FreshnessMessageAnchorOptions = {
     senderType: "user" | "agent";
     senderId: string;
   };
+  /**
+   * The plan's history cutoff (services/historyWindow.ts): only messages
+   * created after it. What the window hides is never unseen; filtering by
+   * time, not by a seq boundary, holds even where seq does not follow
+   * created_at (an external projection keeps its source's time).
+   */
+  createdAfter?: Date;
+  /**
+   * Only people's and agents' words: system notices (lifecycle lines and the
+   * like) are left out. A task write's own checks already cover the state
+   * those lines restate (agentWriteLanding.ts `counts: "chat"`).
+   */
+  chatOnly?: boolean;
 };
 
 /**
@@ -50,20 +65,31 @@ export type FreshnessMessageAnchorOptions = {
  * listed only when every field of its text is either in the actor's request,
  * in the successful response to that request, or the actor's own name
  * (#proj-runtime task #1255). This is not proof the actor read the response.
- * Not listed, so they keep holding: `task.lifecycle_thread` (its text carries
- * the task title; the status-update response does not) and `channel.rename`
- * (its "from" name is read outside the update lock and is not returned). A new
+ * `task.lifecycle_thread` (created from a message, took, released, assigned,
+ * status) names the task's number, title and status, all in the claim /
+ * create / unclaim / assign / update-status response; listed so an agent's
+ * next task write in that conversation is not held on its own line
+ * (#wg-task-v2:98488173). A reassignment's "from @prev" (#wg-task-v2:#29)
+ * names who held the task the actor changed, as the write saw it: the
+ * actor's own act, not news. Not listed, so it keeps holding where
+ * system_messages_history_only is off: `channel.rename` (its "from" name is
+ * read outside the update lock and is not returned; on, as a history-only
+ * notice, it holds nobody). A new
  * kind holds until someone checks it and adds it here.
  */
 export const SELF_CAUSED_FRESHNESS_EXEMPT_SUBTYPES = [
   "agent.join_channel",
   "channel.agent_membership",
+  // "@actor made @agent a channel admin of #ch." (or removed): the actor, the
+  // agent, the channel and the role are all in the set-role request.
+  "channel.agent_admin_role",
   "channel.human_membership",
   "channel.archive",
   "channel.unarchive",
   "task.created_summary",
   "task.assignment_receipt",
   "task.converted_summary",
+  "task.lifecycle_thread",
 ] as const;
 
 function excludeSenderConditions(excludeSender: NonNullable<FreshnessMessageAnchorOptions["excludeSender"]>) {
@@ -101,11 +127,28 @@ export type AgentAttentionMessageAnchor = {
 
 export type AgentAttentionMessageOptions = FreshnessMessageRangeOptions;
 
+/**
+ * The raw-message (thread) path counts messages, not the agent's inbox facts,
+ * so it skips a `history-only` notice written `counts_unread=false` (where
+ * system_messages_history_only is on). Only history-only subtypes: `skip`
+ * rows (also counts_unread=false) hold as they did before the column, so the
+ * flag off changes nothing here. The fact path needs no filter: such a row
+ * has facts only for its subjects.
+ */
 function messageAnchorConditions(channelId: string, options?: FreshnessMessageAnchorOptions) {
-  const conditions = [eq(messages.channelId, channelId)];
+  const conditions = [
+    eq(messages.channelId, channelId),
+    not(and(
+      eq(messages.messageType, "system"),
+      eq(messages.countsUnread, false),
+      inArray(messages.systemSubtype, [...HISTORY_ONLY_SYSTEM_SUBTYPES]),
+    )!),
+  ];
   if (options?.excludeSender) {
     conditions.push(...excludeSenderConditions(options.excludeSender));
   }
+  if (options?.createdAfter) conditions.push(gt(messages.createdAt, options.createdAfter));
+  if (options?.chatOnly) conditions.push(ne(messages.messageType, "system"));
   return conditions;
 }
 
@@ -376,13 +419,25 @@ function agentAttentionConditions(
   if (options?.excludeSender) {
     conditions.push(...excludeSenderConditions(options.excludeSender));
   }
+  // Every query on these facts joins the message row.
+  if (options?.createdAfter) conditions.push(gt(messages.createdAt, options.createdAfter));
+  if (options?.chatOnly) conditions.push(ne(messages.messageType, "system"));
   return conditions;
 }
 
 export async function getLatestAgentAttentionAnchor(
   agentId: string,
   channelId: string,
-  options?: FreshnessMessageAnchorOptions,
+  options?: FreshnessMessageAnchorOptions & {
+    /**
+     * Only facts after this seq: the caller's model-seen boundary. Anything
+     * at or before it cannot be unseen, and without the bound an agent that
+     * wrote most of a channel walked back through every fact of its own
+     * messages (excluded only after the join) on each gated write
+     * (#proj-o11y:#24). Not found means nothing after it, not "no message".
+     */
+    afterSeq?: number;
+  },
 ): Promise<{ seq: number; messageId: string | null }> {
   const db = getDb();
   const [latest] = await db
@@ -392,7 +447,7 @@ export async function getLatestAgentAttentionAnchor(
     })
     .from(inboxNotificationFacts)
     .innerJoin(messages, eq(messages.id, inboxNotificationFacts.messageId))
-    .where(and(...agentAttentionConditions(agentId, channelId, 0, options)))
+    .where(and(...agentAttentionConditions(agentId, channelId, Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.floor(options?.afterSeq ?? 0))), options)))
     .orderBy(desc(inboxNotificationFacts.messageSeq))
     .limit(1);
   return latest ? { seq: latest.seq, messageId: latest.messageId } : { seq: 0, messageId: null };
@@ -434,6 +489,120 @@ export async function listRecentAgentAttentionMessagesAfterSeq(
     .orderBy(desc(inboxNotificationFacts.messageSeq))
     .limit(limit);
   return rows.reverse();
+}
+
+/**
+ * Worker v1 (#raft-airwing-1:#5): the Worker launch a send came from, when the
+ * daemon proxy says so. A Worker posts with its parent's credential; the proxy
+ * sets `X-Agent-Launch-Id` from the Worker's own registration. Any value with
+ * the shared Worker prefix marks the message, unparsed and unbounded by the
+ * trace id pattern: a forged prefix only makes an agent's own post no
+ * baseline (more holds, never fewer), so it needs no further trust.
+ */
+export function workerLaunchIdFromHeaders(headers: Record<string, unknown>): string | null {
+  const raw = headers["x-agent-launch-id"];
+  const values = Array.isArray(raw) ? raw : [raw];
+  const found = values.find((value): value is string => isWorkerLaunchId(typeof value === "string" ? value : null));
+  return found ? found.slice(0, 200) : null;
+}
+
+/**
+ * The agent's own last message in one conversation (a channel's top level, a
+ * thread, a task conversation; each is its own channel row), between
+ * `afterSeq` and `latestSeq`. A send that went through passed this hold, so
+ * the agent was current at that seq: the hold counts only what came after it
+ * (#triage:#591, Tenny #wg-ax msg=c4cca967). Only messages the agent itself
+ * wrote count: not a voice call's post in its name (`voice_call_id`), not
+ * system rows it caused. 0 when there is none in the range.
+ */
+export async function getLatestOwnPostSeq(
+  messageChannelId: string,
+  agentId: string,
+  range: { afterSeq: number; latestSeq: number; createdAfter?: Date | null },
+): Promise<number> {
+  if (range.latestSeq <= range.afterSeq) return 0;
+  const db = getDb();
+  const recent = recentMessagesInRange(messageChannelId, range).as("recent");
+  const [row] = await db
+    .select({ seq: recent.seq })
+    .from(recent)
+    .where(and(
+      eq(recent.senderType, "agent" as const),
+      eq(recent.senderId, agentId),
+      isNull(recent.voiceCallId),
+      isNull(recent.sentByWorkerLaunchId),
+      ne(recent.messageType, "system"),
+    ))
+    .orderBy(desc(recent.seq))
+    .limit(1);
+  return row?.seq ?? 0;
+}
+
+/**
+ * Both baseline lookups run on every send, so they read at most the latest
+ * OWN_POST_BASELINE_SCAN_LIMIT messages of the range, newest first, on
+ * idx_messages_channel_seq (Tenny, #wg-ax msg=f99bbe3a): no index on sender,
+ * no full-channel scan. An own post or replied root further back than that is
+ * not found, which leaves the hold as it was before #triage:#591: counted from
+ * the attested position, or a first touch showing the latest few.
+ */
+export const OWN_POST_BASELINE_SCAN_LIMIT = 200;
+
+function recentMessagesInRange(
+  channelId: string,
+  range: { afterSeq: number; latestSeq: number; createdAfter?: Date | null },
+) {
+  return getDb()
+    .select({
+      id: messages.id,
+      seq: messages.seq,
+      senderType: messages.senderType,
+      senderId: messages.senderId,
+      voiceCallId: messages.voiceCallId,
+      sentByWorkerLaunchId: messages.sentByWorkerLaunchId,
+      messageType: messages.messageType,
+    })
+    .from(messages)
+    .where(and(
+      eq(messages.channelId, channelId),
+      gt(messages.seq, Math.max(0, Math.floor(range.afterSeq))),
+      lte(messages.seq, Math.floor(range.latestSeq)),
+      ...(range.createdAfter ? [gt(messages.createdAt, range.createdAfter)] : []),
+    ))
+    .orderBy(desc(messages.seq))
+    .limit(OWN_POST_BASELINE_SCAN_LIMIT);
+}
+
+/**
+ * Top-level messages of `channelId` in (afterSeq, latestSeq] that the agent
+ * has replied to in their thread: it saw them, so a hold doesn't count them.
+ * Only the root itself; a thread reply says nothing about the rest of the
+ * channel. A joint thread's replies live on the canonical thread and are not
+ * found here, which only means the root still counts. Reads only the latest
+ * OWN_POST_BASELINE_SCAN_LIMIT messages of the range.
+ */
+export async function listRepliedRootSeqs(
+  channelId: string,
+  agentId: string,
+  range: { afterSeq: number; latestSeq: number; createdAfter?: Date | null },
+): Promise<number[]> {
+  if (range.latestSeq <= range.afterSeq) return [];
+  const db = getDb();
+  const recent = recentMessagesInRange(channelId, range).as("recent");
+  const rows = await db
+    .select({ seq: recent.seq })
+    .from(recent)
+    .innerJoin(channels, and(eq(channels.parentMessageId, recent.id), eq(channels.type, "thread")))
+    .where(sql`exists (
+      select 1 from messages own_reply
+      where own_reply.channel_id = ${channels.id}
+        and own_reply.sender_type = 'agent'
+        and own_reply.sender_id = ${agentId}
+        and own_reply.voice_call_id is null
+        and own_reply.sent_by_worker_launch_id is null
+        and own_reply.message_type <> 'system'
+    )`);
+  return rows.map((row) => row.seq);
 }
 
 export async function getThreadParentAnchor(channelId: string): Promise<{ seq: number; messageId: string } | null> {
@@ -507,6 +676,8 @@ export async function getFormalMentionFacts(
   lastSeenSeq: number,
   latestSeq: number,
   excludeExactSeqs?: number[],
+  /** As `FreshnessMessageAnchorOptions.createdAfter`. */
+  createdAfter?: Date,
 ): Promise<{
   count: number;
   firstMessageId: string | null;
@@ -526,13 +697,17 @@ export async function getFormalMentionFacts(
   ];
   const excludedSeqs = normalizedExactSeqs(excludeExactSeqs, lastSeenSeq);
   if (excludedSeqs.length > 0) conditions.push(not(inArray(messageMentions.messageSeq, excludedSeqs)));
-  const rows = await db
+  const select = db
     .select({
       messageId: messageMentions.messageId,
       handleAtSendTime: messageMentions.handleAtSendTime,
     })
-    .from(messageMentions)
-    .where(and(...conditions))
+    .from(messageMentions);
+  const rows = await (createdAfter
+    ? select
+      .innerJoin(messages, eq(messages.id, messageMentions.messageId))
+      .where(and(...conditions, gt(messages.createdAt, createdAfter)))
+    : select.where(and(...conditions)))
     .orderBy(messageMentions.messageSeq);
 
   return {

@@ -5,7 +5,7 @@
 // agent experience.
 
 import type { AgentApiMessageEnvelope } from "../agentApiMessageContract";
-import { formatAgentMessageLine, formatAgentMessageTarget, type AgentMessageLike } from "../agentMessageText";
+import { formatAgentMessageLine, formatAgentMessageTarget, parseAgentExternalSender, type AgentExternalSender, type AgentMessageLike } from "../agentMessageText";
 import type { RaftHintStyle } from "./hint";
 
 export type RaftSenderType = "human" | "agent" | "system" | "third_party_app" | "unknown";
@@ -19,6 +19,9 @@ export interface RaftMessageTask {
   number: number | null;
   status: string | null;
   assigneeName: string | null;
+  /** The assignee's id and kind (`human` / `agent`); null when unassigned or not sent. */
+  assigneeId: string | null;
+  assigneeType: string | null;
 }
 
 export interface RaftMessage {
@@ -30,7 +33,12 @@ export interface RaftMessage {
   /** Where to reply: `#channel`, `#channel:shortid`, `dm:@peer`, `dm:@peer:shortid`, or `agent-event:shortid`. */
   target: string;
   timestamp: string | null;
-  sender: { type: RaftSenderType; name: string | null; description: string | null };
+  /**
+   * `external` is set when the author is not a Raft account (someone mirrored
+   * in from another service): its source and display name. `name` is then
+   * `+<source>:<display name>`, never a Raft handle.
+   */
+  sender: { type: RaftSenderType; name: string | null; description: string | null; external: AgentExternalSender | null };
   content: string;
   attachments: RaftMessageAttachment[];
   /** Whether this message formally @mentions the receiving agent, when the Server said. */
@@ -65,13 +73,23 @@ export function toAgentMessageLike(envelope: AgentApiMessageEnvelope): AgentMess
     sender_type: envelope.sender_type ?? envelope.senderType,
     sender_name: envelope.sender_name ?? envelope.senderName,
     sender_description: envelope.sender_description ?? envelope.senderDescription ?? null,
+    sender_origin: envelope.sender_origin ?? envelope.senderOrigin ?? null,
     sender_timezone: envelope.sender_timezone ?? envelope.senderTimezone ?? null,
+    delegated_by: envelope.delegated_by
+      ?? ((envelope as { delegatedBy?: { name?: unknown } | null }).delegatedBy?.name
+        ? { name: String((envelope as { delegatedBy: { name: unknown } }).delegatedBy.name) }
+        : null),
+    // Raft voice calls: a history read carries the row's `voiceCallId`.
+    posted_by: envelope.posted_by ?? (envelope.voiceCallId ? "voice_call" : null),
     task_status: envelope.task_status ?? envelope.taskStatus ?? null,
     task_number: envelope.task_number ?? envelope.taskNumber ?? null,
     task_assignee_id: envelope.task_assignee_id ?? envelope.taskAssigneeId ?? null,
     task_assignee_type: envelope.task_assignee_type ?? envelope.taskAssigneeType ?? null,
     task_assignee_name: envelope.task_assignee_name ?? envelope.taskAssigneeName ?? null,
+    // The Server's mark on that name (not a live account's own): either shape, so the writer never prints it as a handle.
+    ...(envelope.task_assignee_no_current_handle === true || envelope.taskAssigneeNoCurrentHandle === true ? { task_assignee_no_current_handle: true } : {}),
     task_current_projection: envelope.task_current_projection ?? envelope.taskCurrentProjection ?? null,
+    source_tasks: Array.isArray(envelope.source_tasks) ? envelope.source_tasks : null,
   } as AgentMessageLike;
 }
 
@@ -107,12 +125,19 @@ export function projectRaftMessage(envelope: AgentApiMessageEnvelope, style: Raf
       type: senderType(like.sender_type),
       name: nullableString(like.sender_name),
       description: nullableString(like.sender_description),
+      external: parseAgentExternalSender(like.external_sender),
     },
     content: envelope.content ?? "",
     attachments: (envelope.attachments ?? []).map((a) => ({ id: a.id, filename: a.filename })),
     mentioned: typeof raw.mentioned === "boolean" ? raw.mentioned : null,
     task: taskNumber !== null || taskStatus !== null
-      ? { number: taskNumber, status: taskStatus, assigneeName: nullableString(like.task_assignee_name) }
+      ? {
+          number: taskNumber,
+          status: taskStatus,
+          assigneeName: nullableString(like.task_assignee_name),
+          assigneeId: nullableString(like.task_assignee_id),
+          assigneeType: nullableString(like.task_assignee_type),
+        }
       : null,
     thread: { id: nullableString(envelope.threadId), replyCount: nullableNumber(envelope.replyCount) },
     text: formatAgentMessageLine(like, style),
@@ -136,6 +161,13 @@ function identityFromTarget(target: string): Record<string, string> | null {
     return dm[2]
       ? { channel_type: "thread", channel_name: dm[2], parent_channel_name: dm[1]!, parent_channel_type: "dm" }
       : { channel_type: "dm", channel_name: dm[1]! };
+  }
+  // A lounge's channel name is not in its target: the lounge field carries the address.
+  const lounge = /^lounge:@([^:\s]+)(?::([^:\s]+))?$/i.exec(target);
+  if (lounge) {
+    return lounge[2]
+      ? { channel_type: "thread", channel_name: lounge[2], parent_channel_name: lounge[1]!, parent_channel_type: "channel", lounge_agent_name: lounge[1]! }
+      : { channel_type: "channel", channel_name: lounge[1]!, lounge_agent_name: lounge[1]! };
   }
   const channel = /^#([^:\s]+)(?::([^:\s]+))?$/.exec(target);
   if (channel) {

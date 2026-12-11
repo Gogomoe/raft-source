@@ -4,7 +4,12 @@
     "/.well-known/*",
     "/assets/*",
     "/feedback/assets/*",
-    "/desktop-manifest.json"
+    "/desktop-manifest.json",
+    "/artifacts/*",
+    "/s/*",
+    "/join/*",
+    "/external-invite/*",
+    "/sitemap.xml"
   ],
   "exclude": []
 }

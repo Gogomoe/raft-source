@@ -8,6 +8,9 @@ import { buildClaudeManagedMcpConfig } from "./claudeLaunch";
 import { CLAUDE_CUSTOM_PROVIDER_HOST_ENV_KEYS, LEGACY_CLAUDE_PROVIDER_CONFIG_DIR } from "./claudeProviderIsolation";
 import { subscribeDaemonLogs, type DaemonLogEvent } from "../logger";
 import type { SpawnContext } from "./types";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { __resetManagedMcpRuntimeProxyForTest } from "../managedMcpRuntimeProxy";
 
 const driver = new ClaudeDriver();
 const config = {
@@ -96,7 +99,7 @@ let body = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
   body += chunk;
-  writeFileSync(capturePath, JSON.stringify({ argv: process.argv.slice(2), stdin: body }));
+  writeFileSync(capturePath, JSON.stringify({ argv: process.argv.slice(2), stdin: body, entrypoint: process.env.CLAUDE_CODE_ENTRYPOINT, autoMemory: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY }));
   process.exit(0);
 });
 setTimeout(() => {
@@ -107,24 +110,37 @@ setTimeout(() => {
       { mode: 0o755 },
     );
 
-    const result = await driver.spawn(makeSpawnContext(tmp, {
-      runtimeConfig: {
-        version: 1,
-        runtime: "claude",
-        provider: { kind: "default" },
-        model: { kind: "preset", id: "sonnet" },
-        mode: { kind: "default" },
-        command: fakeClaudePath,
-      },
-    }));
+    // A daemon launched from inside another Claude Code session inherits this.
+    const inheritedEntrypoint = process.env.CLAUDE_CODE_ENTRYPOINT;
+    process.env.CLAUDE_CODE_ENTRYPOINT = "sdk-cli";
+    let result: Awaited<ReturnType<typeof driver.spawn>>;
+    try {
+      result = await driver.spawn(makeSpawnContext(tmp, {
+        runtimeConfig: {
+          version: 1,
+          runtime: "claude",
+          provider: { kind: "default" },
+          model: { kind: "preset", id: "sonnet" },
+          mode: { kind: "default" },
+          command: fakeClaudePath,
+        },
+      }));
+    } finally {
+      if (inheritedEntrypoint === undefined) delete process.env.CLAUDE_CODE_ENTRYPOINT;
+      else process.env.CLAUDE_CODE_ENTRYPOINT = inheritedEntrypoint;
+    }
     await once(result.process, "exit");
 
     const capture = JSON.parse(readFileSync(capturePath, "utf8")) as {
       argv: string[];
       stdin: string;
+      entrypoint?: string;
+      autoMemory?: string;
       timeout?: boolean;
     };
     assert.equal(capture.timeout, undefined);
+    assert.equal(capture.entrypoint, "raft", "the session is labelled raft, overriding an inherited sdk-cli");
+    assert.equal(capture.autoMemory, "1", "Claude Code auto memory is off; the workspace MEMORY.md is the only one");
     assert.equal(capture.argv[capture.argv.indexOf("--input-format") + 1], "stream-json");
     assert.equal(capture.argv[capture.argv.indexOf("--output-format") + 1], "stream-json");
     assert.equal(capture.argv[capture.argv.indexOf("--model") + 1], "sonnet");
@@ -238,6 +254,116 @@ process.stdin.on("data", () => {
   }
 });
 
+// The answer tool (continuations_pilot_v0) end to end through the driver: the
+// launch's managed MCP server lists answer_continuation and the runtime gets
+// RAFT_CONTINUATION_TOOL only with the flag on; the tool runs this launch's
+// own `raft` wrapper (here over a fake CLI that prints what it was given),
+// as this agent, with RAFT_CONTINUATION_VIA=tool. Off: neither.
+async function spawnWithAnswerTool(continuationTool: boolean) {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "slock-claude-answer-tool-"));
+  const capturePath = path.join(tmp, "capture.json");
+  const fakeClaudePath = path.join(tmp, "fake-claude.mjs");
+  const fakeCliPath = path.join(tmp, "fake-cli.mjs");
+  writeFileSync(fakeCliPath, `process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), agent: process.env.SLOCK_AGENT_ID, via: process.env.RAFT_CONTINUATION_VIA, tool: process.env.RAFT_CONTINUATION_TOOL }) + "\\n");\n`);
+  writeFileSync(
+    fakeClaudePath,
+    `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from "node:fs";
+const argv = process.argv.slice(2);
+const at = argv.indexOf("--mcp-config");
+process.stdin.on("data", () => {
+  writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ tool: process.env.RAFT_CONTINUATION_TOOL ?? null, via: process.env.RAFT_CONTINUATION_VIA ?? null, mcp: at >= 0 ? JSON.parse(readFileSync(argv[at + 1], "utf8")) : null }));
+  process.exit(0);
+});
+`,
+    { mode: 0o755 },
+  );
+  const result = await driver.spawn({
+    ...makeSpawnContext(tmp, {
+      agentCredentialKey: "sk_agent_test",
+      ...(continuationTool ? { continuationTool: true } : {}),
+      runtimeConfig: {
+        version: 1,
+        runtime: "claude",
+        provider: { kind: "default" },
+        model: { kind: "preset", id: "sonnet" },
+        mode: { kind: "default" },
+        command: fakeClaudePath,
+      },
+    }),
+    slockHome: path.join(tmp, "home"),
+    slockCliPath: fakeCliPath,
+  });
+  await once(result.process, "exit");
+  const capture = JSON.parse(readFileSync(capturePath, "utf8")) as {
+    tool: string | null;
+    via: string | null;
+    mcp: { mcpServers: Record<string, { url: string }> } | null;
+  };
+  return { tmp, capture };
+}
+
+/** The Server's (empty) managed MCP catalog; loopback (the proxy itself) goes through. */
+function mockCatalogFetch(): () => void {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.hostname === "127.0.0.1") return originalFetch(input, init);
+    return new Response(JSON.stringify({ catalogVersion: 1, tools: [] }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  return () => {
+    globalThis.fetch = originalFetch;
+  };
+}
+
+async function withManagedMcp<T>(url: string, run: (client: Client) => Promise<T>): Promise<T> {
+  const client = new Client({ name: "claude-answer-tool-test", version: "1.0.0" });
+  await client.connect(new StreamableHTTPClientTransport(new URL(url)));
+  try {
+    return await run(client);
+  } finally {
+    await client.close();
+  }
+}
+
+test("continuations_pilot_v0 on: the launch lists answer_continuation, sets RAFT_CONTINUATION_TOOL, and the tool runs this launch's raft as this agent", async () => {
+  const restoreFetch = mockCatalogFetch();
+  const { tmp, capture } = await spawnWithAnswerTool(true);
+  try {
+    assert.equal(capture.tool, "answer_continuation");
+    assert.equal(capture.via, null, "RAFT_CONTINUATION_VIA is only for the raft the tool runs");
+    const [server] = Object.values(capture.mcp?.mcpServers ?? {});
+    assert.ok(server);
+    await withManagedMcp(server.url, async (client) => {
+      assert.deepEqual((await client.listTools()).tools.map((tool) => tool.name), ["answer_continuation"]);
+      const result = await client.callTool({ name: "answer_continuation", arguments: { id: "k7q2m3x9ab", choice: "a" } }) as { isError?: boolean; content: Array<{ text?: string }> };
+      assert.equal(result.isError, undefined, JSON.stringify(result));
+      assert.deepEqual(JSON.parse(result.content[0]!.text!), { argv: ["__continue", "k7q2m3x9ab", "a"], agent: "agent-1", via: "tool", tool: "answer_continuation" });
+    });
+  } finally {
+    restoreFetch();
+    await __resetManagedMcpRuntimeProxyForTest();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("continuations_pilot_v0 off: no tool listed and no RAFT_CONTINUATION_TOOL", async () => {
+  const restoreFetch = mockCatalogFetch();
+  const { tmp, capture } = await spawnWithAnswerTool(false);
+  try {
+    assert.equal(capture.tool, null);
+    const [server] = Object.values(capture.mcp?.mcpServers ?? {});
+    assert.ok(server);
+    await withManagedMcp(server.url, async (client) => {
+      assert.deepEqual((await client.listTools()).tools, []);
+    });
+  } finally {
+    restoreFetch();
+    await __resetManagedMcpRuntimeProxyForTest();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("claude driver blocks oversized daemon-owned startup payload before command launch", async () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "slock-claude-input-cap-"));
   const capturePath = path.join(tmp, "capture.json");
@@ -283,7 +409,7 @@ process.exit(0);
   }
 });
 
-test("claude custom provider spawn clears inherited Claude provider env", async () => {
+async function spawnCustomProviderCapture(provider: Record<string, unknown>) {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "slock-claude-command-"));
   const capturePath = path.join(tmp, "capture.json");
   const fakeClaudePath = path.join(tmp, "fake-claude.mjs");
@@ -303,9 +429,10 @@ process.stdin.on("data", () => {
   writeFileSync(capturePath, JSON.stringify({
     hostProviderEnvPresent: Object.fromEntries(clearedKeys.map((key) => [
       key,
-      Object.prototype.hasOwnProperty.call(process.env, key),
+      Object.prototype.hasOwnProperty.call(process.env, key) && process.env[key] === "host-" + key,
     ])),
     anthropicApiKey: process.env.ANTHROPIC_API_KEY,
+    anthropicAuthToken: process.env.ANTHROPIC_AUTH_TOKEN,
     anthropicBaseUrl: process.env.ANTHROPIC_BASE_URL,
   }));
   process.exit(0);
@@ -318,7 +445,7 @@ process.stdin.on("data", () => {
       runtimeConfig: {
         version: 1,
         runtime: "claude",
-        provider: { kind: "custom", apiUrl: "https://gateway.example.test/v1", apiKey: "sk-ant-test" },
+        provider,
         model: { kind: "preset", id: "sonnet" },
         mode: { kind: "default" },
         reasoningEffort: null,
@@ -327,16 +454,12 @@ process.stdin.on("data", () => {
     }));
     await once(result.process, "exit");
 
-    const capture = JSON.parse(readFileSync(capturePath, "utf8")) as {
+    return JSON.parse(readFileSync(capturePath, "utf8")) as {
       hostProviderEnvPresent: Record<string, boolean>;
       anthropicApiKey?: string;
+      anthropicAuthToken?: string;
       anthropicBaseUrl?: string;
     };
-    for (const key of CLAUDE_CUSTOM_PROVIDER_HOST_ENV_KEYS) {
-      assert.equal(capture.hostProviderEnvPresent[key], false, `${key} should be absent`);
-    }
-    assert.equal(capture.anthropicApiKey, "sk-ant-test");
-    assert.equal(capture.anthropicBaseUrl, "https://gateway.example.test/v1");
   } finally {
     for (const key of CLAUDE_CUSTOM_PROVIDER_HOST_ENV_KEYS) {
       const previous = previousProviderEnv.get(key);
@@ -348,6 +471,31 @@ process.stdin.on("data", () => {
     }
     rmSync(tmp, { recursive: true, force: true });
   }
+}
+
+test("claude custom provider spawn clears inherited Claude provider env", async () => {
+  const capture = await spawnCustomProviderCapture({ kind: "custom", apiUrl: "https://gateway.example.test/v1", apiKey: "sk-ant-test" });
+  for (const key of CLAUDE_CUSTOM_PROVIDER_HOST_ENV_KEYS) {
+    assert.equal(capture.hostProviderEnvPresent[key], false, `host ${key} should not reach the runtime`);
+  }
+  assert.equal(capture.anthropicApiKey, "sk-ant-test");
+  assert.equal(capture.anthropicAuthToken, undefined);
+  assert.equal(capture.anthropicBaseUrl, "https://gateway.example.test/v1");
+});
+
+test("claude custom provider with a Bearer token sends ANTHROPIC_AUTH_TOKEN and no host ANTHROPIC_API_KEY", async () => {
+  const capture = await spawnCustomProviderCapture({
+    kind: "custom",
+    apiUrl: "https://gateway.example.test/v1",
+    apiKey: "bearer-test",
+    authType: "auth_token",
+  });
+  for (const key of CLAUDE_CUSTOM_PROVIDER_HOST_ENV_KEYS) {
+    assert.equal(capture.hostProviderEnvPresent[key], false, `host ${key} should not reach the runtime`);
+  }
+  assert.equal(capture.anthropicAuthToken, "bearer-test");
+  assert.equal(capture.anthropicApiKey, undefined);
+  assert.equal(capture.anthropicBaseUrl, "https://gateway.example.test/v1");
 });
 
 test("claude custom provider warns once when legacy isolated config dir exists", async () => {
@@ -434,6 +582,8 @@ test("claude custom provider launch only clears inherited provider env", () => {
     assert.equal(Object.prototype.hasOwnProperty.call(env, "CLAUDE_CONFIG_DIR"), false);
     assert.equal(Object.prototype.hasOwnProperty.call(env, "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"), false);
     for (const key of CLAUDE_CUSTOM_PROVIDER_HOST_ENV_KEYS) {
+      // The provider sets ANTHROPIC_API_KEY itself, so that one is not cleared.
+      if (key === "ANTHROPIC_API_KEY") continue;
       assert.equal(Object.prototype.hasOwnProperty.call(env, key), true, `${key} should be cleared`);
       assert.equal(env[key], undefined);
     }
@@ -555,4 +705,65 @@ test("task #1277 (launch): a claude spawn with an already-cancelled launch signa
     process.env.PATH = previousPath;
     rmSyncLC(root, { recursive: true, force: true });
   }
+});
+
+test("task #25 step 2: ClaudeDriver encodes the stream-json interrupt control request", () => {
+  const driver = new ClaudeDriver();
+  assert.deepEqual(JSON.parse(driver.encodeInterruptRequest()), {
+    type: "control_request",
+    request_id: "raft-interrupt-1",
+    request: { subtype: "interrupt" },
+  });
+  assert.equal(JSON.parse(driver.encodeInterruptRequest()).request_id, "raft-interrupt-2");
+});
+
+test("#proj-runtime:#41: claude driver stops one subagent with stop_task by its task id; its answer is not an event", () => {
+  const driver = new ClaudeDriver();
+  const first = JSON.parse(driver.encodeSubagentInterruptRequest("a95d2fee03aad9ac2"));
+  assert.deepEqual(first, { type: "control_request", request_id: "raft-stop-task-1", request: { subtype: "stop_task", task_id: "a95d2fee03aad9ac2" } });
+  assert.equal(JSON.parse(driver.encodeSubagentInterruptRequest("b")).request_id, "raft-stop-task-2", "each request has its own id");
+  // As captured on 2.1.304: the success answer, and the stopped task's own end.
+  assert.deepEqual(driver.parseLine(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: "raft-stop-task-1", response: {} } })), []);
+  const ended = driver.parseLine(JSON.stringify({ type: "system", subtype: "task_notification", task_id: "a95d2fee03aad9ac2", tool_use_id: "toolu_spawn1", status: "stopped" }));
+  assert.deepEqual(ended.map((event) => [event.kind, (event as { taskStatus?: string }).taskStatus]), [["subagent_progress", "stopped"]]);
+});
+
+test("#oar-raft:#67: ClaudeDriver auto-declines MCP elicitation control_request (form and url) and ignores unrelated lines", () => {
+  const driver = new ClaudeDriver();
+  const formLine = JSON.stringify({
+    type: "control_request",
+    request_id: "req-form-1",
+    request: {
+      subtype: "elicitation",
+      mcp_server_name: "probe",
+      message: "Confirm?",
+      mode: "form",
+      requested_schema: { type: "object", properties: { ok: { type: "boolean" } } },
+    },
+  });
+  const urlLine = JSON.stringify({
+    type: "control_request",
+    request_id: "req-url-2",
+    request: {
+      subtype: "elicitation",
+      mcp_server_name: "probe",
+      message: "Approve?",
+      mode: "url",
+      url: "https://example.com/a",
+      elicitation_id: "u1",
+    },
+  });
+  assert.deepEqual(JSON.parse(driver.encodeControlResponse(formLine)!), {
+    type: "control_response",
+    response: { subtype: "success", request_id: "req-form-1", response: { action: "decline" } },
+  });
+  assert.deepEqual(JSON.parse(driver.encodeControlResponse(urlLine)!), {
+    type: "control_response",
+    response: { subtype: "success", request_id: "req-url-2", response: { action: "decline" } },
+  });
+  assert.equal(driver.encodeControlResponse(JSON.stringify({ type: "control_request", request_id: "r3", request: { subtype: "can_use_tool" } })), null);
+  assert.equal(driver.encodeControlResponse(JSON.stringify({ type: "control_request", request_id: "", request: { subtype: "elicitation" } })), null);
+  assert.equal(driver.encodeControlResponse(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: "r4" } })), null);
+  assert.equal(driver.encodeControlResponse("not json with \"control_request\""), null);
+  assert.equal(driver.encodeControlResponse(JSON.stringify({ type: "system", subtype: "init" })), null);
 });

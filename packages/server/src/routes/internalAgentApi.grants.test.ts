@@ -17,13 +17,15 @@ import { getDb } from "../db/index";
 import { agentScopes, channelAgents, tasks, users } from "../db/schema";
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createServer } from "../services/serverService";
-import { createAgent, assignMachine } from "../services/agentService";
+import { createAgent } from "../services/agentService";
+import { placeAgentOnMachine } from "../test/agentMachineFixture";
 import { createChannel, addAgent, addHuman } from "../services/channelService";
+import { createMessage } from "../services/messageService";
 import { registerMachine } from "../services/machineService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { resetAgentScopesToDefault, updateAgentScopes } from "../services/agentScopesService";
 
-const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
 async function seedGrantFixture() {
   const db = getDb();
@@ -43,11 +45,12 @@ async function seedGrantFixture() {
   const joinChannel = await createChannel(server.id, `grants-join-${suffix.slice(0, 8)}`);
   await addHuman(joinChannel.id, owner.id);
   const { machine, apiKey: machineApiKey } = await registerMachine(server.id, owner.id, "agent-api-grants-machine");
-  await assignMachine(agent.id, machine.id);
+  await placeAgentOnMachine(agent.id, machine.id);
   const minted = await mintAgentCredential({
     agentId: agent.id,
     scopes: ["channels", "tasks"],
     name: "grants-test",
+    issuedVia: "computer",
     createdByUserId: null,
   });
   return {
@@ -87,19 +90,24 @@ function joinViaLegacy(baseUrl: string, f: Fixture) {
   });
 }
 
-function createTaskViaAgentApi(baseUrl: string, f: Fixture, title: string) {
+/** Task v2: an agent's task always has a source; the agent's own message in the task channel. */
+async function taskSource(f: Fixture, title: string) {
+  return (await createMessage(f.taskChannelId, "agent", f.agentId, title)).id;
+}
+
+async function createTaskViaAgentApi(baseUrl: string, f: Fixture, title: string) {
   return fetch(`${baseUrl}/internal/agent-api/tasks`, {
     method: "POST",
     headers: headers(f.agentApiKey),
-    body: JSON.stringify({ channel: `#${f.taskChannelName}`, tasks: [{ title }] }),
+    body: JSON.stringify({ channel: `#${f.taskChannelName}`, tasks: [{ title, source_message_id: await taskSource(f, title) }] }),
   });
 }
 
-function createTaskViaLegacy(baseUrl: string, f: Fixture, title: string) {
+async function createTaskViaLegacy(baseUrl: string, f: Fixture, title: string) {
   return fetch(`${baseUrl}/internal/agent/${f.agentId}/tasks`, {
     method: "POST",
     headers: headers(f.machineApiKey),
-    body: JSON.stringify({ channel: `#${f.taskChannelName}`, tasks: [{ title }] }),
+    body: JSON.stringify({ channel: `#${f.taskChannelName}`, tasks: [{ title, source_message_id: await taskSource(f, title) }] }),
   });
 }
 

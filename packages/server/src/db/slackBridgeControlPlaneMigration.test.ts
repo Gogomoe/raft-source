@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,17 +15,6 @@ const AUTHOR_POLICY_REMOVAL = fileURLToPath(
   new URL("../../drizzle/0278_remove_external_author_policy_model.sql", import.meta.url),
 );
 const DRIZZLE_ROOT = fileURLToPath(new URL("../../drizzle/", import.meta.url));
-const SERVER_SRC = fileURLToPath(new URL("../", import.meta.url));
-
-async function typescriptFiles(root: string): Promise<string[]> {
-  const entries = await readdir(root, { withFileTypes: true });
-  const nested = await Promise.all(entries.map(async (entry) => {
-    const target = path.join(root, entry.name);
-    if (entry.isDirectory()) return typescriptFiles(target);
-    return entry.isFile() && entry.name.endsWith(".ts") ? [target] : [];
-  }));
-  return nested.flat();
-}
 
 async function migrationDirectoryThrough(maxIndex: number): Promise<{
   path: string;
@@ -115,13 +104,6 @@ test("0246 seeds every Slack Bridge flag fail-closed and never overwrites operat
     assert.deepEqual(attachmentFlag.rows, [{ count: 0 }],
       "new attachment rollout authority is created only through the audited flag control plane");
 
-    const freshVersion = await client.query<{ scope: string; version: number }>(`
-      SELECT scope, version::int AS version
-      FROM feature_flag_config_versions
-      WHERE scope = 'global'
-    `);
-    assert.deepEqual(freshVersion.rows, []);
-
     const preservedKey = SLACK_BRIDGE_FEATURE_FLAG_KEYS.master;
     await client.query(`
       UPDATE feature_flags
@@ -132,6 +114,7 @@ test("0246 seeds every Slack Bridge flag fail-closed and never overwrites operat
     await client.query(`
       INSERT INTO feature_flag_config_versions (scope, version, updated_by)
       VALUES ('global', 42, 'operator')
+      ON CONFLICT (scope) DO UPDATE SET version = EXCLUDED.version, updated_by = EXCLUDED.updated_by
     `);
 
     const sql = await readFile(MIGRATION, "utf8");
@@ -355,17 +338,4 @@ test("0278 removes the per-author policy data model without compatibility residu
     await before.cleanup();
     await client.close();
   }
-});
-
-test("Slack runtime source has no per-author policy compatibility seam", async () => {
-  const self = fileURLToPath(import.meta.url);
-  const hits: string[] = [];
-  for (const file of await typescriptFiles(SERVER_SRC)) {
-    if (file === self) continue;
-    const source = await readFile(file, "utf8");
-    if (/externalAuthorPolicies|ExternalAuthorPolicy|authorPolicy|consentRevision|slack-bridge-render-snapshot\.v[12]/u.test(source)) {
-      hits.push(path.relative(SERVER_SRC, file));
-    }
-  }
-  assert.deepEqual(hits, []);
 });

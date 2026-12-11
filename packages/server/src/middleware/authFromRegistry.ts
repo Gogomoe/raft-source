@@ -24,9 +24,18 @@ import {
   type RouteAuthPolicyEntry,
 } from "./routeAuthPolicy";
 import { requireMachineAuth, requireAgentCredentialAuth, requireComputerAuth } from "./auth";
+import { refuse } from "../lib/refusal";
 
+/**
+ * The request path as the registry compares it: lower-cased, because Express
+ * routes case-insensitively (`case sensitive routing` is off), so
+ * `/INTERNAL/COMPUTER/...` reaches the same router as `/internal/computer/...`.
+ * Compared case-sensitively, such a path was not under a claimed prefix and
+ * passed through unauthenticated. Registry paths are lower-case, and a
+ * `:param` segment matches any value, so lower-casing loses nothing.
+ */
 function fullRequestPath(req: Request): string {
-  return `${req.baseUrl ?? ""}${req.path ?? ""}` || req.path;
+  return (`${req.baseUrl ?? ""}${req.path ?? ""}` || req.path).toLowerCase();
 }
 
 function isClaimedPrefix(reqPath: string): boolean {
@@ -53,7 +62,7 @@ function pathMatches(reqPath: string, pattern: string): boolean {
   for (let i = 0; i < patSegs.length; i++) {
     const pat = patSegs[i];
     if (pat.startsWith(":")) continue;
-    if (pat !== reqSegs[i]) return false;
+    if (pat.toLowerCase() !== reqSegs[i]) return false;
   }
   return true;
 }
@@ -107,7 +116,7 @@ export function authFromRegistry(): RequestHandler {
       // Fail closed — path is under a CLAIMED prefix but the registry has
       // no row for it. Adding a sibling route without registering it stays
       // denied here, not in the handler.
-      res.status(401).json({
+      refuse(res, 401, {
         error: "Unregistered internal route",
         code: "auth_policy_unregistered_path",
       });

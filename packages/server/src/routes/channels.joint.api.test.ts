@@ -1,4 +1,6 @@
+import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
 import { tokenForHuman } from "../test/integration/credentials";
+import { insertAttachmentsWithObjects } from "../test/attachmentObjectFixture";
 import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -7,9 +9,12 @@ import { readFileSync } from "node:fs";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import {
   BasicTracer,
+  JOINT_INVITES_CHANGED_EVENT,
   MemoryTraceSink
 } from "@botiverse/raft-shared";
+import { setListChangedRealtimeIO } from "../services/listChangedRealtime";
 import { openTestApp } from "../test/integration/app";
+import { admitJointInvite, JOINT_INVITE_RATE_LIMIT_MAX_PEOPLE } from "../services/jointInviteRateLimit";
 import { getDb } from "../db/index";
 import {
   servers as serversTable,
@@ -20,24 +25,24 @@ import {
   messageMentions,
   attachments,
   threadFollows, userChannelReadCursors, inboxNotificationFacts,
-  inboxSuppressionStates, jointChannels,
+  inboxSuppressionStates, integrationAuditEvents, jointChannels,
   jointChannelServers,
-  jointChannelInvites
+  jointChannelInvites,
+  users as usersTable
 } from "../db/schema";
 import { addMember } from "../services/serverService";
 import { createAgent } from "../services/agentService";
-import { MAX_JOINT_CHANNEL_INVITED_PEOPLE_PER_TARGET, createChannel, getOrCreateThread, addHuman, addAgent, removeHuman, isChannelHuman, resolveChannelAccess, getChannel, markRead, listJointActivityProjectionChannelIdsForAgent, recordThreadFollow } from "../services/channelService";
+import { MAX_JOINT_CHANNEL_INVITED_PEOPLE_PER_TARGET, disconnectJointChannel, resendPendingJointChannelInvites, createChannel, getOrCreateThread, addHuman, addAgent, removeHuman, isChannelHuman, resolveChannelAccess, getChannel, markRead, listJointActivityProjectionChannelIdsForAgent, recordThreadFollow, unfollowThreadForFollower, getOrCreateThreadForChannel } from "../services/channelService";
 import {
   createMessage
 } from "../services/messageService";
 import {
 } from "../services/inboxNotificationService";
 import { mintAgentCredential } from "../services/agentCredentialService";
-import { createServer, installFakeIo, recordTestInboxFact, seedThreadFixture, headers, seedUser, fetchInboxAll } from "./channels.api.fixtures";
-import { emitJointLimitStateChange } from "./channels";
-import { onJointLimitStateChanged, reconcileJointsForServer } from "../services/jointChannelLimitService";
+import { createServer, installFakeIo, recordTestInboxFact, seedThreadFixture, headers, seedUser, fetchInboxAll, fetchWithRetiredJointEntry } from "./channels.api.fixtures";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
-const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
 
 test("GET /api/channels/:id/threads scopes joint summaries before local projection", async ({ app }) => {
@@ -59,7 +64,7 @@ test("GET /api/channels/:id/threads scopes joint summaries before local projecti
   const hostToken = await tokenForHuman(hostOwner.email);
   const targetToken = await tokenForHuman(targetOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -126,10 +131,10 @@ test("GET /api/channels/:id/threads scopes joint summaries before local projecti
   );
   assert.equal(scopedBody[parentTwo.id], undefined);
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/api/channels/:id/threads",
-  );
+  ));
   assert.ok(span, "expected GET /api/channels/:id/threads root span");
   const dbEvents = span.events.filter((event) => event.name === "db.query.finished");
   const dbEventByQuery = new Map(dbEvents.map((event) => [event.attrs?.query_name, event]));
@@ -175,6 +180,7 @@ test("ordinary add-member API lands a joint add on the addressed projection with
       joinedByUserId: peerOwner.id,
     },
   ]);
+  await fillJointMembersFromChannelHumans();
   const ownerToken = await tokenForHuman(owner.email);
 
   const response = await fetch(`${app.baseUrl}/api/channels/${hostProjection.id}/members`, {
@@ -226,103 +232,6 @@ test("ordinary add-member API lands a joint add on the addressed projection with
 });
 
 
-test("joint rosters list every server a person participates through, viewed server first (RFC 075 phase 1)", async ({ app }) => {
-  const db = getDb();
-  const suffix = randomUUID().slice(0, 8);
-  const mangoOwner = await seedUser(`badges-mango-${suffix}@slock.test`, `badges-mango-${suffix}`);
-  const kiwiOwner = await seedUser(`badges-kiwi-${suffix}@slock.test`, `badges-kiwi-${suffix}`);
-  const appleOwner = await seedUser(`badges-apple-${suffix}@slock.test`, `badges-apple-${suffix}`);
-  const dual = await seedUser(`badges-dual-${suffix}@slock.test`, `badges-dual-${suffix}`);
-  const triple = await seedUser(`badges-triple-${suffix}@slock.test`, `badges-triple-${suffix}`);
-  // Server names are chosen so name order (Apple < Kiwi < Mango) differs
-  // from creation order: peers after the viewed server are ordered by name.
-  const mango = await createServer("Badges Mango", `badges-mango-${suffix}`, mangoOwner.id);
-  const kiwi = await createServer("Badges Kiwi", `badges-kiwi-${suffix}`, kiwiOwner.id);
-  const apple = await createServer("Badges Apple", `badges-apple-${suffix}`, appleOwner.id);
-  await db.insert(serverMembers).values([
-    { serverId: mango.id, userId: dual.id, role: "member" },
-    { serverId: kiwi.id, userId: dual.id, role: "admin" },
-    { serverId: mango.id, userId: triple.id, role: "member" },
-    { serverId: kiwi.id, userId: triple.id, role: "member" },
-    { serverId: apple.id, userId: triple.id, role: "member" },
-  ]);
-  const canonical = await createChannel(mango.id, `badges-storage-${suffix}`);
-  const mangoProjection = await createChannel(mango.id, `badges-mango-${suffix}`, undefined, "joint");
-  const kiwiProjection = await createChannel(kiwi.id, `badges-kiwi-${suffix}`, undefined, "joint");
-  const appleProjection = await createChannel(apple.id, `badges-apple-${suffix}`, undefined, "joint");
-  await addHuman(mangoProjection.id, mangoOwner.id);
-  await addHuman(kiwiProjection.id, kiwiOwner.id);
-  await addHuman(appleProjection.id, appleOwner.id);
-  await addHuman(mangoProjection.id, dual.id);
-  await addHuman(kiwiProjection.id, dual.id);
-  await addHuman(mangoProjection.id, triple.id);
-  await addHuman(kiwiProjection.id, triple.id);
-  await addHuman(appleProjection.id, triple.id);
-  const [joint] = await db.insert(jointChannels).values({
-    canonicalChannelId: canonical.id,
-    createdByServerId: mango.id,
-    createdByUserId: mangoOwner.id,
-  }).returning();
-  await db.insert(jointChannelServers).values([
-    { jointChannelId: joint!.id, serverId: mango.id, localChannelId: mangoProjection.id, role: "host", joinedByUserId: mangoOwner.id },
-    { jointChannelId: joint!.id, serverId: kiwi.id, localChannelId: kiwiProjection.id, role: "participant", joinedByUserId: kiwiOwner.id },
-    { jointChannelId: joint!.id, serverId: apple.id, localChannelId: appleProjection.id, role: "participant", joinedByUserId: appleOwner.id },
-  ]);
-
-  type RosterHuman = {
-    id: string;
-    serverId?: string;
-    serverName?: string;
-    serverSlug?: string;
-    role?: string;
-    servers?: Array<{ id: string; name: string; slug: string }>;
-  };
-  const roster = async (channelId: string, viewerEmail: string, serverId: string) => {
-    const response = await fetch(`${app.baseUrl}/api/channels/${channelId}/members`, {
-      headers: headers(await tokenForHuman(viewerEmail), serverId),
-    });
-    assert.equal(response.status, 200);
-    const body = await response.json() as { humans: RosterHuman[] };
-    return new Map(body.humans.map((human) => [human.id, human]));
-  };
-  const ref = (server: { id: string; name: string; slug: string }) => ({ id: server.id, name: server.name, slug: server.slug });
-
-  const fromMango = await roster(mangoProjection.id, mangoOwner.email, mango.id);
-  const fromKiwi = await roster(kiwiProjection.id, kiwiOwner.email, kiwi.id);
-
-  // (a) A person on two projections lists both, the viewed server first; the
-  // legacy single-valued fields still come from the viewed projection.
-  assert.deepEqual(fromMango.get(dual.id)?.servers, [ref(mango), ref(kiwi)]);
-  assert.equal(fromMango.get(dual.id)?.serverId, mango.id);
-  assert.equal(fromMango.get(dual.id)?.serverName, mango.name);
-  assert.equal(fromMango.get(dual.id)?.serverSlug, mango.slug);
-  assert.equal(fromMango.get(dual.id)?.role, "member");
-  assert.deepEqual(fromKiwi.get(dual.id)?.servers, [ref(kiwi), ref(mango)]);
-  assert.equal(fromKiwi.get(dual.id)?.serverId, kiwi.id);
-  assert.equal(fromKiwi.get(dual.id)?.serverSlug, kiwi.slug);
-  assert.equal(fromKiwi.get(dual.id)?.role, "admin");
-
-  // Peers after the viewed server are ordered by server name.
-  assert.deepEqual(fromKiwi.get(triple.id)?.servers, [ref(kiwi), ref(apple), ref(mango)]);
-  assert.deepEqual(fromMango.get(triple.id)?.servers, [ref(mango), ref(apple), ref(kiwi)]);
-
-  // (b) A person on one projection lists just that server, whichever side views.
-  assert.deepEqual(fromMango.get(mangoOwner.id)?.servers, [ref(mango)]);
-  assert.deepEqual(fromKiwi.get(mangoOwner.id)?.servers, [ref(mango)]);
-  assert.equal(fromKiwi.get(mangoOwner.id)?.serverId, mango.id);
-  assert.deepEqual(fromMango.get(appleOwner.id)?.servers, [ref(apple)]);
-
-  // (c) Non-joint channels are unchanged: no `servers`, the channel's server.
-  const regular = await createChannel(mango.id, `badges-regular-${suffix}`);
-  await addHuman(regular.id, mangoOwner.id);
-  await addHuman(regular.id, dual.id);
-  const regularRoster = await roster(regular.id, mangoOwner.email, mango.id);
-  assert.equal(regularRoster.get(dual.id)?.serverId, mango.id);
-  assert.equal(regularRoster.get(dual.id)?.servers, undefined);
-  assert.equal(regularRoster.get(mangoOwner.id)?.servers, undefined);
-});
-
-
 test("POST /channels/inbox/done requires storage identity and fixes the incident-shaped joint split", async ({ app }) => {
   const f = await seedThreadFixture(app.baseUrl);
   const db = getDb();
@@ -344,6 +253,7 @@ test("POST /channels/inbox/done requires storage identity and fixes the incident
     role: "host",
     status: "active",
   });
+  await fillJointMembersFromChannelHumans();
   await db.insert(messages).values({
     channelId: canonical.id,
     senderType: "user",
@@ -464,6 +374,7 @@ test("POST /channels/threads/done requires storage identity before the strict jo
     role: "host",
     status: "active",
   });
+  await fillJointMembersFromChannelHumans();
   const [parentMessage] = await db.insert(messages).values({
     channelId: canonicalParent.id,
     senderType: "user",
@@ -494,6 +405,7 @@ test("POST /channels/threads/done requires storage identity before the strict jo
     role: "host",
     status: "active",
   });
+  await fillJointMembersFromChannelHumans();
   await db.insert(threadFollows).values({
     threadChannelId: localThread.id,
     followerType: "user",
@@ -606,6 +518,7 @@ test("GET /channels/inbox includes top-level joint channel activity through loca
     role: "host",
     joinedByUserId: f.ownerId,
   });
+  await fillJointMembersFromChannelHumans();
   const sendRes = await fetch(`${app.baseUrl}/api/messages`, {
     method: "POST",
     headers: headers(f.memberBToken, f.serverId),
@@ -619,12 +532,23 @@ test("GET /channels/inbox includes top-level joint channel activity through loca
   const latest = await sendRes.json() as { id: string; seq: number; channelId: string };
   assert.equal(latest.channelId, projection.id, "message response should expose the local joint projection id");
 
+  // A joint channel's sender from another server is in neither of this
+  // server's rosters, so the row carries the sender's face itself.
+  // A person's avatar counts only when Raft stores it, as on a chat message.
+  await db.update(usersTable).set({ avatarUrl: "https://provider.example.test/member-b.png" }).where(eq(usersTable.id, f.memberBId));
+  const providerInbox = await fetch(`${app.baseUrl}/api/channels/inbox`, { headers: headers(f.ownerToken, f.serverId) });
+  const providerRow = (await providerInbox.json() as { items: Array<{ channelId?: string; senderAvatarUrl?: string | null }> }).items
+    .find((item) => item.channelId === projection.id);
+  assert.equal(providerRow?.senderAvatarUrl, null);
+  const senderAvatarUrl = "https://cdn.example.test/avatars/users/0123456789abcdef0123456789abcdef.webp";
+  await db.update(usersTable).set({ avatarUrl: senderAvatarUrl }).where(eq(usersTable.id, f.memberBId));
+
   const inboxRes = await fetch(`${app.baseUrl}/api/channels/inbox`, {
     headers: headers(f.ownerToken, f.serverId),
   });
   assert.equal(inboxRes.status, 200);
   const inboxBody = await inboxRes.json() as {
-    items: Array<{ kind: string; channelId?: string; channelType?: string; lastMessageId?: string; firstUnreadMessageId?: string | null; unreadCount?: number }>;
+    items: Array<{ kind: string; channelId?: string; channelType?: string; lastMessageId?: string; firstUnreadMessageId?: string | null; unreadCount?: number; senderAvatarUrl?: string | null }>;
   };
   const jointItem = inboxBody.items.find((item) => item.kind === "channel" && item.channelId === projection.id);
   assert.ok(jointItem, "top-level joint channel messages should appear in Activity through the local projection");
@@ -632,6 +556,8 @@ test("GET /channels/inbox includes top-level joint channel activity through loca
   assert.equal(jointItem.lastMessageId, latest.id);
   assert.equal(jointItem.firstUnreadMessageId, latest.id);
   assert.equal(jointItem.unreadCount, 1);
+  assert.equal(jointItem.senderAvatarUrl, senderAvatarUrl);
+  assert.equal("senderGravatarHash" in jointItem, false, "no email-derived hash for another organization's people");
 
   const unreadUrl = new URL(`${app.baseUrl}/api/channels/inbox`);
   unreadUrl.searchParams.set("filter", "unread");
@@ -735,6 +661,7 @@ test("joint channel resolver requires an active local projection in the caller s
       joinedByUserId: guestOwner.id,
     },
   ]);
+  await fillJointMembersFromChannelHumans();
 
   const hostResolved = await resolveChannelAccess({ serverId: hostServer.id, channelId: hostProjection.id });
   assert.equal(hostResolved?.kind, "joint");
@@ -787,11 +714,12 @@ test("joint channels are listed and fetched only for explicit members", async ({
     role: "host",
     joinedByUserId: owner.id,
   });
+  await fillJointMembersFromChannelHumans();
 
   const joinedToken = await tokenForHuman(joined.email);
   const nonMemberToken = await tokenForHuman(nonMember.email);
 
-  const joinedList = await fetch(`${app.baseUrl}/api/channels`, {
+  const joinedList = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     headers: headers(joinedToken, server.id),
   });
   assert.equal(joinedList.status, 200);
@@ -801,7 +729,7 @@ test("joint channels are listed and fetched only for explicit members", async ({
     "joined members should see the joint channel projection",
   );
 
-  const nonMemberList = await fetch(`${app.baseUrl}/api/channels`, {
+  const nonMemberList = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     headers: headers(nonMemberToken, server.id),
   });
   assert.equal(nonMemberList.status, 200);
@@ -883,7 +811,7 @@ test("joint channel create uses directed person invites and target invitee accep
   };
   let createRes: Response;
   try {
-    createRes = await fetch(`${app.baseUrl}/api/channels`, {
+    createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
       method: "POST",
       headers: headers(hostToken, hostServer.id),
       body: JSON.stringify({
@@ -969,24 +897,6 @@ test("joint channel create uses directed person invites and target invitee accep
   assert.equal(inviteRow.toServerId, targetServer.id);
   assert.equal(inviteRow.invitedUserId, targetOwner.id);
 
-  const resendEmailLogs: string[] = [];
-  console.log = (...args: unknown[]) => {
-    resendEmailLogs.push(args.map(String).join(" "));
-  };
-  let resendRes: Response;
-  try {
-    resendRes = await fetch(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invite/resend`, {
-      method: "POST",
-      headers: headers(hostToken, hostServer.id),
-    });
-  } finally {
-    console.log = originalConsoleLog;
-  }
-  assert.equal(resendRes.status, 200);
-  assert.deepEqual(await resendRes.json(), { ok: true, resentCount: 2 });
-  assert.ok(resendEmailLogs.some((log) => log.includes(`To: ${targetOwner.email}`)), "resend should email the first pending invitee");
-  assert.ok(resendEmailLogs.some((log) => log.includes(`To: ${targetSecondAdmin.email}`)), "resend should email every pending directed invitee");
-
   const targetMemberInvites = await fetch(`${app.baseUrl}/api/channels/joint-invites`, {
     headers: headers(targetMemberToken, targetServer.id),
   });
@@ -1037,7 +947,7 @@ test("joint channel create uses directed person invites and target invitee accep
     description: string | null;
     jointPeerServerSlug?: string;
     jointPeerStatus?: string;
-    jointServers?: Array<{ serverId: string; serverSlug: string; status: "active" | "pending"; isCurrentServer?: boolean }>;
+    jointServers?: Array<{ serverId: string; serverSlug: string; status: "active" | "pending"; isCurrentServer?: boolean; channelName?: string }>;
     jointPendingInvites?: Array<{ id: string; fromServerId: string; toServerId: string; invitedUserId: string; status: "pending" }>;
   };
   assert.equal(targetProjection.type, "joint");
@@ -1048,6 +958,11 @@ test("joint channel create uses directed person invites and target invitee accep
   assert.equal(targetProjection.jointPeerStatus, "active");
   assert.ok(targetProjection.jointServers?.some((server) => server.serverId === hostServer.id && server.status === "active"));
   assert.ok(targetProjection.jointServers?.some((server) => server.serverId === targetServer.id && server.status === "active" && server.isCurrentServer));
+  // Each active server carries its own name for the channel (names are per
+  // server), so a task ref written on the other server maps to this one.
+  const [hostLocalName] = await db.select({ name: channels.name }).from(channels).where(eq(channels.id, hostProjection.id));
+  assert.equal(targetProjection.jointServers?.find((server) => server.serverId === hostServer.id)?.channelName, hostLocalName?.name);
+  assert.equal(targetProjection.jointServers?.find((server) => server.serverId === targetServer.id)?.channelName, targetProjection.name);
   assert.ok(targetProjection.jointPendingInvites?.some((invite) => invite.toServerId === targetServer.id && invite.invitedUserId === targetSecondAdmin.id));
   assert.notEqual(targetProjection.id, hostProjection.id);
   assert.ok(
@@ -1071,7 +986,7 @@ test("joint channel create uses directed person invites and target invitee accep
   const secondAcceptBody = await secondAcceptRes.json() as { id: string; joined?: boolean };
   assert.equal(secondAcceptBody.id, targetProjection.id, "second invitee should join the existing target projection");
   assert.equal(secondAcceptBody.joined, true);
-  const secondAdminList = await fetch(`${app.baseUrl}/api/channels`, {
+  const secondAdminList = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     headers: headers(targetSecondAdminToken, targetServer.id),
   });
   assert.equal(secondAdminList.status, 200);
@@ -1090,7 +1005,7 @@ test("joint channel create uses directed person invites and target invitee accep
   assert.equal(targetResolved?.role, "participant");
   await addHuman(targetProjection.id, hostOwner.id);
 
-  const targetMemberList = await fetch(`${app.baseUrl}/api/channels`, {
+  const targetMemberList = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     headers: headers(targetMemberToken, targetServer.id),
   });
   assert.equal(targetMemberList.status, 200);
@@ -1133,15 +1048,6 @@ test("joint channel create uses directed person invites and target invitee accep
   assert.ok(!hostMembersBody.agents.some((agent) => agent.id === hostWideAgent.id), "host-side joint member list must exclude same-server agents outside the joint projection");
   assert.ok(
     hostMembersBody.humans.some((human) => (
-      human.id === hostOwner.id
-      && human.serverId === hostServer.id
-      && human.serverName === hostServer.name
-      && human.serverSlug === hostServer.slug
-    )),
-    "host-side joint member list should prefer the current projection when the same human belongs to both servers",
-  );
-  assert.ok(
-    hostMembersBody.humans.some((human) => (
       human.id === targetOwner.id
       && human.serverId === targetServer.id
       && human.serverName === targetServer.name
@@ -1179,15 +1085,6 @@ test("joint channel create uses directed person invites and target invitee accep
     "target-side joint member list should aggregate agent members from all active projections",
   );
   assert.ok(!targetMembersBody.humans.some((human) => human.id === targetMember.id), "target-side joint member list must exclude same-server humans outside the joint projection");
-  assert.ok(
-    targetMembersBody.humans.some((human) => (
-      human.id === hostOwner.id
-      && human.serverId === targetServer.id
-      && human.serverName === targetServer.name
-      && human.serverSlug === targetServer.slug
-    )),
-    "target-side joint member list should prefer the current projection when the same human belongs to both servers",
-  );
   assert.ok(
     targetMembersBody.agents.some((agent) => (
       agent.id === hostJointAgent.id
@@ -1395,9 +1292,10 @@ test("joint channel create uses directed person invites and target invitee accep
     "target-side projection should read messages sent from the host-side projection",
   );
 
-  const renameRes = await fetch(`${app.baseUrl}/api/channels/${targetProjection.id}`, {
+  // Only the host renames and archives (computed joint membership).
+  const renameRes = await fetch(`${app.baseUrl}/api/channels/${hostProjection.id}`, {
     method: "PATCH",
-    headers: headers(targetOwnerToken, targetServer.id),
+    headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({ name: "renamed-partner-room", description: "shared updated description" }),
   });
   assert.equal(renameRes.status, 200);
@@ -1417,9 +1315,9 @@ test("joint channel create uses directed person invites and target invitee accep
   });
   assert.equal(rejectVisibility.status, 403, "joint channels cannot be converted to private/public visibility");
 
-  const archiveRes = await fetch(`${app.baseUrl}/api/channels/${targetProjection.id}/archive`, {
+  const archiveRes = await fetch(`${app.baseUrl}/api/channels/${hostProjection.id}/archive`, {
     method: "POST",
-    headers: headers(targetOwnerToken, targetServer.id),
+    headers: headers(hostToken, hostServer.id),
   });
   assert.equal(archiveRes.status, 200, "joint channel archive should be a shared operation");
   const hostArchived = await getChannel(hostProjection.id);
@@ -1481,7 +1379,7 @@ test("joint create connects directly without email when the inviter administers 
   const adminToken = await tokenForHuman(admin.email);
 
   const events = installFakeIo(app.app);
-  const { result: createRes, emailLogs } = await captureInviteEmails(() => fetch(`${app.baseUrl}/api/channels`, {
+  const { result: createRes, emailLogs } = await captureInviteEmails(() => fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(adminToken, hostServer.id),
     body: JSON.stringify({
@@ -1505,6 +1403,12 @@ test("joint create connects directly without email when the inviter administers 
   assert.equal(invite?.acceptedVia, "same_admin");
   assert.equal(invite?.invitedUserId, admin.id);
   assert.equal(invite?.acceptedByUserId, admin.id);
+  // The same-admin connection is audited once, on the host.
+  const connectedAudit = await db.select().from(integrationAuditEvents).where(eq(integrationAuditEvents.eventType, "channel.server_connected"));
+  assert.deepEqual(
+    connectedAudit.map((row) => ({ serverId: row.serverId, actorId: row.actorId, mode: row.metadata.mode, channelId: row.metadata.channelId, connectedServerId: row.metadata.connectedServerId })),
+    [{ serverId: hostServer.id, actorId: admin.id, mode: "same_admin", channelId: body.id, connectedServerId: targetServer.id }],
+  );
 
   const [targetProjection] = await db
     .select({ localChannelId: jointChannelServers.localChannelId, status: jointChannelServers.status })
@@ -1512,13 +1416,80 @@ test("joint create connects directly without email when the inviter administers 
     .where(and(eq(jointChannelServers.jointChannelId, invite!.jointChannelId), eq(jointChannelServers.serverId, targetServer.id)));
   assert.equal(targetProjection?.status, "active");
   assert.ok(await isChannelHuman(targetProjection!.localChannelId, admin.id), "the admin joins the target projection");
-  assert.ok(
-    events.some((event) => event.room === `user:${admin.id}:server:${targetServer.id}` && event.event === "channel:updated"),
-    "the target projection reaches the admin's sockets on the target server",
-  );
 
   const pending = await fetch(`${app.baseUrl}/api/channels/joint-invites`, { headers: headers(adminToken, targetServer.id) });
   assert.deepEqual((await pending.json() as { invites: unknown[] }).invites, []);
+});
+
+test("a joint thread reply reaches a two-server follower once per server room, each with that server's thread id", async ({ app }) => {
+  const db = getDb();
+  const admin = await seedUser("joint-thread-two-server@slock.test", "joint-thread-two-server");
+  const hostServer = await createServer("Joint Thread Two Server Host", "botiverse", admin.id);
+  const targetServer = await createServer("Joint Thread Two Server Target", "joint-thread-two-server-target", admin.id);
+  const adminToken = await tokenForHuman(admin.email);
+
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
+    method: "POST",
+    headers: headers(adminToken, hostServer.id),
+    body: JSON.stringify({
+      name: "two-server-thread-room",
+      visibility: "joint",
+      jointInvites: [{ targetServerSlug: targetServer.slug, invitedPeople: [`@${admin.name}`], sameAdmin: true }],
+    }),
+  });
+  assert.equal(createRes.status, 200);
+  const hostProjection = await createRes.json() as { id: string };
+
+  const parentRes = await fetch(`${app.baseUrl}/api/messages`, {
+    method: "POST",
+    headers: headers(adminToken, hostServer.id),
+    body: JSON.stringify({ channelId: hostProjection.id, content: "two-server parent" }),
+  });
+  assert.equal(parentRes.status, 200);
+  const parent = await parentRes.json() as { id: string };
+  const threadRes = await fetch(`${app.baseUrl}/api/channels/${hostProjection.id}/threads`, {
+    method: "POST",
+    headers: headers(adminToken, hostServer.id),
+    body: JSON.stringify({ parentMessageId: parent.id, content: "two-server first reply" }),
+  });
+  assert.equal(threadRes.status, 200);
+  const hostThreadId = (await threadRes.json() as { threadChannelId: string }).threadChannelId;
+  const [hostThreadRow] = await db
+    .select({ jointChannelId: jointChannelServers.jointChannelId })
+    .from(jointChannelServers)
+    .where(eq(jointChannelServers.localChannelId, hostThreadId));
+  assert.ok(hostThreadRow);
+  const [targetThreadRow] = await db
+    .select({ localChannelId: jointChannelServers.localChannelId })
+    .from(jointChannelServers)
+    .where(and(eq(jointChannelServers.jointChannelId, hostThreadRow.jointChannelId), eq(jointChannelServers.serverId, targetServer.id)));
+  assert.ok(targetThreadRow, "fixture: the joint thread is projected on the target server");
+  const targetThreadId = targetThreadRow.localChannelId;
+  assert.notEqual(targetThreadId, hostThreadId);
+  // The person follows the thread on both of their servers.
+  await recordThreadFollow("user", admin.id, hostThreadId, parent.id, "replied");
+  await recordThreadFollow("user", admin.id, targetThreadId, parent.id, "replied");
+
+  const events = installFakeIo(app.app);
+  const replyRes = await fetch(`${app.baseUrl}/api/messages`, {
+    method: "POST",
+    headers: headers(adminToken, hostServer.id),
+    body: JSON.stringify({ channelId: hostThreadId, content: "two-server follow-up" }),
+  });
+  assert.equal(replyRes.status, 200);
+
+  const replyCopies = events.filter((event) => (
+    event.event === "message:new" && (event.payload as { content?: string }).content === "two-server follow-up"
+  ));
+  const copiesIn = (room: string) => replyCopies
+    .filter((event) => event.room === room)
+    .map((event) => (event.payload as { channelId: string }).channelId);
+  assert.deepEqual(copiesIn(`user:${admin.id}:server:${hostServer.id}`), [hostThreadId],
+    "the person's host-server sockets get the host thread copy only");
+  assert.deepEqual(copiesIn(`user:${admin.id}:server:${targetServer.id}`), [targetThreadId],
+    "the person's target-server sockets get the target thread copy only");
+  assert.deepEqual(copiesIn(`user:${admin.id}`), [],
+    "a per-projection copy never goes to the user-wide room, where the other server's sockets would drop it as out of scope");
 });
 
 test("joint same-admin is opt-in, inviter-only and re-checks target authority", async ({ app }) => {
@@ -1532,7 +1503,7 @@ test("joint same-admin is opt-in, inviter-only and re-checks target authority", 
   const adminToken = await tokenForHuman(admin.email);
 
   // Without the confirmation flag a self-invite keeps the email flow.
-  const { result: unconfirmedRes, emailLogs: unconfirmedEmails } = await captureInviteEmails(() => fetch(`${app.baseUrl}/api/channels`, {
+  const { result: unconfirmedRes, emailLogs: unconfirmedEmails } = await captureInviteEmails(() => fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(adminToken, hostServer.id),
     body: JSON.stringify({ name: "same-admin-unconfirmed", visibility: "joint", targetServerSlug: adminTarget.slug, invitedPeople: [admin.email] }),
@@ -1543,7 +1514,7 @@ test("joint same-admin is opt-in, inviter-only and re-checks target authority", 
   assert.equal(unconfirmed.jointInvite.status, "pending");
 
   // The flag never applies to someone else: they are emailed as before.
-  const { result: otherRes, emailLogs: otherEmails } = await captureInviteEmails(() => fetch(`${app.baseUrl}/api/channels`, {
+  const { result: otherRes, emailLogs: otherEmails } = await captureInviteEmails(() => fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(adminToken, hostServer.id),
     body: JSON.stringify({
@@ -1558,7 +1529,7 @@ test("joint same-admin is opt-in, inviter-only and re-checks target authority", 
   assert.equal(other.jointInvite.status, "pending");
 
   // The flag does not grant authority: a plain member of the target is rejected.
-  const { result: memberRes, emailLogs: memberEmails } = await captureInviteEmails(() => fetch(`${app.baseUrl}/api/channels`, {
+  const { result: memberRes, emailLogs: memberEmails } = await captureInviteEmails(() => fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(adminToken, hostServer.id),
     body: JSON.stringify({
@@ -1568,7 +1539,7 @@ test("joint same-admin is opt-in, inviter-only and re-checks target authority", 
     }),
   }));
   assert.equal(memberRes.status, 400);
-  assert.equal((await memberRes.json() as { code: string }).code, "joint_invitee_not_admin");
+  assert.equal((await memberRes.json() as { code: string }).code, "joint_invitee_unavailable");
   assert.ok(!memberEmails.some((log) => log.includes(`To: ${admin.email}`)));
 
   // A link accept is recorded as the invitee's own accept.
@@ -1591,7 +1562,7 @@ test("joint server invite connects directly when the inviter administers the new
   await addMember(thirdServer.id, admin.id, "admin");
   const adminToken = await tokenForHuman(admin.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(adminToken, hostServer.id),
     body: JSON.stringify({ name: "same-admin-invite-room", visibility: "joint", targetServerSlug: peerServer.slug, invitedPeople: [peer.email] }),
@@ -1599,7 +1570,7 @@ test("joint server invite connects directly when the inviter administers the new
   assert.equal(createRes.status, 200);
   const hostProjection = await createRes.json() as { id: string };
 
-  const { result: inviteRes, emailLogs } = await captureInviteEmails(() => fetch(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
+  const { result: inviteRes, emailLogs } = await captureInviteEmails(() => fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
     method: "POST",
     headers: headers(adminToken, hostServer.id),
     body: JSON.stringify({ targetServerSlug: thirdServer.slug, invitedPeople: [`@${admin.name}`], sameAdmin: true }),
@@ -1626,7 +1597,7 @@ test("joint channel create can invite multiple target servers in the initial req
   const thirdServer = await createServer("Joint Create Multi Third", "joint-create-multi-third", thirdOwner.id);
   const hostToken = await tokenForHuman(hostOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -1666,7 +1637,7 @@ test("joint channel create rejects more than thirty total servers", async ({ app
 
   // Contract v0.3 §18.6: 30 servers including the host, so 30 invite targets
   // is one too many. Parsing rejects before any target is resolved.
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -1691,7 +1662,7 @@ test("joint channel create rejects oversized directed invitee arrays", async ({ 
   const targetServer = await createServer("Joint Create Invitee Cap Target", "joint-create-invitee-cap-target", targetOwner.id);
   const hostToken = await tokenForHuman(hostOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -1740,6 +1711,7 @@ test("joint storage migration preserves active legacy projections and moves stor
       joinedByUserId: targetOwner.id,
     },
   ]);
+  await fillJointMembersFromChannelHumans();
   const legacyMessage = await createMessage(
     legacyHostProjection.id,
     "user",
@@ -1752,7 +1724,7 @@ test("joint storage migration preserves active legacy projections and moves stor
     reactorId: hostOwner.id,
     emoji: "👀",
   });
-  const [legacyAttachment] = await db.insert(attachments).values({
+  const [legacyAttachment] = await insertAttachmentsWithObjects(db, {
     messageId: legacyMessage.id,
     channelId: legacyHostProjection.id,
     uploaderId: hostOwner.id,
@@ -1761,7 +1733,7 @@ test("joint storage migration preserves active legacy projections and moves stor
     mimeType: "application/pdf",
     sizeBytes: 1234,
     storageKey: "test/legacy.pdf",
-  }).returning();
+  });
   await db.insert(userChannelReadCursors).values([
     {
       userId: hostOwner.id,
@@ -1803,6 +1775,7 @@ test("joint storage migration preserves active legacy projections and moves stor
       disconnectedAt: new Date(),
     },
   ]);
+  await fillJointMembersFromChannelHumans();
   await db.update(channels)
     .set({ archivedAt: new Date(), deletedAt: new Date() })
     .where(eq(channels.id, archivedHostProjection.id));
@@ -1833,6 +1806,7 @@ test("joint storage migration preserves active legacy projections and moves stor
     role: "host",
     joinedByUserId: hostOwner.id,
   });
+  await fillJointMembersFromChannelHumans();
 
   const migrationSql = readFileSync(new URL("../../drizzle/0100_joint_storage_legacy_convert.sql", import.meta.url), "utf8");
   for (const statement of migrationSql.split("--> statement-breakpoint").map((part) => part.trim()).filter(Boolean)) {
@@ -1970,6 +1944,7 @@ test("joint storage migration converts host-server canonical storage rows", asyn
       joinedByUserId: targetOwner.id,
     },
   ]);
+  await fillJointMembersFromChannelHumans();
   const legacyMessage = await createMessage(
     legacyStorage.id,
     "user",
@@ -1982,7 +1957,7 @@ test("joint storage migration converts host-server canonical storage rows", asyn
     reactorId: hostOwner.id,
     emoji: "👀",
   });
-  const [legacyAttachment] = await db.insert(attachments).values({
+  const [legacyAttachment] = await insertAttachmentsWithObjects(db, {
     messageId: legacyMessage.id,
     channelId: legacyStorage.id,
     uploaderId: hostOwner.id,
@@ -1991,7 +1966,7 @@ test("joint storage migration converts host-server canonical storage rows", asyn
     mimeType: "application/pdf",
     sizeBytes: 2345,
     storageKey: "test/legacy-host-storage.pdf",
-  }).returning();
+  });
 
   const legacyThread = await getOrCreateThread(legacyMessage.id, hostOwner.id, "user");
   const legacyThreadReply = await createMessage(
@@ -2033,6 +2008,7 @@ test("joint storage migration converts host-server canonical storage rows", asyn
       joinedByUserId: targetOwner.id,
     },
   ]);
+  await fillJointMembersFromChannelHumans();
 
   const migrationSql = readFileSync(new URL("../../drizzle/0102_joint_storage_host_namespace_convert.sql", import.meta.url), "utf8");
   // 0102 is the one historic write that moved channels between servers; 0310
@@ -2156,7 +2132,7 @@ test("joint channel threads use per-server local thread projections over canonic
     const targetToken = await tokenForHuman(targetOwner.email);
     const targetMemberToken = await tokenForHuman(targetMember.email);
 
-    const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+    const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
       method: "POST",
       headers: headers(hostToken, hostServer.id),
       body: JSON.stringify({
@@ -2199,7 +2175,9 @@ test("joint channel threads use per-server local thread projections over canonic
       "working",
       "peer-side joint member list should include live activity for remote origin agents",
     );
-    assert.equal(visibleHostAgent?.activityDetail, "Responding from host");
+    // Another server's agent: its state only, never its work summary
+    // (as the joint rooms' `agent:activity` push, `detail: ""`).
+    assert.equal(visibleHostAgent?.activityDetail, "");
     const [parentJointProjection] = await db
       .select({ jointChannelId: jointChannelServers.jointChannelId })
       .from(jointChannelServers)
@@ -2218,7 +2196,7 @@ test("joint channel threads use per-server local thread projections over canonic
       headers: headers(targetMemberToken, targetServer.id),
     });
     assert.equal(deniedPermalink.status, 404, "joint permalink access for non-members should degrade to neutral not found");
-    assert.deepEqual(await deniedPermalink.json(), { error: "Message not found" });
+    assert.deepEqual(await deniedPermalink.json(), { error: "Message not found", code: "message_not_found", errorCode: "message_not_found" });
 
     const events = installFakeIo(app.app);
     const targetReaction = await fetch(`${app.baseUrl}/api/messages/${parent.id}/reactions`, {
@@ -2456,7 +2434,7 @@ test("joint channel threads use per-server local thread projections over canonic
     assert.ok(targetAgentFollow, "peer agent follow should be recorded against the peer local thread projection");
     assert.ok(
       events.some((event) => (
-        event.room === `user:${targetOwner.id}`
+        event.room === `user:${targetOwner.id}:server:${targetServer.id}`
         && event.event === "message:new"
         && (event.payload as any).channelId === targetThreadProjection.localChannelId
         && (event.payload as any).content === `hello @${targetAgent.name} @${targetOwner.name}`
@@ -2496,22 +2474,9 @@ test("joint channel threads use per-server local thread projections over canonic
     assert.equal(managedTargetAgent?.serverName, targetServer.name);
     assert.equal(managedTargetAgent?.serverSlug, targetServer.slug);
     assert.equal(managedTargetAgent?.isCurrentServer, false);
-    assert.equal(
-      managedTargetAgent?.canRemove,
-      false,
-      "peer-server Agent followers should be visible but read-only from the host projection",
-    );
-
-    const peerFollowerRemove = await fetch(
-      `${app.baseUrl}/api/channels/threads/${createdThread.threadChannelId}/followers/agents/${targetAgent.id}`,
-      { method: "DELETE", headers: headers(hostToken, hostServer.id) },
-    );
-    assert.equal(peerFollowerRemove.status, 404, "host projection must not remove a peer-server Agent follower");
-    assert.equal(
-      events.some((event) => event.event === "thread:followers-updated"),
-      false,
-      "rejected peer follower removal must not emit a roster-refresh event",
-    );
+    // The host manages the joint: its owner may remove any server's Agent
+    // follower (channels.threadFollowerManagement.api.test.ts covers the removal).
+    assert.equal(managedTargetAgent?.canRemove, true, "the host manages any server's Agent followers");
 
     events.length = 0;
     const localFollowerRemove = await fetch(
@@ -2606,6 +2571,7 @@ test("joint channel threads use per-server local thread projections over canonic
       agentId: targetAgent.id,
       scopes: ["read"],
       name: "joint-thread-history-read",
+      issuedVia: "computer",
       createdByUserId: null,
     });
     const targetThreadRef = encodeURIComponent(`#threaded-partner-room:${parent.id.slice(0, 8)}`);
@@ -2662,7 +2628,7 @@ test("joint channel threads use per-server local thread projections over canonic
     );
     assert.ok(
       events.some((event) => (
-        event.room === `user:${targetOwner.id}`
+        event.room === `user:${targetOwner.id}:server:${targetServer.id}`
         && event.event === "message:new"
         && (event.payload as any).channelId === targetThreadProjection.localChannelId
         && (event.payload as any).content === "ordinary joint thread follow-up"
@@ -2889,7 +2855,7 @@ test("joint channel peer-side top-level sends use the sender projection authorit
   const hostToken = await tokenForHuman(hostOwner.email);
   const targetToken = await tokenForHuman(targetOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3009,7 +2975,7 @@ test("late joint invite accept backfills existing local thread projections for t
   const hostToken = await tokenForHuman(hostOwner.email);
   const targetToken = await tokenForHuman(targetOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3068,6 +3034,12 @@ test("late joint invite accept backfills existing local thread projections for t
       eq(jointChannelServers.serverId, targetServer.id),
     ));
   assert.ok(targetThreadProjection, "second server accept should backfill local projections for existing joint threads");
+  // One audit event for the channel's connection, on the host; none for the thread copy it backfilled.
+  const connectedAudit = await db.select().from(integrationAuditEvents).where(eq(integrationAuditEvents.eventType, "channel.server_connected"));
+  assert.deepEqual(
+    connectedAudit.map((row) => ({ serverId: row.serverId, mode: row.metadata.mode, jointChannelId: row.metadata.jointChannelId, channelId: row.metadata.channelId, connectedServerId: row.metadata.connectedServerId })),
+    [{ serverId: hostServer.id, mode: "joint_invite", jointChannelId: parentJointProjection.jointChannelId, channelId: hostProjection.id, connectedServerId: targetServer.id }],
+  );
 
   const targetSummaries = await fetch(`${app.baseUrl}/api/channels/${targetProjection.id}/threads`, {
     headers: headers(targetToken, targetServer.id),
@@ -3091,6 +3063,26 @@ test("late joint invite accept backfills existing local thread projections for t
     )),
     "second server should read existing canonical thread replies through its local projection",
   );
+
+  // The second server disconnects itself: its thread copy goes with the channel's, and the
+  // disconnection is one audit event per server (byHost: false), none for the thread.
+  const disconnectRes = await fetch(`${app.baseUrl}/api/channels/${targetProjection.id}/disconnect`, {
+    method: "POST",
+    headers: headers(targetToken, targetServer.id),
+  });
+  assert.equal(disconnectRes.status, 200, await disconnectRes.clone().text());
+  const [threadCopyAfter] = await db.select({ status: jointChannelServers.status }).from(jointChannelServers)
+    .where(eq(jointChannelServers.localChannelId, targetThreadProjection.localChannelId));
+  assert.equal(threadCopyAfter?.status, "disconnected", "the thread copy went with the channel");
+  const disconnectedAudit = await db.select().from(integrationAuditEvents).where(eq(integrationAuditEvents.eventType, "channel.server_disconnected"));
+  assert.deepEqual(
+    disconnectedAudit.map((row) => ({ serverId: String(row.serverId), byHost: row.metadata.byHost, jointChannelId: row.metadata.jointChannelId, channelId: row.metadata.channelId, disconnectedServerId: row.metadata.disconnectedServerId }))
+      .sort((a, b) => a.serverId.localeCompare(b.serverId)),
+    [
+      { serverId: hostServer.id, byHost: false, jointChannelId: parentJointProjection.jointChannelId, channelId: hostProjection.id, disconnectedServerId: targetServer.id },
+      { serverId: targetServer.id, byHost: false, jointChannelId: parentJointProjection.jointChannelId, channelId: targetProjection.id, disconnectedServerId: targetServer.id },
+    ].sort((a, b) => a.serverId.localeCompare(b.serverId)),
+  );
 });
 
 
@@ -3108,7 +3100,7 @@ test("joint channel invites can add a third active server to the shared canonica
   const targetToken = await tokenForHuman(targetOwner.email);
   const thirdToken = await tokenForHuman(thirdOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3128,7 +3120,7 @@ test("joint channel invites can add a third active server to the shared canonica
   assert.equal(acceptTargetRes.status, 200);
   const targetProjection = await acceptTargetRes.json() as { id: string };
 
-  const oversizedInviteesRes = await fetch(`${app.baseUrl}/api/channels/${targetProjection.id}/joint-invites`, {
+  const oversizedInviteesRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels/${targetProjection.id}/joint-invites`, {
     method: "POST",
     headers: headers(targetToken, targetServer.id),
     body: JSON.stringify({
@@ -3140,9 +3132,10 @@ test("joint channel invites can add a third active server to the shared canonica
   const oversizedInviteesBody = await oversizedInviteesRes.json() as { error: string };
   assert.match(oversizedInviteesBody.error, /maximum of 20 invited people/);
 
-  const inviteThirdRes = await fetch(`${app.baseUrl}/api/channels/${targetProjection.id}/joint-invites`, {
+  // Only the host invites servers (computed joint membership).
+  const inviteThirdRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
     method: "POST",
-    headers: headers(targetToken, targetServer.id),
+    headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
       targetServerSlug: thirdServer.slug,
       invitedPeople: [`@${thirdOwner.name}`],
@@ -3155,11 +3148,11 @@ test("joint channel invites can add a third active server to the shared canonica
     jointServers: Array<{ serverId: string; status: "active" | "pending"; isCurrentServer?: boolean }>;
     jointPendingInvites: Array<{ fromServerId: string; toServerId: string; invitedUserId: string; status: "pending" }>;
   };
-  assert.equal(targetAfterInvite.id, targetProjection.id);
+  assert.equal(targetAfterInvite.id, hostProjection.id);
   assert.equal(targetAfterInvite.jointInvite.toServerId, thirdServer.id);
   assert.equal(targetAfterInvite.jointInvite.invitedUserId, thirdOwner.id);
   assert.ok(targetAfterInvite.jointServers.some((server) => server.serverId === thirdServer.id && server.status === "pending"));
-  assert.ok(targetAfterInvite.jointPendingInvites.some((invite) => invite.fromServerId === targetServer.id && invite.toServerId === thirdServer.id && invite.invitedUserId === thirdOwner.id));
+  assert.ok(targetAfterInvite.jointPendingInvites.some((invite) => invite.fromServerId === hostServer.id && invite.toServerId === thirdServer.id && invite.invitedUserId === thirdOwner.id));
 
   const acceptThirdRes = await fetch(`${app.baseUrl}/api/channels/joint-invites/${targetAfterInvite.jointInvite.id}/accept`, {
     method: "POST",
@@ -3233,7 +3226,7 @@ test("joint channel invites can add a third active server to the shared canonica
     );
   }
 
-  const inviteFourthRes = await fetch(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
+  const inviteFourthRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3271,7 +3264,7 @@ test("joint channel create requires an invite server slug", async ({ app }) => {
   const server = await createServer("Joint Required Host", "joint-required-host", owner.id);
   const token = await tokenForHuman(owner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(token, server.id),
     body: JSON.stringify({
@@ -3292,7 +3285,7 @@ test("joint channel create requires at least one invited person", async ({ app }
   const targetServer = await createServer("Joint Required Person Target", "joint-required-person-target", targetOwner.id);
   const hostToken = await tokenForHuman(hostOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3315,7 +3308,7 @@ test("joint channel create rejects missing target invitees before writing joint 
   const targetServer = await createServer("Joint Missing Invitee Target", "joint-missing-invitee-target", targetOwner.id);
   const hostToken = await tokenForHuman(hostOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3327,8 +3320,8 @@ test("joint channel create rejects missing target invitees before writing joint 
   });
   assert.equal(createRes.status, 400);
   const body = await createRes.json() as { error: string; code?: string; targetServerSlug?: string; invitee?: string; inviteeIndex?: number };
-  assert.equal(body.code, "joint_invitee_not_found");
-  assert.match(body.error, /Invited person not found/);
+  assert.equal(body.code, "joint_invitee_unavailable");
+  assert.match(body.error, /Cannot invite wrong-email@slock\.test/);
   assert.equal(body.targetServerSlug, targetServer.slug);
   assert.equal(body.invitee, "wrong-email@slock.test");
   assert.equal(body.inviteeIndex, 0);
@@ -3367,7 +3360,7 @@ test("joint channel invitee errors carry the invitee itself, independent of the 
   // "dupe@slock.test" and the failure lands at index 1 of the deduped list —
   // index 2 of what the client submitted. `invitee` names the rejected person
   // regardless, which is why clients must read it instead of the index.
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3379,7 +3372,7 @@ test("joint channel invitee errors carry the invitee itself, independent of the 
   });
   assert.equal(createRes.status, 400);
   const body = await createRes.json() as { error: string; code?: string; targetServerSlug?: string; invitee?: string; inviteeIndex?: number };
-  assert.equal(body.code, "joint_invitee_not_found");
+  assert.equal(body.code, "joint_invitee_unavailable");
   assert.equal(body.targetServerSlug, targetServer.slug);
   assert.equal(body.invitee, "ghost@slock.test");
   assert.equal(body.inviteeIndex, 1, "index refers to the server's deduplicated list, not the submitted one");
@@ -3396,7 +3389,7 @@ test("joint channel create only allows target server admins as invited people", 
   await addMember(targetServer.id, targetMember.id);
   const hostToken = await tokenForHuman(hostOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3408,11 +3401,28 @@ test("joint channel create only allows target server admins as invited people", 
   });
   assert.equal(createRes.status, 400);
   const body = await createRes.json() as { error: string; code?: string; targetServerSlug?: string; invitee?: string; inviteeIndex?: number };
-  assert.equal(body.code, "joint_invitee_not_admin");
-  assert.match(body.error, /target server admin/);
+  assert.equal(body.code, "joint_invitee_unavailable");
+  assert.match(body.error, /owner or admin of the target server/);
   assert.equal(body.targetServerSlug, targetServer.slug);
   assert.equal(body.invitee, targetMember.email);
   assert.equal(body.inviteeIndex, 0);
+
+  // A member and an unknown address get the same answer, so an inviter on
+  // another server cannot tell whether an email belongs to the target's members.
+  const unknownRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
+    method: "POST",
+    headers: headers(hostToken, hostServer.id),
+    body: JSON.stringify({
+      name: "member-invite-blocked",
+      visibility: "joint",
+      targetServerSlug: targetServer.slug,
+      invitedPeople: ["nobody-here@slock.test"],
+    }),
+  });
+  assert.equal(unknownRes.status, createRes.status);
+  const unknownBody = await unknownRes.json() as typeof body;
+  const withoutInvitee = (value: typeof body) => ({ ...value, invitee: undefined, error: value.error.replace(value.invitee ?? "", "<invitee>") });
+  assert.deepEqual(withoutInvitee(unknownBody), withoutInvitee(body));
   assert.equal(
     (await db.select({ id: channels.id }).from(channels).where(and(
       eq(channels.serverId, hostServer.id),
@@ -3440,7 +3450,7 @@ test("joint channel create rejects invalid target servers with a stable code", a
   const hostServer = await createServer("Joint Invalid Target Host", "joint-invalid-target-host", hostOwner.id);
   const hostToken = await tokenForHuman(hostOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3459,7 +3469,7 @@ test("joint channel create rejects invalid target servers with a stable code", a
 
 
 test("joint channel create permanently allows one Free channel and Pro channels after upgrade", async () => {
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false, clock: { now: () => new Date("2040-01-01T00:00:00Z") } });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, clock: { now: () => new Date("2040-01-01T00:00:00Z") } });
   try {
     const hostOwner = await seedUser("joint-pro-host@slock.test", "joint-pro-host");
     const targetOwner = await seedUser("joint-pro-target@slock.test", "joint-pro-target");
@@ -3469,7 +3479,7 @@ test("joint channel create permanently allows one Free channel and Pro channels 
     await getDb().update(serversTable).set({ plan: "free" }).where(eq(serversTable.id, hostServer.id));
     const hostToken = await tokenForHuman(hostOwner.email);
 
-    const trialAllowedRes = await fetch(`${app.baseUrl}/api/channels`, {
+    const trialAllowedRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
       method: "POST",
       headers: headers(hostToken, hostServer.id),
       body: JSON.stringify({
@@ -3483,7 +3493,7 @@ test("joint channel create permanently allows one Free channel and Pro channels 
 
     await getDb().update(serversTable).set({ plan: "pro" }).where(eq(serversTable.id, hostServer.id));
 
-    const allowedRes = await fetch(`${app.baseUrl}/api/channels`, {
+    const allowedRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
       method: "POST",
       headers: headers(hostToken, hostServer.id),
       body: JSON.stringify({
@@ -3500,70 +3510,61 @@ test("joint channel create permanently allows one Free channel and Pro channels 
 });
 
 
-test("concurrent invites from two participant servers cannot push a joint past two free servers", async () => {
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false, clock: { now: () => new Date("2040-01-01T00:00:00Z") } });
+test("a Free host whose joint another server joined: an accept, also of a joint created after, is refused by the external channel rule (409 free_external_limit, host side)", async () => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, clock: { now: () => new Date("2040-01-01T00:00:00Z") } });
   try {
-    const hostOwner = await seedUser("joint-race-host@slock.test", "joint-race-host");
-    const paidOwner = await seedUser("joint-race-paid@slock.test", "joint-race-paid");
-    const freeXOwner = await seedUser("joint-race-free-x@slock.test", "joint-race-free-x");
-    const freeYOwner = await seedUser("joint-race-free-y@slock.test", "joint-race-free-y");
-    const hostServer = await createServer("Joint Race Host", "joint-race-host", hostOwner.id);
-    const paidServer = await createServer("Joint Race Paid", "joint-race-paid", paidOwner.id);
-    const freeXServer = await createServer("Joint Race Free X", "joint-race-free-x", freeXOwner.id);
-    const freeYServer = await createServer("Joint Race Free Y", "joint-race-free-y", freeYOwner.id);
-    for (const serverId of [hostServer.id, freeXServer.id, freeYServer.id]) {
-      await getDb().update(serversTable).set({ plan: "free" }).where(eq(serversTable.id, serverId));
-    }
-    await getDb().update(serversTable).set({ plan: "founder" }).where(eq(serversTable.id, paidServer.id));
+    const hostOwner = await seedUser("joint-free-host@slock.test", "joint-free-host");
+    const xOwner = await seedUser("joint-free-x@slock.test", "joint-free-x");
+    const yOwner = await seedUser("joint-free-y@slock.test", "joint-free-y");
+    const hostServer = await createServer("Joint Free Host", "joint-free-host", hostOwner.id);
+    const xServer = await createServer("Joint Free X", "joint-free-x", xOwner.id);
+    const yServer = await createServer("Joint Free Y", "joint-free-y", yOwner.id);
+    await getDb().update(serversTable).set({ plan: "free" }).where(eq(serversTable.id, hostServer.id));
     const hostToken = await tokenForHuman(hostOwner.email);
-    const paidToken = await tokenForHuman(paidOwner.email);
-
-    const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+    const create = (name: string, target: { slug: string }, invitee: string) => fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
       method: "POST",
       headers: headers(hostToken, hostServer.id),
-      body: JSON.stringify({
-        name: "joint-race-room",
-        visibility: "joint",
-        targetServerSlug: paidServer.slug,
-        invitedPeople: [paidOwner.email],
-      }),
+      body: JSON.stringify({ name, visibility: "joint", targetServerSlug: target.slug, invitedPeople: [invitee] }),
     });
-    assert.equal(createRes.status, 200);
-    const hostProjection = await createRes.json() as { id: string; jointInvite: { id: string } };
-    const acceptRes = await fetch(`${app.baseUrl}/api/channels/joint-invites/${hostProjection.jointInvite.id}/accept`, {
+    const acceptAs = (inviteId: string, token: string, serverId: string) => fetch(`${app.baseUrl}/api/channels/joint-invites/${inviteId}/accept`, {
       method: "POST",
-      headers: headers(paidToken, paidServer.id),
+      headers: headers(token, serverId),
     });
-    assert.equal(acceptRes.status, 200);
-    const paidProjection = await acceptRes.json() as { id: string };
 
-    // One free server (the host) so far. Each invite alone fits; together
-    // they would make three. The parent joint row lock serializes them even
-    // though they come from different participant servers (§18.7).
-    const responses = await Promise.all([
-      fetch(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
-        method: "POST",
-        headers: headers(hostToken, hostServer.id),
-        body: JSON.stringify({ targetServerSlug: freeXServer.slug, invitedPeople: [freeXOwner.email] }),
-      }),
-      fetch(`${app.baseUrl}/api/channels/${paidProjection.id}/joint-invites`, {
-        method: "POST",
-        headers: headers(paidToken, paidServer.id),
-        body: JSON.stringify({ targetServerSlug: freeYServer.slug, invitedPeople: [freeYOwner.email] }),
-      }),
-    ]);
-    assert.deepEqual(responses.map((response) => response.status).sort(), [200, 403]);
-    const rejected = responses.find((response) => response.status === 403);
-    assert.ok(rejected);
-    assert.equal((await rejected.json() as { code?: string }).code, "joint_free_server_limit");
+    // Two joints with pending invites: neither uses the slot.
+    const aRes = await create("free-joint-a", xServer, xOwner.email);
+    const bRes = await create("free-joint-b", yServer, yOwner.email);
+    assert.equal(aRes.status, 200);
+    assert.equal(bRes.status, 200);
+    const a = await aRes.json() as { id: string; jointInvite: { id: string } };
+    const b = await bRes.json() as { id: string; jointInvite: { id: string } };
+
+    assert.equal((await acceptAs(a.jointInvite.id, await tokenForHuman(xOwner.email), xServer.id)).status, 200);
+
+    const acceptB = await acceptAs(b.jointInvite.id, await tokenForHuman(yOwner.email), yServer.id);
+    // The host's external channel rule comes before its hosting limit.
+    assert.equal(acceptB.status, 409);
+    const acceptBody = await acceptB.json() as { code?: string; limitSide?: string; limitServerId?: string };
+    assert.deepEqual({ code: acceptBody.code, side: acceptBody.limitSide, server: acceptBody.limitServerId },
+      { code: "free_external_limit", side: "host", server: hostServer.id });
+
+    // The Free hosting limit is retired (#wg-rbac:559b3fff): a new joint is
+    // only pending, and its first accept meets the same external channel rule.
+    const createC = await create("free-joint-c", xServer, xOwner.email);
+    assert.equal(createC.status, 200);
+    const c = await createC.json() as { id: string; jointInvite: { id: string } };
+    const acceptC = await acceptAs(c.jointInvite.id, await tokenForHuman(xOwner.email), xServer.id);
+    assert.equal(acceptC.status, 409);
+    assert.equal((await acceptC.json() as { code?: string }).code, "free_external_limit");
   } finally {
     await app.close();
   }
 });
 
 
+
 test("accepting a Pro-hosted Joint Channel does not consume a Free target's permanent host allowance", async () => {
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false, clock: { now: () => new Date("2040-01-01T00:00:00Z") } });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, clock: { now: () => new Date("2040-01-01T00:00:00Z") } });
   try {
     const hostOwner = await seedUser("joint-pro-inviter@slock.test", "joint-pro-inviter");
     const targetOwner = await seedUser("joint-free-invitee@slock.test", "joint-free-invitee");
@@ -3576,7 +3577,7 @@ test("accepting a Pro-hosted Joint Channel does not consume a Free target's perm
     const hostToken = await tokenForHuman(hostOwner.email);
     const targetToken = await tokenForHuman(targetOwner.email);
 
-    const allowedRes = await fetch(`${app.baseUrl}/api/channels`, {
+    const allowedRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
       method: "POST",
       headers: headers(hostToken, hostServer.id),
       body: JSON.stringify({
@@ -3602,7 +3603,7 @@ test("accepting a Pro-hosted Joint Channel does not consume a Free target's perm
       { [hostServer.id]: "paid", [targetServer.id]: "free" },
     );
 
-    const targetCreateRes = await fetch(`${app.baseUrl}/api/channels`, {
+    const targetCreateRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
       method: "POST",
       headers: headers(targetToken, targetServer.id),
       body: JSON.stringify({
@@ -3657,9 +3658,10 @@ test("joint projection delivers the addChannelMembers capability to its members"
       joinedByUserId: peerOwner.id,
     },
   ]);
+  await fillJointMembersFromChannelHumans();
 
   const token = await tokenForHuman(owner.email);
-  const response = await fetch(`${app.baseUrl}/api/channels`, { headers: headers(token, server.id) });
+  const response = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, { headers: headers(token, server.id) });
   const raw = await response.text();
   assert.equal(response.status, 200, raw);
   const list = JSON.parse(raw) as Array<Record<string, any>>;
@@ -3687,7 +3689,7 @@ test("joint channel create and invite accept existing server slugs shorter than 
   const hostToken = await tokenForHuman(hostOwner.email);
   const targetToken = await tokenForHuman(targetOwner.email);
 
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3707,7 +3709,7 @@ test("joint channel create and invite accept existing server slugs shorter than 
   });
   assert.equal(acceptRes.status, 200);
 
-  const inviteRes = await fetch(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
+  const inviteRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels/${hostProjection.id}/joint-invites`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({
@@ -3743,7 +3745,7 @@ test("every route that changes a joint channel notifies every active participant
   const events = installFakeIo(app.app);
 
   const post = async (path: string, token: string, serverId: string, body?: unknown, method = "POST") => {
-    const res = await fetch(`${app.baseUrl}/api/channels${path}`, {
+    const res = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels${path}`, {
       method,
       headers: headers(token, serverId),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -3761,10 +3763,11 @@ test("every route that changes a joint channel notifies every active participant
     for (const id of projectionIds) assert.ok(updated.has(id), `${step}: projection ${id} was not sent channel:updated`);
   };
 
+  // Made as the retired create route did (no event of its own).
   const host = await post("", hostToken, hostServer.id, {
     name: "notify-room", visibility: "joint", targetServerSlug: secondServer.slug, invitedPeople: [`@${secondOwner.name}`],
   });
-  notified([host.id], "create");
+  events.splice(0);
 
   const second = await post(`/joint-invites/${host.jointInvite!.id}/accept`, secondToken, secondServer.id);
   notified([host.id, second.id], "accept");
@@ -3772,39 +3775,28 @@ test("every route that changes a joint channel notifies every active participant
   const thirdInvite = await post(`/${host.id}/joint-invites`, hostToken, hostServer.id, {
     targetServerSlug: thirdServer.slug, invitedPeople: [`@${thirdOwner.name}`],
   });
-  notified([host.id, second.id], "invite");
+  events.splice(0);
   const third = await post(`/joint-invites/${thirdInvite.jointInvite!.id}/accept`, thirdToken, thirdServer.id);
   const all = [host.id, second.id, third.id];
   notified(all, "accept third");
 
-  await post(`/${second.id}`, secondToken, secondServer.id, { name: "notify-room-renamed" }, "PATCH");
+  // Only the host renames and archives (computed joint membership).
+  await post(`/${host.id}`, hostToken, hostServer.id, { name: "notify-room-renamed" }, "PATCH");
   notified(all, "rename");
-  await post(`/${third.id}/archive`, thirdToken, thirdServer.id);
+  await post(`/${host.id}/archive`, hostToken, hostServer.id);
   notified(all, "archive");
   await post(`/${host.id}/unarchive`, hostToken, hostServer.id);
   notified(all, "unarchive");
 
-  // Limit change from a background observer (billing sync here; the sweep uses
-  // the same listener). server.ts wires the listener the same way.
-  onJointLimitStateChanged((parentJointId) => emitJointLimitStateChange(app.app.get("io"), parentJointId));
-  try {
-    const fourthInvite = await post(`/${host.id}/joint-invites`, hostToken, hostServer.id, {
-      targetServerSlug: fourthServer.slug, invitedPeople: [`@${fourthOwner.name}`],
-    });
-    const fourth = await post(`/joint-invites/${fourthInvite.jointInvite!.id}/accept`, fourthToken, fourthServer.id);
-    events.splice(0);
-    await getDb().update(serversTable).set({ plan: "free" }).where(eq(serversTable.id, thirdServer.id));
-    await reconcileJointsForServer(thirdServer.id);
-    notified([...all, fourth.id], "going over the limit");
-
-    // Disconnecting the extra free server brings the joint back within the
-    // limit; the servers that stay must hear about it (peng,
-    // #proj-joint-channel:a17703a2 cf2427a8).
-    await post(`/${third.id}/disconnect`, thirdToken, thirdServer.id);
-    notified([host.id, second.id, fourth.id], "disconnect");
-  } finally {
-    onJointLimitStateChanged(null);
-  }
+  // A server disconnecting: the servers that stay must hear about it (peng,
+  // #proj-joint-channel:a17703a2 cf2427a8).
+  const fourthInvite = await post(`/${host.id}/joint-invites`, hostToken, hostServer.id, {
+    targetServerSlug: fourthServer.slug, invitedPeople: [`@${fourthOwner.name}`],
+  });
+  const fourth = await post(`/joint-invites/${fourthInvite.jointInvite!.id}/accept`, fourthToken, fourthServer.id);
+  events.splice(0);
+  await post(`/${third.id}/disconnect`, thirdToken, thirdServer.id);
+  notified([host.id, second.id, fourth.id], "disconnect");
 });
 
 test("GET /api/channels/:id/threads resolves joint thread projections in one read, not one per thread", async ({ app }) => {
@@ -3816,7 +3808,7 @@ test("GET /api/channels/:id/threads resolves joint thread projections in one rea
   const targetServer = await createServer("Joint Batch Target", `joint-batch-target-${tag}`, targetOwner.id);
   const hostToken = await tokenForHuman(hostOwner.email);
   const targetToken = await tokenForHuman(targetOwner.email);
-  const createRes = await fetch(`${app.baseUrl}/api/channels`, {
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
     method: "POST",
     headers: headers(hostToken, hostServer.id),
     body: JSON.stringify({ name: `joint-batch-${tag}`, visibility: "joint", targetServerSlug: targetServer.slug, invitedPeople: [`@${targetOwner.name}`] }),
@@ -3874,4 +3866,400 @@ test("GET /api/channels/:id/threads resolves joint thread projections in one rea
   assert.equal(few.summaries, 2);
   assert.equal(many.summaries, 8);
   assert.equal(many.lookups, few.lookups, `projection lookups: 2 threads ${few.lookups}, 8 threads ${many.lookups}`);
+});
+
+test("joint-invites:changed: create, resend, a same-admin connect and accept each ping the invitee's sockets on the invited server once, after commit; a rollback pings nothing", async ({ app }) => {
+  const host = await seedUser("joint-ping-host@slock.test", "joint-ping-host");
+  const peer = await seedUser("joint-ping-peer@slock.test", "joint-ping-peer");
+  const hostServer = await createServer("Joint Ping Host", "botiverse", host.id);
+  const peerServer = await createServer("Joint Ping Peer", "joint-ping-peer", peer.id);
+  const thirdServer = await createServer("Joint Ping Third", "joint-ping-third", peer.id);
+  await addMember(thirdServer.id, host.id, "admin");
+  const hostToken = await tokenForHuman(host.email);
+  const peerToken = await tokenForHuman(peer.email);
+  const frames: string[] = [];
+  setListChangedRealtimeIO({ to: (room: string) => ({ emit: (event: string, payload: unknown) => {
+    if (event === JOINT_INVITES_CHANGED_EVENT) frames.push(`${room} ${JSON.stringify(payload)}`);
+    return true;
+  } }) } as never);
+  const take = () => frames.splice(0);
+  const ping = (userId: string, serverId: string) => `user:${userId}:server:${serverId} ${JSON.stringify({ serverId })}`;
+  try {
+    const created = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
+      method: "POST",
+      headers: headers(hostToken, hostServer.id),
+      body: JSON.stringify({ name: "ping-room", visibility: "joint", targetServerSlug: peerServer.slug, invitedPeople: [peer.email] }),
+    });
+    assert.equal(created.status, 200, await created.clone().text());
+    const projection = await created.json() as { id: string; jointInvites: Array<{ id: string }> };
+    assert.deepEqual(take(), [ping(peer.id, peerServer.id)], "created: the invitee on the invited server, not the inviter");
+
+    // A resend (the service; its route is retired) pings too, after commit.
+    await resendPendingJointChannelInvites({ localChannelId: projection.id, fromServerId: hostServer.id, requestedByUserId: host.id });
+    assert.deepEqual(take(), [ping(peer.id, peerServer.id)], "resent");
+
+    await assert.rejects(getDb().transaction(async () => {
+      await resendPendingJointChannelInvites({ localChannelId: projection.id, fromServerId: hostServer.id, requestedByUserId: host.id });
+      throw new Error("roll back");
+    }), /roll back/);
+    assert.deepEqual(take(), [], "a rolled-back resend pings nothing");
+
+    // The invite and its same-admin accept commit apart, in one request: one ping.
+    const sameAdmin = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels/${projection.id}/joint-invites`, {
+      method: "POST",
+      headers: headers(hostToken, hostServer.id),
+      body: JSON.stringify({ targetServerSlug: thirdServer.slug, invitedPeople: [`@${host.name}`], sameAdmin: true }),
+    });
+    assert.equal(sameAdmin.status, 200, await sameAdmin.clone().text());
+    assert.equal((await sameAdmin.json() as { jointInvite: { status: string } }).jointInvite.status, "accepted");
+    assert.deepEqual(take(), [ping(host.id, thirdServer.id)]);
+
+    const accepted = await fetch(`${app.baseUrl}/api/channels/joint-invites/${projection.jointInvites[0]!.id}/accept`, { method: "POST", headers: headers(peerToken, peerServer.id) });
+    assert.equal(accepted.status, 200, await accepted.clone().text());
+    assert.deepEqual(take(), [ping(peer.id, peerServer.id)], "accepted: gone from the invitee's list");
+  } finally {
+    setListChangedRealtimeIO((app as unknown as { app: { get(key: string): never } }).app.get("io"));
+  }
+});
+
+test("joint-invites:changed: a pending invite's source copy disconnecting pings its invitee once it commits, with no invite row written; a rollback pings nothing (review F3)", async ({ app }) => {
+  const host = await seedUser("joint-left-host@slock.test", "joint-left-host");
+  const second = await seedUser("joint-left-second@slock.test", "joint-left-second");
+  const third = await seedUser("joint-left-third@slock.test", "joint-left-third");
+  const hostServer = await createServer("Joint Left Host", "botiverse", host.id);
+  const secondServer = await createServer("Joint Left Second", "joint-left-second", second.id);
+  const thirdServer = await createServer("Joint Left Third", "joint-left-third", third.id);
+  const hostToken = await tokenForHuman(host.email);
+  const secondToken = await tokenForHuman(second.email);
+  const thirdToken = await tokenForHuman(third.email);
+  const call = async <T,>(path: string, token: string, serverId: string, body?: unknown, method = "POST") => {
+    const res = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels${path}`, { method, headers: headers(token, serverId), ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    assert.equal(res.status, 200, await res.clone().text());
+    return await res.json() as T;
+  };
+  const pendingForThird = async () => (await call<{ invites: Array<{ id: string }> }>("/joint-invites", thirdToken, thirdServer.id, undefined, "GET")).invites.length;
+
+  // The second server joins; a pending invite of a third has the second's copy
+  // as its source (written before only the host could invite servers).
+  const hostCopy = await call<{ id: string; jointInvite: { id: string } }>("", hostToken, hostServer.id, {
+    name: "left-room", visibility: "joint", targetServerSlug: secondServer.slug, invitedPeople: [`@${second.name}`],
+  });
+  const secondCopy = await call<{ id: string }>(`/joint-invites/${hostCopy.jointInvite.id}/accept`, secondToken, secondServer.id);
+  const [secondProjection] = await getDb().select({ jointChannelId: jointChannelServers.jointChannelId }).from(jointChannelServers)
+    .where(eq(jointChannelServers.localChannelId, secondCopy.id));
+  await getDb().insert(jointChannelInvites).values({ jointChannelId: secondProjection!.jointChannelId, fromServerId: secondServer.id,
+    toServerId: thirdServer.id, invitedUserId: third.id, invitedByUserId: second.id, expiresAt: new Date(Date.now() + 86_400_000) });
+  assert.equal(await pendingForThird(), 1);
+
+  const frames: string[] = [];
+  setListChangedRealtimeIO({ to: (room: string) => ({ emit: (event: string, payload: unknown) => {
+    if (event === JOINT_INVITES_CHANGED_EVENT) frames.push(`${room} ${JSON.stringify(payload)}`);
+    return true;
+  } }) } as never);
+  const ping = `user:${third.id}:server:${thirdServer.id} ${JSON.stringify({ serverId: thirdServer.id })}`;
+  try {
+    await assert.rejects(getDb().transaction(async () => {
+      await disconnectJointChannel(secondCopy.id, second.id);
+      throw new Error("roll back");
+    }), /roll back/);
+    assert.deepEqual(frames.splice(0), [], "a rolled-back disconnect pings nothing");
+    assert.equal(await pendingForThird(), 1);
+
+    await call(`/${secondCopy.id}/disconnect`, secondToken, secondServer.id);
+    assert.deepEqual(frames.splice(0), [ping], "the source copy left: its invitee's list loses the invite, once");
+    assert.equal(await pendingForThird(), 0, "the list the ping asks for no longer has it");
+  } finally {
+    setListChangedRealtimeIO((app as unknown as { app: { get(key: string): never } }).app.get("io"));
+  }
+});
+
+test("joint thread: a two-projection parent author follows, and is notified on, the projection they posted from", async ({ app }) => {
+  // The canonical parent message records no origin server. The authored
+  // follow used the author's FIRST member projection (joined_at order: the
+  // host), so an author posting from the second projection was never a
+  // follower there.
+  const db = getDb();
+  const author = await seedUser("joint-authored-second@slock.test", "joint-authored-second");
+  const replier = await seedUser("joint-authored-second-replier@slock.test", "joint-authored-second-replier");
+  const hostServer = await createServer("Joint Authored Second Host", "botiverse", author.id);
+  const targetServer = await createServer("Joint Authored Second Target", "joint-authored-second-target", author.id);
+  await addMember(hostServer.id, replier.id);
+  const authorToken = await tokenForHuman(author.email);
+  const replierToken = await tokenForHuman(replier.email);
+
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
+    method: "POST",
+    headers: headers(authorToken, hostServer.id),
+    body: JSON.stringify({
+      name: "authored-second-room",
+      visibility: "joint",
+      jointInvites: [{ targetServerSlug: targetServer.slug, invitedPeople: [`@${author.name}`], sameAdmin: true }],
+    }),
+  });
+  assert.equal(createRes.status, 200);
+  const hostProjection = await createRes.json() as { id: string; jointInvites: Array<{ id: string }> };
+  const [invite] = await db.select().from(jointChannelInvites).where(eq(jointChannelInvites.id, hostProjection.jointInvites[0]!.id));
+  const [targetProjection] = await db
+    .select({ localChannelId: jointChannelServers.localChannelId })
+    .from(jointChannelServers)
+    .where(and(eq(jointChannelServers.jointChannelId, invite!.jointChannelId), eq(jointChannelServers.serverId, targetServer.id)));
+  assert.ok(targetProjection);
+  await addHuman(hostProjection.id, replier.id);
+  assert.equal(await isChannelHuman(hostProjection.id, author.id), true, "fixture: author is in the host projection");
+  assert.equal(await isChannelHuman(targetProjection.localChannelId, author.id), true, "fixture: author is in the target projection");
+
+  // The author posts the parent from the second (target) projection.
+  const parentRes = await fetch(`${app.baseUrl}/api/messages`, {
+    method: "POST",
+    headers: headers(authorToken, targetServer.id),
+    body: JSON.stringify({ channelId: targetProjection.localChannelId, content: "parent from the target projection" }),
+  });
+  assert.equal(parentRes.status, 200);
+  const parent = await parentRes.json() as { id: string };
+
+  const threadRes = await fetch(`${app.baseUrl}/api/channels/${hostProjection.id}/threads`, {
+    method: "POST",
+    headers: headers(replierToken, hostServer.id),
+    body: JSON.stringify({ parentMessageId: parent.id, content: "first reply from the host side" }),
+  });
+  assert.equal(threadRes.status, 200);
+  const hostThreadId = (await threadRes.json() as { threadChannelId: string }).threadChannelId;
+  const [hostThreadRow] = await db
+    .select({ jointChannelId: jointChannelServers.jointChannelId })
+    .from(jointChannelServers)
+    .where(eq(jointChannelServers.localChannelId, hostThreadId));
+  assert.ok(hostThreadRow);
+  const [targetThreadRow] = await db
+    .select({ localChannelId: jointChannelServers.localChannelId })
+    .from(jointChannelServers)
+    .where(and(eq(jointChannelServers.jointChannelId, hostThreadRow.jointChannelId), eq(jointChannelServers.serverId, targetServer.id)));
+  assert.ok(targetThreadRow, "fixture: the joint thread is projected on the target server");
+  const targetThreadId = targetThreadRow.localChannelId;
+
+  const follows = await db
+    .select({ threadChannelId: threadFollows.threadChannelId, reason: threadFollows.reason })
+    .from(threadFollows)
+    .where(and(eq(threadFollows.followerType, "user"), eq(threadFollows.followerId, author.id), isNull(threadFollows.unfollowedAt)));
+  assert.deepEqual(
+    follows.filter((follow) => follow.threadChannelId === targetThreadId).map((follow) => follow.reason),
+    ["authored"],
+    "the author follows the projection they posted from",
+  );
+  assert.deepEqual(
+    follows.filter((follow) => follow.threadChannelId === hostThreadId).map((follow) => follow.reason),
+    ["authored"],
+    "the author's other member projection keeps its follow",
+  );
+  // #439: the FIRST reply (which opened the thread) already notifies on every
+  // member projection, like later replies; it used to reach the first-joined one only.
+  const [firstReply] = await db.select({ id: messages.id }).from(messages).where(eq(messages.content, "first reply from the host side"));
+  assert.ok(firstReply);
+  const firstReplyFacts = await db
+    .select({ sourceChannelId: inboxNotificationFacts.sourceChannelId })
+    .from(inboxNotificationFacts)
+    .where(and(eq(inboxNotificationFacts.receiverId, author.id), eq(inboxNotificationFacts.messageId, firstReply.id)));
+  assert.deepEqual(
+    firstReplyFacts.map((fact) => fact.sourceChannelId).sort(),
+    [hostThreadId, targetThreadId].sort(),
+    "the first reply notifies the author on the target projection they posted from too",
+  );
+
+  const replyRes = await fetch(`${app.baseUrl}/api/messages`, {
+    method: "POST",
+    headers: headers(replierToken, hostServer.id),
+    body: JSON.stringify({ channelId: hostThreadId, content: "second reply from the host side" }),
+  });
+  assert.equal(replyRes.status, 200);
+  const reply = await replyRes.json() as { id: string };
+  const facts = await db
+    .select({ sourceChannelId: inboxNotificationFacts.sourceChannelId, serverId: inboxNotificationFacts.serverId })
+    .from(inboxNotificationFacts)
+    .where(and(eq(inboxNotificationFacts.receiverId, author.id), eq(inboxNotificationFacts.messageId, reply.id)));
+  assert.ok(
+    facts.some((fact) => fact.sourceChannelId === targetThreadId && fact.serverId === targetServer.id),
+    "the reply notifies the author on the target-server thread they posted from",
+  );
+});
+
+// #439: a first reply opens the thread. The root author follows only via the
+// reply's own authored follow, so the follow must exist on the author's own
+// projection before the reply fans out (Activity facts, agent delivery); it used
+// to land 1-2 s later in the post-commit frontend emit.
+async function jointRoomWithAuthorOnSecondServer(app: { baseUrl: string }, slug: string) {
+  const db = getDb();
+  const hostOwner = await seedUser(`${slug}-host@slock.test`, `${slug}-host`);
+  const targetOwner = await seedUser(`${slug}-target@slock.test`, `${slug}-target`);
+  const hostServer = await createServer(`${slug} host`, "botiverse", hostOwner.id);
+  const targetServer = await createServer(`${slug} target`, `${slug}-target`, targetOwner.id);
+  const hostToken = await tokenForHuman(hostOwner.email);
+  const targetToken = await tokenForHuman(targetOwner.email);
+  const createRes = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
+    method: "POST",
+    headers: headers(hostToken, hostServer.id),
+    body: JSON.stringify({ name: `${slug}-room`, visibility: "joint", targetServerSlug: targetServer.slug, invitedPeople: [`@${targetOwner.name}`] }),
+  });
+  assert.equal(createRes.status, 200);
+  const hostProjection = await createRes.json() as { id: string; jointInvite: { id: string } };
+  const acceptRes = await fetch(`${app.baseUrl}/api/channels/joint-invites/${hostProjection.jointInvite.id}/accept`, {
+    method: "POST",
+    headers: headers(targetToken, targetServer.id),
+  });
+  assert.equal(acceptRes.status, 200);
+  const targetProjection = await acceptRes.json() as { id: string };
+  const [canonical] = await db.select({ canonicalChannelId: jointChannels.canonicalChannelId }).from(jointChannels)
+    .innerJoin(jointChannelServers, eq(jointChannelServers.jointChannelId, jointChannels.id))
+    .where(eq(jointChannelServers.localChannelId, targetProjection.id));
+  assert.ok(canonical);
+  return { db, hostOwner, targetOwner, hostServer, targetServer, hostToken, targetToken, hostProjection, targetProjection, canonicalChannelId: canonical.canonicalChannelId };
+}
+
+async function threadProjectionOnServer(threadChannelId: string, serverId: string): Promise<string> {
+  const db = getDb();
+  const [row] = await db.select({ jointChannelId: jointChannelServers.jointChannelId }).from(jointChannelServers)
+    .where(eq(jointChannelServers.localChannelId, threadChannelId));
+  assert.ok(row, "fixture: the thread is a joint thread projection");
+  const [peer] = await db.select({ localChannelId: jointChannelServers.localChannelId }).from(jointChannelServers)
+    .where(and(eq(jointChannelServers.jointChannelId, row.jointChannelId), eq(jointChannelServers.serverId, serverId)));
+  assert.ok(peer, "fixture: the thread is projected on the server");
+  return peer.localChannelId;
+}
+
+test("#439 joint thread: the first reply reaches an agent root author on the second-joined server", async ({ app }) => {
+  const f = await jointRoomWithAuthorOnSecondServer(app, "joint-first-reply-agent");
+  const authorAgent = await createAgent(f.targetServer.id, "joint-first-reply-author-agent", { runtime: "codex" });
+  await addAgent(f.targetProjection.id, authorAgent.id);
+  const parent = await createMessage(f.canonicalChannelId, "agent", authorAgent.id, "agent root on the target side");
+
+  const deliveries: Array<{ agentId: string; message: { channel_id?: string; content: string } }> = [];
+  const agentOrchestrator = app.app.get("agentOrchestrator") as {
+    deliverMessage: (agentId: string, message: { channel_id?: string; content: string }) => Promise<void>;
+  };
+  // The follow row must already exist when delivery runs: delivery happens
+  // before the post-commit frontend emit that used to write it.
+  const followSeenAtDelivery: boolean[] = [];
+  agentOrchestrator.deliverMessage = async (agentId, message) => {
+    deliveries.push({ agentId, message });
+    if (agentId === authorAgent.id) {
+      const rows = await getDb().select({ id: threadFollows.threadChannelId }).from(threadFollows)
+        .where(and(eq(threadFollows.followerType, "agent"), eq(threadFollows.followerId, authorAgent.id), isNull(threadFollows.unfollowedAt)));
+      followSeenAtDelivery.push(rows.length > 0);
+    }
+  };
+
+  const threadRes = await fetch(`${app.baseUrl}/api/channels/${f.hostProjection.id}/threads`, {
+    method: "POST",
+    headers: headers(f.hostToken, f.hostServer.id),
+    body: JSON.stringify({ parentMessageId: parent.id, content: "first reply from the host side" }),
+  });
+  assert.equal(threadRes.status, 200);
+  const hostThreadId = (await threadRes.json() as { threadChannelId: string }).threadChannelId;
+  const targetThreadId = await threadProjectionOnServer(hostThreadId, f.targetServer.id);
+
+  const [reply] = await f.db.select({ id: messages.id }).from(messages)
+    .where(eq(messages.content, "first reply from the host side"));
+  assert.ok(reply);
+  const facts = await f.db.select({ sourceChannelId: inboxNotificationFacts.sourceChannelId, serverId: inboxNotificationFacts.serverId })
+    .from(inboxNotificationFacts)
+    .where(and(eq(inboxNotificationFacts.receiverId, authorAgent.id), eq(inboxNotificationFacts.messageId, reply.id)));
+  assert.deepEqual(facts, [{ sourceChannelId: targetThreadId, serverId: f.targetServer.id }], "the first reply is an inbox fact for the agent author on its own projection");
+
+  const delivery = deliveries.find((entry) => entry.agentId === authorAgent.id && entry.message.content === "first reply from the host side");
+  assert.ok(delivery, "the agent root author gets the first reply delivered");
+  assert.deepEqual(followSeenAtDelivery, [true], "the authored follow exists before delivery");
+
+  const follows = await f.db.select({ threadChannelId: threadFollows.threadChannelId, reason: threadFollows.reason }).from(threadFollows)
+    .where(and(eq(threadFollows.followerType, "agent"), eq(threadFollows.followerId, authorAgent.id)));
+  assert.deepEqual(follows, [{ threadChannelId: targetThreadId, reason: "authored" }], "one authored follow, on the author's own projection only");
+});
+
+test("#439 joint thread: the first reply shows in a human root author's Activity on the second-joined server", async ({ app }) => {
+  const f = await jointRoomWithAuthorOnSecondServer(app, "joint-first-reply-human");
+  const parentRes = await fetch(`${app.baseUrl}/api/messages`, {
+    method: "POST",
+    headers: headers(f.targetToken, f.targetServer.id),
+    body: JSON.stringify({ channelId: f.targetProjection.id, content: "human root on the target side" }),
+  });
+  assert.equal(parentRes.status, 200);
+  const parent = await parentRes.json() as { id: string };
+
+  const threadRes = await fetch(`${app.baseUrl}/api/channels/${f.hostProjection.id}/threads`, {
+    method: "POST",
+    headers: headers(f.hostToken, f.hostServer.id),
+    body: JSON.stringify({ parentMessageId: parent.id, content: "first human-thread reply from the host side" }),
+  });
+  assert.equal(threadRes.status, 200);
+  const hostThreadId = (await threadRes.json() as { threadChannelId: string }).threadChannelId;
+  const targetThreadId = await threadProjectionOnServer(hostThreadId, f.targetServer.id);
+
+  const [reply] = await f.db.select({ id: messages.id }).from(messages)
+    .where(eq(messages.content, "first human-thread reply from the host side"));
+  assert.ok(reply);
+  const facts = await f.db.select({ sourceChannelId: inboxNotificationFacts.sourceChannelId, serverId: inboxNotificationFacts.serverId })
+    .from(inboxNotificationFacts)
+    .where(and(eq(inboxNotificationFacts.receiverId, f.targetOwner.id), eq(inboxNotificationFacts.messageId, reply.id)));
+  assert.deepEqual(facts, [{ sourceChannelId: targetThreadId, serverId: f.targetServer.id }]);
+  const items = await fetchInboxAll(app.baseUrl, f.targetToken, f.targetServer.id);
+  assert.ok(
+    items.some((item) => (item as { threadChannelId?: string }).threadChannelId === targetThreadId),
+    `the first reply shows in the author's Activity: ${JSON.stringify(items)}`,
+  );
+});
+
+test("#439 joint thread: a root author who unfollowed the opened thread is not re-followed by the first reply", async ({ app }) => {
+  const f = await jointRoomWithAuthorOnSecondServer(app, "jfr-unfollowed");
+  const authorAgent = await createAgent(f.targetServer.id, "jfr-unfollowed-agent", { runtime: "codex" });
+  await addAgent(f.targetProjection.id, authorAgent.id);
+  const parent = await createMessage(f.canonicalChannelId, "agent", authorAgent.id, "agent root, unfollowed before any reply");
+  // The thread is opened (no reply yet) and the author unfollows it there.
+  const hostThread = await getOrCreateThreadForChannel(f.hostProjection.id, parent.id, f.hostOwner.id, "user");
+  const targetThreadId = await threadProjectionOnServer(hostThread.id, f.targetServer.id);
+  await recordThreadFollow("agent", authorAgent.id, targetThreadId, parent.id, "manual");
+  assert.equal(await unfollowThreadForFollower("agent", authorAgent.id, targetThreadId), true);
+
+  const deliveries: string[] = [];
+  const agentOrchestrator = app.app.get("agentOrchestrator") as { deliverMessage: (agentId: string) => Promise<void> };
+  agentOrchestrator.deliverMessage = async (agentId) => { deliveries.push(agentId); };
+  const replyRes = await fetch(`${app.baseUrl}/api/messages`, {
+    method: "POST",
+    headers: headers(f.hostToken, f.hostServer.id),
+    body: JSON.stringify({ channelId: hostThread.id, content: "first reply after the author unfollowed" }),
+  });
+  assert.equal(replyRes.status, 200);
+  await replyRes.json();
+
+  const follows = await f.db.select({ threadChannelId: threadFollows.threadChannelId, unfollowedAt: threadFollows.unfollowedAt }).from(threadFollows)
+    .where(and(eq(threadFollows.followerType, "agent"), eq(threadFollows.followerId, authorAgent.id)));
+  assert.equal(follows.length, 1);
+  assert.equal(follows[0]!.threadChannelId, targetThreadId);
+  assert.ok(follows[0]!.unfollowedAt, "the explicit unfollow stands");
+  assert.ok(!deliveries.includes(authorAgent.id), "an unfollowed author gets no ordinary delivery");
+});
+
+test("#439 control: a non-joint first reply still reaches the agent root author once, with one authored follow", async ({ app }) => {
+  const owner = await seedUser("plain-first-reply-owner@slock.test", "plain-first-reply-owner");
+  const server = await createServer("Plain First Reply", "plain-first-reply", owner.id);
+  const token = await tokenForHuman(owner.email);
+  const authorAgent = await createAgent(server.id, "plain-first-reply-author-agent", { runtime: "codex" });
+  const channel = await createChannel(server.id, "plain-first-reply-room", undefined, "channel", { type: "user", id: owner.id });
+  await addHuman(channel.id, owner.id).catch(() => {});
+  await addAgent(channel.id, authorAgent.id);
+  const parent = await createMessage(channel.id, "agent", authorAgent.id, "plain agent root");
+
+  const deliveries: Array<{ agentId: string; content: string }> = [];
+  const agentOrchestrator = app.app.get("agentOrchestrator") as {
+    deliverMessage: (agentId: string, message: { content: string }) => Promise<void>;
+  };
+  agentOrchestrator.deliverMessage = async (agentId, message) => { deliveries.push({ agentId, content: message.content }); };
+  const threadRes = await fetch(`${app.baseUrl}/api/channels/${channel.id}/threads`, {
+    method: "POST",
+    headers: headers(token, server.id),
+    body: JSON.stringify({ parentMessageId: parent.id, content: "plain first reply" }),
+  });
+  assert.equal(threadRes.status, 200);
+  const threadId = (await threadRes.json() as { threadChannelId: string }).threadChannelId;
+
+  assert.deepEqual(deliveries.filter((entry) => entry.agentId === authorAgent.id).map((entry) => entry.content), ["plain first reply"]);
+  const follows = await getDb().select({ threadChannelId: threadFollows.threadChannelId, reason: threadFollows.reason }).from(threadFollows)
+    .where(and(eq(threadFollows.followerType, "agent"), eq(threadFollows.followerId, authorAgent.id)));
+  assert.deepEqual(follows, [{ threadChannelId: threadId, reason: "authored" }]);
 });

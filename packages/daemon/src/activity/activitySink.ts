@@ -12,11 +12,15 @@
 
 import type {
   AgentActivityDetailKind,
+  AgentWaitNoticeDiagnostic,
+  CredentialHoldActivityDiagnostic,
   AgentActivityKind,
+  DeliveryHoldActivityDiagnostic,
   DeliveryConsumptionActivityDiagnostic,
   MachineToServerMessage,
   ProviderRequestActivity,
   RuntimeErrorActivityDiagnostic,
+  ToolStuckActivityDiagnostic,
   TrajectoryEntry,
 } from "@botiverse/raft-shared";
 import {
@@ -43,6 +47,16 @@ export interface LegacyActivitySinkDeps {
   daemonInstanceId(): string | null;
   recordEvent(name: string, attrs: Record<string, unknown>, status?: "ok" | "error" | "cancelled"): void;
   now(): number;
+  /**
+   * The agent's delivery hold now, read on every frame this sink sends (fact,
+   * heartbeat, probe reply, pre-framed), so each frame states it and a frame
+   * without it means "not held" (DAEMON_CAPABILITY_DELIVERY_HOLD_V1).
+   */
+  deliveryHold?(agentId: string): DeliveryHoldActivityDiagnostic | undefined;
+  /** #proj-runtime:#108: the long wait to tell the owner about now, read on every frame like `deliveryHold`. */
+  waitNotice?(agentId: string): AgentWaitNoticeDiagnostic | undefined;
+  /** The session's reported live service tier (e.g. `default`, `priority`, `fast`), read on every frame. */
+  serviceTier?(agentId: string): string | undefined;
 }
 
 /** A new activity fact as the process manager produced it. */
@@ -56,6 +70,13 @@ export interface ActivityFact {
   runtimeError?: RuntimeErrorActivityDiagnostic;
   providerRequest?: ProviderRequestActivity;
   deliveryConsumption?: DeliveryConsumptionActivityDiagnostic;
+  /** task #25: present on every frame while the agent is stuck on a tool call. */
+  toolStuck?: ToolStuckActivityDiagnostic;
+  /**
+   * Reconciler step 4b: present only on the idle frame whose detail is the
+   * credential-invalid held notice; every other frame omits it.
+   */
+  credentialHold?: CredentialHoldActivityDiagnostic;
 }
 
 /** The last known activity, re-sent by a heartbeat or a probe reply. */
@@ -66,12 +87,29 @@ export interface ActivitySnapshot {
   detailKind: AgentActivityDetailKind;
   launchId: string | undefined;
   providerRequest?: ProviderRequestActivity;
+  /** task #25: the stuck state is current truth, so re-sent frames carry it too. */
+  toolStuck?: ToolStuckActivityDiagnostic;
+  /** Reconciler step 4b: a re-sent held notice carries its reason too. */
+  credentialHold?: CredentialHoldActivityDiagnostic;
+  /**
+   * #proj-runtime:#66: a probe reply re-stating a provider-limit error carries
+   * its typed diagnostic, so the server keeps the error typed.
+   */
+  runtimeError?: RuntimeErrorActivityDiagnostic;
+  /**
+   * When this snapshot's activity was actually observed on the daemon. Carried
+   * by probe replies echoing transient busy states so the server does not
+   * re-stamp them with current wall-clock time (#triage:#487 / #3925).
+   */
+  observedAtMs?: number;
 }
 
 /** Where the process manager hands activity facts. */
 export interface ActivitySink {
   /** Next per-agent client sequence, for callers that frame their own message. */
   nextClientSeq(agentId: string): number;
+  /** The delivery hold the last frame sent for the agent stated (undefined: none, or nothing sent yet). */
+  lastDeliveryHold(agentId: string): DeliveryHoldActivityDiagnostic | undefined;
   /** A pre-framed activity message (diagnostic, recovery, freshness hold). */
   send(input: Omit<DaemonActivityInput, "daemonInstanceId">): AgentActivityDetailKind | false;
   /** A new fact. Returns the detail kind sent, or false when it was dropped. */
@@ -83,10 +121,16 @@ export interface ActivitySink {
 }
 
 export class LegacyActivitySink implements ActivitySink {
+  private readonly sentDeliveryHolds = new Map<string, DeliveryHoldActivityDiagnostic>();
+
   constructor(private readonly deps: LegacyActivitySinkDeps) {}
 
   nextClientSeq(agentId: string): number {
     return this.deps.nextClientSeq(agentId);
+  }
+
+  lastDeliveryHold(agentId: string): DeliveryHoldActivityDiagnostic | undefined {
+    return this.sentDeliveryHolds.get(agentId);
   }
 
   /**
@@ -94,8 +138,13 @@ export class LegacyActivitySink implements ActivitySink {
    * sent, or false when the frame was dropped (unknown or non-fact kind).
    */
   send(input: Omit<DaemonActivityInput, "daemonInstanceId">): AgentActivityDetailKind | false {
-    const result = buildDaemonActivityMessage({ ...input, daemonInstanceId: this.deps.daemonInstanceId() || undefined });
+    const deliveryHold = this.deps.deliveryHold?.(input.agentId);
+    const waitNotice = this.deps.waitNotice?.(input.agentId);
+    const serviceTier = input.activityKind === "offline" ? undefined : this.deps.serviceTier?.(input.agentId);
+    const result = buildDaemonActivityMessage({ ...input, deliveryHold, ...(waitNotice ? { waitNotice } : {}), ...(serviceTier ? { serviceTier } : {}), daemonInstanceId: this.deps.daemonInstanceId() || undefined });
     if (result.ok) {
+      if (deliveryHold) this.sentDeliveryHolds.set(input.agentId, deliveryHold);
+      else this.sentDeliveryHolds.delete(input.agentId);
       this.deps.sendToServer(result.message);
       return result.message.detailKind as AgentActivityDetailKind;
     }
@@ -125,6 +174,8 @@ export class LegacyActivitySink implements ActivitySink {
       runtimeError: fact.runtimeError,
       providerRequest: fact.providerRequest,
       deliveryConsumption: fact.deliveryConsumption,
+      toolStuck: fact.toolStuck,
+      credentialHold: fact.credentialHold,
     });
     if (!sentDetailKind) return false;
     this.recordProduced(fact.agentId, fact.activityKind, fact.detail, sentDetailKind, fact.entries, producer, fact.launchId, clientSeq, producerFactId, false);
@@ -155,6 +206,8 @@ export class LegacyActivitySink implements ActivitySink {
       // The one knowing site: this timer re-broadcasts stale
       // lastActivity, so it declares its replay provenance.
       isHeartbeat: true,
+      toolStuck: snapshot.toolStuck,
+      credentialHold: snapshot.credentialHold,
     });
     this.recordProduced(snapshot.agentId, snapshot.activityKind, snapshot.detail, snapshot.detailKind, [], producer, snapshot.launchId, clientSeq, producerFactId, true);
   }
@@ -176,7 +229,13 @@ export class LegacyActivitySink implements ActivitySink {
       probeId,
       clientSeq,
       producerFactId,
+      ...(typeof snapshot.observedAtMs === "number" && Number.isFinite(snapshot.observedAtMs)
+        ? { observedAtMs: snapshot.observedAtMs }
+        : {}),
       isHeartbeat: false,
+      runtimeError: snapshot.runtimeError,
+      toolStuck: snapshot.toolStuck,
+      credentialHold: snapshot.credentialHold,
     });
     this.recordProduced(snapshot.agentId, snapshot.activityKind, snapshot.detail, snapshot.detailKind, [], producer, snapshot.launchId, clientSeq, producerFactId, false);
   }

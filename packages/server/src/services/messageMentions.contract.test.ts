@@ -1,5 +1,4 @@
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { getDb } from "../db/index";
 import { servers, users, agents, channels, channelHumans, channelAgents, serverMembers, messages, messageMentions, mentionDeliveryOccurrences, threadFollows, inboxNotificationFacts } from "../db/schema";
@@ -30,7 +29,6 @@ afterEach(async () => {
     assert.notEqual(fixtureDb, previousFixtureDb, "each fixture must use a fresh DB identity");
   }
   previousFixtureDb = fixtureDb;
-  await closeTestDatabase();
 });
 
 // ---------------------------------------------------------------------------
@@ -150,15 +148,13 @@ function setupDepsForIntegration(serverId: string) {
   // writeMentionFacts uses getDb() directly, so it will use PGlite.
   // But broadcastAndDeliver also calls deps.getChannel, getChannelAgents, etc.
   // For integration tests, we use the real implementations by NOT overriding them.
-  // However, we need to stub io-related and push-related deps.
+  // However, we need to stub io-related deps.
   __setMessageServiceDepsForTests({
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
       description: null,
     }),
-    buildPushTargets: async () => new Map(),
-    sendPushNotifications: async () => undefined,
   });
 }
 

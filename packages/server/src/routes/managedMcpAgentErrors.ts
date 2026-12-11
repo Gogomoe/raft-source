@@ -4,7 +4,12 @@
 // the agent can do (Sage, AX). Codes are unchanged; the admin Settings routes
 // keep their own messages.
 
-import { flattenManagedMcpPromptText, formatManagedMcpPromptName, formatManagedMcpRuntimeToolPrefix } from "@botiverse/raft-shared";
+import {
+  flattenManagedMcpPromptText,
+  formatManagedMcpPromptName,
+  formatManagedMcpRuntimeToolPrefix,
+  formatManagedMcpWhoCanConnect,
+} from "@botiverse/raft-shared";
 
 // Names come from the remote MCP server or the connector's setup: quoted on one line so they cannot break out of the sentence.
 function promptName(value: string | null | undefined): string | null {
@@ -20,10 +25,13 @@ const GONE_CODES = new Set(["managed_mcp_server_not_found", "managed_mcp_server_
 const HANDOFF = "Tell the person who asked; retrying will not help until then.";
 
 /** The agent-facing message for `code`, or null to keep the original one. */
-export function managedMcpAgentErrorMessage(code: string, context: { serverName?: string | null; toolName?: string | null; mcpServerId?: string | null }): string | null {
+export function managedMcpAgentErrorMessage(code: string, context: { serverName?: string | null; toolName?: string | null; mcpServerId?: string | null; membersCanConnect?: boolean }): string | null {
   const server = promptName(context.serverName) ?? "This MCP connector";
   if (RECONNECT_CODES.has(code)) {
-    return `${server} is disconnected; someone who manages this server's integrations has to reconnect it in Raft. ${HANDOFF}`;
+    const who = context.membersCanConnect
+      ? `${formatManagedMcpWhoCanConnect(true, "reconnect")} in Raft`
+      : "someone who manages this server's integrations has to reconnect it in Raft";
+    return `${server} is disconnected; ${who}. ${HANDOFF}`;
   }
   if (CREDENTIAL_CODES.has(code)) {
     return `${server} rejected the credentials Raft holds for it; someone who manages this server's integrations has to update them in Raft. ${HANDOFF}`;
@@ -38,6 +46,9 @@ export function managedMcpAgentErrorMessage(code: string, context: { serverName?
     // Name it the way the agent sees it: the id segment in its tools' names (hosted runtimes add a mount prefix such as raft__; a deleted connector has no name left).
     const prefix = context.mcpServerId ? ` (its tools' names contain ${formatManagedMcpRuntimeToolPrefix(context.mcpServerId)})` : "";
     return `${server}${prefix} is no longer available to you; don't call its tools again. If you still need it, tell the person who asked.`;
+  }
+  if (code === "managed_mcp_endpoint_blocked") {
+    return `${server} was blocked by the server's network security check. Ask a server administrator to check its network or proxy settings; do not retry until this is resolved.`;
   }
   if (UNAVAILABLE_CODES.has(code)) {
     return `${server} can't be reached right now; try again in a minute, and if it keeps failing, tell the person who asked.`;

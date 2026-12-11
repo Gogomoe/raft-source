@@ -1,4 +1,5 @@
-import { tokenForHuman, fixturePasswordHash } from "../test/integration/credentials";
+import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
+import { accessTokenForTest, signInForTest, tokenForHuman, fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -13,12 +14,17 @@ import { eq, inArray } from "drizzle-orm";
 import { openTestApp } from "../test/integration/app";
 import { createHangingStorageTestHarness } from "../test/hangingStorageTestHarness";
 import { getDb } from "../db/index";
-import { attachmentPreviewCache, attachments, jointChannels, jointChannelServers, machines, servers, users } from "../db/schema";
-import { signAccessToken } from "../middleware/auth";
-import { createSession, revokeAllUserSessions } from "../services/sessionService";
-import { assignMachine, createAgent } from "../services/agentService";
+import { insertAttachmentsWithObjects, insertLinkedAttachmentsWithObjects } from "../test/attachmentObjectFixture";
+import { attachmentObjects, attachmentPreviewCache, attachments, jointChannels, jointChannelServers, machines, servers, users } from "../db/schema";
+import { revokeAllUserSessions } from "../services/sessionService";
+import { createAgent } from "../services/agentService";
+import { placeAgentOnMachine } from "../test/agentMachineFixture";
 import { clearAuthCache, registerMachine } from "../services/machineService";
-import { createServer } from "../services/serverService";
+import { addMember, createServer } from "../services/serverService";
+import { linkAttachmentsToMessageWithExecutor } from "../services/attachmentLinkingService";
+import { getFileUploadQuotaSummary } from "../services/fileUploadQuotaService";
+import { parseAppSumoLicenseKey } from "../services/appSumoContracts";
+import { appSumoLicenses, appSumoLicenseBindings } from "../db/schema";
 import { XLSX_PREVIEW_MAX_FILE_SIZE_BYTES, asServerId } from "@botiverse/raft-shared";
 import { addAgent, addHuman, createChannel } from "../services/channelService";
 import { createMessage } from "../services/messageService";
@@ -44,7 +50,7 @@ import {
   shouldStreamAttachmentThroughServerForRequest,
 } from "./attachments";
 
-const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
 /**
  * Regression tests for #proj-security task #10 (2026-04-19):
@@ -61,6 +67,7 @@ const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true, onboardi
  *
  * These tests assert both legs of the cross-server attack are now blocked.
  */
+
 
 
 
@@ -98,7 +105,7 @@ async function seedCrossServerFixture() {
 
   await addHuman(channelB.id, userB.id);
   const attachmentId = "00000000-0000-4000-8000-000000000001";
-  await db.insert(attachments).values({
+  await insertLinkedAttachmentsWithObjects({
     id: attachmentId,
     channelId: channelB.id,
     uploaderId: userB.id,
@@ -177,7 +184,7 @@ test("inline video/audio preview URLs get the one-hour TTL; downloads and other 
       { id: "00000000-0000-4000-8000-0000000000a3", filename: "doc.pdf", mimeType: "application/pdf" },
     ];
     for (const file of files) {
-      await getDb().insert(attachments).values({
+      await insertLinkedAttachmentsWithObjects({
         id: file.id,
         channelId: channelB.id,
         uploaderId: userB.id,
@@ -243,7 +250,7 @@ test("attachment URL routing keeps CDN_BASE_URL out of original-file downloads",
       "00000000-0000-4000-8000-000000000003",
       ".txt",
     );
-    await getDb().insert(attachments).values({
+    await insertLinkedAttachmentsWithObjects({
       id: currentAttachmentId,
       channelId: channelB.id,
       uploaderId: userB.id,
@@ -287,63 +294,74 @@ test("attachment URL routing keeps CDN_BASE_URL out of original-file downloads",
   }
 });
 
-test("attachment reads reject revoked sessions through both bearer and query authentication", async ({ app }) => {
+test("attachment reads reject revoked sessions through both bearer and minted downloadToken authentication", async ({ app }) => {
   const { userB, serverB, attachmentId } = await seedCrossServerFixture();
-  const { familyId } = await createSession(userB.id);
-  const token = signAccessToken(userB.id, familyId);
+  const { token } = await signInForTest(userB.id);
   let storageReads = 0;
+  const payload = "a".repeat(42);
   __setStorageForTests({
     async put() {}, async delete() {},
-    async get() { throw new Error("unexpected streaming"); },
-    async getPresignedUrl() { storageReads++; return "https://storage.example.test/private"; },
+    async get() { storageReads++; return Readable.from([Buffer.from(payload)]); },
   });
   try {
-    const read = (query: boolean) => fetch(
-      `${app.baseUrl}/api/attachments/${attachmentId}/url${query ? `?token=${token}&serverId=${serverB.id}` : ""}`,
-      { headers: query ? {} : { Authorization: `Bearer ${token}`, "X-Server-Id": serverB.id } },
-    );
-    for (const query of [false, true]) {
-      const response = await read(query);
-      assert.equal(response.status, 200);
-      await response.json();
-    }
-    assert.equal(storageReads, 2);
+    const bearerHeaders = { Authorization: `Bearer ${token}`, "X-Server-Id": serverB.id };
+    // Mint a local streaming URL carrying a short-lived single-attachment downloadToken.
+    const urlRes = await fetch(`${app.baseUrl}/api/attachments/${attachmentId}/url`, { headers: bearerHeaders });
+    assert.equal(urlRes.status, 200);
+    const { url: downloadUrl } = (await urlRes.json()) as { url: string };
+
+    // Before revoke: both bearer and minted downloadToken succeed.
+    const beforeDownload = await fetch(downloadUrl, { redirect: "manual" });
+    assert.equal(beforeDownload.status, 200);
+    assert.equal(await beforeDownload.text(), payload);
+    assert.equal(storageReads, 1);
+
+    // Revoke the session: both bearer /:id/url AND the already-minted downloadToken fail with 401.
     await revokeAllUserSessions(userB.id);
-    for (const query of [false, true]) {
-      const response = await read(query);
-      assert.equal(response.status, 401, `revoked ${query ? "query" : "bearer"} session`);
-      await response.json();
-    }
-    assert.equal(storageReads, 2, "revoked credentials must not reach storage");
+    const afterBearer = await fetch(`${app.baseUrl}/api/attachments/${attachmentId}/url`, { headers: bearerHeaders });
+    assert.equal(afterBearer.status, 401, "revoked bearer session");
+    await afterBearer.json();
+    const afterDownload = await fetch(downloadUrl, { redirect: "manual" });
+    assert.equal(afterDownload.status, 401, "revoked session must invalidate minted downloadToken");
+    await afterDownload.json();
+    assert.equal(storageReads, 1, "revoked credentials must not reach storage");
   } finally {
     resetStorageForTests();
   }
 });
 
-test("attachment reads reject retired users even with legacy access tokens", async ({ app }) => {
+test("attachment reads reject retired users through both bearer and minted downloadToken", async ({ app }) => {
   const { userB, serverB, attachmentId } = await seedCrossServerFixture();
-  const token = signAccessToken(userB.id);
+  const token = await accessTokenForTest(userB.id);
+  const bearerHeaders = { Authorization: `Bearer ${token}`, "X-Server-Id": serverB.id };
+  const urlRes = await fetch(`${app.baseUrl}/api/attachments/${attachmentId}/url`, { headers: bearerHeaders });
+  assert.equal(urlRes.status, 200);
+  const { url: downloadUrl } = (await urlRes.json()) as { url: string };
+
   await getDb().update(users).set({ retiredAt: new Date() }).where(eq(users.id, userB.id));
-  for (const query of [false, true]) {
-    const response = await fetch(
-      `${app.baseUrl}/api/attachments/${attachmentId}/url${query ? `?token=${token}&serverId=${serverB.id}` : ""}`,
-      { headers: query ? {} : { Authorization: `Bearer ${token}`, "X-Server-Id": serverB.id } },
-    );
-    assert.equal(response.status, 401);
-    await response.json();
-  }
+  const bearerRes = await fetch(`${app.baseUrl}/api/attachments/${attachmentId}/url`, { headers: bearerHeaders });
+  assert.equal(bearerRes.status, 401);
+  await bearerRes.json();
+  const downloadRes = await fetch(downloadUrl, { redirect: "manual" });
+  assert.equal(downloadRes.status, 401);
+  await downloadRes.json();
 });
 
-test("attachment reads reject legacy machine keys after Computer adoption", async ({ app }) => {
+test("attachment reads reject legacy machine keys, adopted or not", async ({ app }) => {
   const { userB, serverB, attachmentId } = await seedCrossServerFixture();
   const { machine, apiKey } = await registerMachine(serverB.id, userB.id, "attachment-migrated-machine");
-  await getDb().update(machines).set({ legacyKeyMigratedAt: new Date() }).where(eq(machines.id, machine.id));
-  clearAuthCache(machine.id);
-  const response = await fetch(`${app.baseUrl}/api/attachments/${attachmentId}/url`, {
+  const read = () => fetch(`${app.baseUrl}/api/attachments/${attachmentId}/url`, {
     headers: { Authorization: `Bearer ${apiKey}` },
   });
-  assert.equal(response.status, 401);
-  assert.equal((await response.json()).code, "legacy_machine_key_migrated");
+  // Machine credentials no longer read attachments at all (#proj-raft-computer:8e6a4629).
+  let response = await read();
+  assert.equal(response.status, 403);
+  assert.equal((await response.json()).code, "machine_key_route_retired");
+  await getDb().update(machines).set({ legacyKeyMigratedAt: new Date() }).where(eq(machines.id, machine.id));
+  clearAuthCache(machine.id);
+  response = await read();
+  assert.equal(response.status, 403);
+  assert.equal((await response.json()).code, "machine_key_route_retired");
 });
 
 function signPreviewLikeToken(
@@ -393,7 +411,7 @@ test("single-id attachment reads cloak cross-server UUIDs as not found", async (
   for (const url of singleIdPaths(attachmentId)) {
     const res = await fetch(`${app.baseUrl}${url}`, { headers, redirect: "manual" });
     assert.equal(res.status, 404, `${url} must cloak cross-server existence`);
-    assert.deepEqual(await res.json(), { error: "Attachment not found" });
+    assert.deepEqual(await res.json(), { error: "Attachment not found", code: "attachment_not_found", errorCode: "attachment_not_found" });
   }
 
   // The HTML route has two token-specific rejection branches after lookup.
@@ -402,7 +420,7 @@ test("single-id attachment reads cloak cross-server UUIDs as not found", async (
     const url = `/api/attachments/${attachmentId}/html-preview?${query}`;
     const res = await fetch(`${app.baseUrl}${url}`, { headers, redirect: "manual" });
     assert.equal(res.status, 404, `${url} must cloak cross-server existence`);
-    assert.deepEqual(await res.json(), { error: "Attachment not found" });
+    assert.deepEqual(await res.json(), { error: "Attachment not found", code: "attachment_not_found", errorCode: "attachment_not_found" });
   }
 });
 
@@ -466,7 +484,7 @@ test("missing attachment object is a 404, not a 500", async ({ app }) => {
   const channel = await createChannel(server.id, "missing-object-channel", undefined, "channel");
   await addHuman(channel.id, owner.id);
   const attachmentId = "00000000-0000-4000-8000-0000000000f1";
-  await db.insert(attachments).values({
+  await insertLinkedAttachmentsWithObjects({
     id: attachmentId,
     channelId: channel.id,
     uploaderId: owner.id,
@@ -492,13 +510,13 @@ test("missing attachment object is a 404, not a 500", async ({ app }) => {
       headers: { Authorization: `Bearer ${token}`, "X-Server-Id": server.id },
     });
     assert.equal(response.status, 404, `missing object must 404, got ${response.status}`);
-    assert.deepEqual(await response.json(), { error: "Attachment not found" });
+    assert.deepEqual(await response.json(), { error: "Attachment not found", code: "attachment_not_found", errorCode: "attachment_not_found" });
   } finally {
     resetStorageForTests();
   }
 });
 
-test("GET /api/attachments/:id accepts sk_computer_* credential for same-server download", async ({ app }) => {
+test("GET /api/attachments/:id refuses an sk_computer_* credential even for a same-server attachment", async ({ app }) => {
   const db = getDb();
   const [owner] = await db.insert(users).values({
     email: "computer-attach-owner@slock.test",
@@ -512,7 +530,7 @@ test("GET /api/attachments/:id accepts sk_computer_* credential for same-server 
   const channel = await createChannel(server.id, "computer-attach-channel", undefined, "channel");
 
   const attachmentId = "00000000-0000-4000-8000-000000000201";
-  await db.insert(attachments).values({
+  await insertLinkedAttachmentsWithObjects({
     id: attachmentId,
     channelId: channel.id,
     uploaderId: owner.id,
@@ -538,16 +556,17 @@ test("GET /api/attachments/:id accepts sk_computer_* credential for same-server 
   const { apiKey } = (await attachRes.json()) as { apiKey: string };
   assert.ok(apiKey.startsWith("sk_computer_"), "expected sk_computer_* credential");
 
-  // The pglite harness has no storage configured, so auth+scope pass but the
-  // actual download returns 503. The key assertion is: not 401 / 403.
+  // A machine credential used to read any attachment on its server, private
+  // channels and DMs included; agents download with their own credential through
+  // /internal/agent-api/attachments instead (#proj-raft-computer:8e6a4629).
   const downloadRes = await fetch(`${app.baseUrl}/api/attachments/${attachmentId}`, {
     headers: {
       Authorization: `Bearer ${apiKey}`,
     },
     redirect: "manual",
   });
-  assert.notEqual(downloadRes.status, 401, "sk_computer_* must authenticate via requireFlexAuth");
-  assert.notEqual(downloadRes.status, 403, "sk_computer_* must be scoped to its linked machine's server");
+  assert.equal(downloadRes.status, 403);
+  assert.equal((await downloadRes.json() as { code?: string }).code, "machine_key_route_retired");
 });
 
 test("GET /api/attachments/:id/url allows linked joint attachments through sibling projections only", async ({ app }) => {
@@ -597,9 +616,10 @@ test("GET /api/attachments/:id/url allows linked joint attachments through sibli
       joinedByUserId: peerOwner.id,
     },
   ]);
+  await fillJointMembersFromChannelHumans();
 
   const message = await createMessage(canonical.id, "user", hostOwner.id, "joint attachment message");
-  await db.insert(attachments).values([
+  await insertAttachmentsWithObjects(db, [
     {
       id: "00000000-0000-4000-8000-000000000101",
       channelId: hostProjection.id,
@@ -694,7 +714,7 @@ test("GET /api/attachments/:id/preview returns bounded XLSX data and typed failu
     const validId = "00000000-0000-4000-8000-000000000201";
     const corruptId = "00000000-0000-4000-8000-000000000202";
     const tooLargeId = "00000000-0000-4000-8000-000000000203";
-    await db.insert(attachments).values([
+    await insertLinkedAttachmentsWithObjects([
       {
         id: validId,
         channelId: channel.id,
@@ -770,6 +790,12 @@ test("GET /api/attachments/:id/preview returns bounded XLSX data and typed failu
     assert.equal(cachedRes.status, 200);
     assert.equal((await cachedRes.json() as { status: string }).status, "ok");
     assert.equal(storageReads, readsAfterFirst);
+    // The card's summary view (task #164) shares the build and cache but
+    // carries only the kind, never the sheet contents.
+    const summaryRes = await fetch(`${app.baseUrl}/api/attachments/${validId}/preview?view=summary`, { headers });
+    assert.equal(summaryRes.status, 200);
+    assert.deepEqual(await summaryRes.json(), { status: "ok", data: { kind: "xlsx" }, truncated: false });
+    assert.equal(storageReads, readsAfterFirst);
     const [cacheRow] = await db.select().from(attachmentPreviewCache).where(eq(attachmentPreviewCache.attachmentId, validId));
     assert.ok(cacheRow);
     const { userB, serverB } = await seedCrossServerFixture();
@@ -790,7 +816,7 @@ test("GET /api/attachments/:id/preview returns bounded XLSX data and typed failu
     // preview (never a 5xx for an interactive caller), and the outage is not
     // pinned in the preview cache — the next request rebuilds.
     const degradedId = "00000000-0000-4000-8000-000000000204";
-    await db.insert(attachments).values({
+    await insertLinkedAttachmentsWithObjects({
       id: degradedId,
       channelId: channel.id,
       uploaderId: user.id,
@@ -824,25 +850,55 @@ test("GET /api/attachments/:id/preview returns bounded XLSX data and typed failu
   }
 });
 
-test("GET /api/attachments/:id accepts serverId from query (for <img src> fallback)", async ({ app }) => {
-  const { userB, serverB, attachmentId } = await seedCrossServerFixture();
+test("GET /api/attachments/:id rejects query access token and enforces serverId + route binding on minted downloadToken", async ({ app }) => {
+  const { userB, serverA, serverB, attachmentId } = await seedCrossServerFixture();
   const tokenB = await tokenForHuman(userB.email);
 
-  // User B on server B reads their own attachment with serverId from query.
-  // Local storage is not configured in the pglite harness, so the storage layer
-  // answers 503 when it is unconfigured, and since #8209 a missing object is a
-  // 404 rather than a server fault. Either one proves what this case cares
-  // about: auth+scope passed before the storage layer ran.
-  const res = await fetch(
+  // Raw general access token in query string is refused outright.
+  const rawQueryRes = await fetch(
     `${app.baseUrl}/api/attachments/${attachmentId}?serverId=${serverB.id}&token=${tokenB}`,
     { redirect: "manual" },
   );
+  assert.equal(rawQueryRes.status, 401, "query access token must be rejected");
+
+  // Mint a short-lived single-attachment downloadToken via Bearer /:id/url.
+  const urlRes = await fetch(`${app.baseUrl}/api/attachments/${attachmentId}/url`, {
+    headers: { Authorization: `Bearer ${tokenB}`, "X-Server-Id": serverB.id },
+  });
+  assert.equal(urlRes.status, 200);
+  const { url: downloadUrl } = (await urlRes.json()) as { url: string };
+  const parsed = new URL(downloadUrl);
+  const downloadToken = parsed.searchParams.get("downloadToken")!;
+  assert.ok(downloadToken && downloadToken !== tokenB);
+  assert.equal(parsed.searchParams.get("token"), null);
+
+  // Bound downloadToken passes auth+scope before storage on GET /:id.
+  const res = await fetch(downloadUrl, { redirect: "manual" });
   assert.notEqual(res.status, 400, "should not reject on missing scope");
+  assert.notEqual(res.status, 401, "should not reject valid downloadToken");
   assert.notEqual(res.status, 403, "should not reject on membership");
   assert.ok(
     res.status === 404 || res.status === 503,
     `auth+scope must pass before storage (404 missing object or 503 unconfigured), got ${res.status}`,
   );
+
+  // Mismatched serverId is refused (403), and downloadToken cannot reach /auth/me or sub-routes (401).
+  const wrongServerRes = await fetch(
+    `${app.baseUrl}/api/attachments/${attachmentId}?serverId=${serverA.id}&downloadToken=${downloadToken}`,
+    { redirect: "manual" },
+  );
+  assert.equal(wrongServerRes.status, 403);
+
+  const authMeRes = await fetch(`${app.baseUrl}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${downloadToken}` },
+  });
+  assert.equal(authMeRes.status, 401, "downloadToken must never authenticate requireAuth");
+
+  const otherIdRes = await fetch(
+    `${app.baseUrl}/api/attachments/${randomUUID()}?serverId=${serverB.id}&downloadToken=${downloadToken}`,
+    { redirect: "manual" },
+  );
+  assert.equal(otherIdRes.status, 401, "downloadToken must not authorize another attachment");
 });
 
 test("GET /api/attachments/:id serves both image and pdf attachments from local storage", async () => {
@@ -853,7 +909,7 @@ test("GET /api/attachments/:id serves both image and pdf attachments from local 
   process.env.UPLOADS_LOCAL = "true";
   resetStorageForTests();
 
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   try {
     const db = getDb();
     const [user] = await db
@@ -880,7 +936,7 @@ test("GET /api/attachments/:id serves both image and pdf attachments from local 
     fs.writeFileSync(path.join(uploadsDir, server.id, `${imageId}.jpg`), imageBuffer);
     fs.writeFileSync(path.join(uploadsDir, server.id, `${pdfId}.pdf`), pdfBuffer);
 
-    await db.insert(attachments).values([
+    await insertLinkedAttachmentsWithObjects([
       {
         id: imageId,
         channelId: channel.id,
@@ -917,11 +973,23 @@ test("GET /api/attachments/:id serves both image and pdf attachments from local 
     assert.equal(imageRes.status, 200);
     assert.equal(imageRes.headers.get("content-type"), "image/jpeg");
     assert.match(imageRes.headers.get("content-disposition") ?? "", /^inline;/);
+    // The web app may live on another origin (self-hosted, local dev, e2e):
+    // an inline image must be embeddable cross-origin, a download need not be.
+    assert.equal(imageRes.headers.get("cross-origin-resource-policy"), "cross-origin");
     assert.deepEqual(Buffer.from(await imageRes.arrayBuffer()), imageBuffer);
+
+    const imageDownloadRes = await fetch(`${app.baseUrl}/api/attachments/${imageId}?download=1`, {
+      headers: { Authorization: `Bearer ${token}`, "X-Server-Id": server.id },
+    });
+    assert.equal(imageDownloadRes.status, 200);
+    assert.match(imageDownloadRes.headers.get("content-disposition") ?? "", /^attachment;/);
+    assert.equal(imageDownloadRes.headers.get("cross-origin-resource-policy"), "same-origin");
+    await imageDownloadRes.arrayBuffer();
 
     assert.equal(pdfRes.status, 200);
     assert.equal(pdfRes.headers.get("content-type"), "application/pdf");
     assert.match(pdfRes.headers.get("content-disposition") ?? "", /^attachment;/);
+    assert.equal(pdfRes.headers.get("cross-origin-resource-policy"), "same-origin");
     assert.deepEqual(Buffer.from(await pdfRes.arrayBuffer()), pdfBuffer);
   } finally {
     await app.close();
@@ -941,7 +1009,7 @@ test("attachment Range route releases its real upstream Agent socket when the cl
     const tokenB = await tokenForHuman(userB.email);
     const downloadId = "00000000-0000-4000-8000-000000000011";
     const sizeBytes = 1024 * 1024;
-    await getDb().insert(attachments).values({
+    await insertLinkedAttachmentsWithObjects({
       id: downloadId,
       channelId: channelB.id,
       uploaderId: userB.id,
@@ -987,7 +1055,7 @@ test("attachment HTML preview two-hop route releases its real upstream Agent soc
     const { userB, serverB, channelB } = await seedCrossServerFixture();
     const tokenB = await tokenForHuman(userB.email);
     const previewId = "00000000-0000-4000-8000-000000000012";
-    await getDb().insert(attachments).values({
+    await insertLinkedAttachmentsWithObjects({
       id: previewId,
       channelId: channelB.id,
       uploaderId: userB.id,
@@ -1033,7 +1101,7 @@ test("attachment HTML preview preserves upstream storage error logging after hea
     const { userB, serverB, channelB } = await seedCrossServerFixture();
     const tokenB = await tokenForHuman(userB.email);
     const previewId = "00000000-0000-4000-8000-000000000013";
-    await getDb().insert(attachments).values({
+    await insertLinkedAttachmentsWithObjects({
       id: previewId,
       channelId: channelB.id,
       uploaderId: userB.id,
@@ -1135,6 +1203,54 @@ test("slockdev attachment stream URLs use the incoming preview host instead of S
   }
 });
 
+test("discarding an owned draft releases retained bytes immediately and preserves sent files", async ({ app }) => {
+  const { userA, userB, serverA, serverB, channelB } = await seedCrossServerFixture();
+  await addMember(serverB.id, userA.id);
+  await addMember(serverA.id, userB.id);
+  const db = getDb();
+  const key = parseAppSumoLicenseKey(randomUUID())!;
+  await db.insert(appSumoLicenses).values({ productId: "fixture", licenseKey: key, tier: 2, status: "active", verifiedAt: new Date() });
+  await db.insert(appSumoLicenseBindings).values({ serverId: serverB.id, productId: "fixture", originalLicenseKey: key, currentLicenseKey: key, boundByUserId: userB.id });
+  const uploader = await tokenForHuman(userB.email);
+  const other = await tokenForHuman(userA.email);
+  const usage = async () => (await getFileUploadQuotaSummary(serverB.id)).usedBytes;
+  const baseline = await usage();
+  const bytes = "draft fixture";
+  __setStorageForTests({ async put() {}, async delete() {}, async get() { return Readable.from([bytes]); } });
+  try {
+    const upload = async () => {
+      const body = new FormData();
+      body.append("channelId", channelB.id);
+      body.append("files", new Blob([bytes]), "draft.txt");
+      const res = await fetch(`${app.baseUrl}/api/attachments/upload`, {
+        method: "POST", headers: { Authorization: `Bearer ${uploader}`, "X-Server-Id": serverB.id }, body,
+      });
+      assert.equal(res.status, 200);
+      const data = await res.json() as { attachments: { id: string }[] };
+      return data.attachments[0]!.id;
+    };
+    const discard = (id: string, token = uploader, serverId = serverB.id) => fetch(`${app.baseUrl}/api/attachments/${id}/draft`, {
+      method: "DELETE", headers: { Authorization: `Bearer ${token}`, "X-Server-Id": serverId },
+    });
+    const first = await upload();
+    assert.equal(await usage(), baseline + bytes.length);
+    assert.equal((await discard(first, other)).status, 404);
+    assert.equal((await discard(first, uploader, serverA.id)).status, 404);
+    assert.equal(await usage(), baseline + bytes.length);
+    assert.equal((await discard(first)).status, 204);
+    assert.equal((await discard(first)).status, 204);
+    assert.equal(await usage(), baseline);
+
+    const second = await upload();
+    const message = await createMessage(channelB.id, "user", userB.id, "sent");
+    await db.transaction(tx => linkAttachmentsToMessageWithExecutor(tx, [second], message.id, userB.id));
+    assert.equal((await discard(second)).status, 409);
+    assert.equal(await usage(), baseline + bytes.length);
+  } finally {
+    resetStorageForTests();
+  }
+});
+
 test("POST /api/attachments/upload rejects zero-byte files", async ({ app }) => {
   const { userB, serverB, channelB } = await seedCrossServerFixture();
   const tokenB = await tokenForHuman(userB.email);
@@ -1151,7 +1267,7 @@ test("POST /api/attachments/upload rejects zero-byte files", async ({ app }) => 
     body,
   });
   assert.equal(res.status, 400, `expected 400, got ${res.status}`);
-  assert.deepEqual(await res.json(), { error: "Empty files are not allowed" });
+  assert.deepEqual(await res.json(), { error: "Empty files are not allowed", code: "invalid_input", errorCode: "invalid_input" });
 });
 
 test("identical uploads create distinct attachment projections instead of hash-deduping", async () => {
@@ -1162,7 +1278,7 @@ test("identical uploads create distinct attachment projections instead of hash-d
   process.env.UPLOADS_LOCAL = "true";
   resetStorageForTests();
 
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   try {
     const { userB, serverB, channelB } = await seedCrossServerFixture();
     const tokenB = await tokenForHuman(userB.email);
@@ -1189,8 +1305,9 @@ test("identical uploads create distinct attachment projections instead of hash-d
     assert.notEqual(secondId, firstId, "each upload owns a distinct projection identity");
 
     const rows = await getDb()
-      .select({ id: attachments.id, contentHash: attachments.contentHash })
+      .select({ id: attachments.id, contentHash: attachmentObjects.contentHash })
       .from(attachments)
+      .innerJoin(attachmentObjects, eq(attachmentObjects.id, attachments.objectId))
       .where(inArray(attachments.id, [firstId, secondId]));
     assert.equal(rows.length, 2);
     assert.equal(new Set(rows.map((row) => row.contentHash)).size, 1, "precondition: bytes really hash identically");
@@ -1236,7 +1353,7 @@ test("POST /api/attachments/upload accepts Pro files over the Free 50MB cap", as
   process.env.UPLOADS_LOCAL = "true";
   resetStorageForTests();
 
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   try {
     const { userB, serverB, channelB } = await seedCrossServerFixture();
     await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, serverB.id));
@@ -1272,7 +1389,7 @@ test("POST /api/attachments/upload accepts Pro files over the Free 50MB cap", as
 test("POST /api/attachments/upload does not let the direct-upload threshold lower the legacy limit", async () => {
   const previousThreshold = process.env.ATTACHMENT_DIRECT_UPLOAD_THRESHOLD_BYTES;
   process.env.ATTACHMENT_DIRECT_UPLOAD_THRESHOLD_BYTES = "64";
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   try {
     const { userB, serverB, channelB } = await seedCrossServerFixture();
     await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, serverB.id));
@@ -1314,12 +1431,12 @@ test("agent upload keeps the Pro plan limit when legacy multipart transport is c
   process.env.UPLOADS_LOCAL = "true";
   resetStorageForTests();
 
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   try {
     const { userB, serverB, channelB } = await seedCrossServerFixture();
     const agent = await createAgent(serverB.id, "attachment-plan-agent", { runtime: "codex" });
     const { machine, apiKey } = await registerMachine(serverB.id, userB.id, "attachment-plan-machine");
-    await assignMachine(agent.id, machine.id);
+    await placeAgentOnMachine(agent.id, machine.id);
     await addAgent(channelB.id, agent.id);
     await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, serverB.id));
 
@@ -1358,7 +1475,7 @@ test("POST /api/attachments/upload accepts the full message attachment batch cap
   process.env.UPLOADS_LOCAL = "true";
   resetStorageForTests();
 
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   try {
     const { userB, serverB, channelB } = await seedCrossServerFixture();
     const tokenB = await tokenForHuman(userB.email);
@@ -1397,7 +1514,7 @@ test("POST /api/attachments/upload accepts the full message attachment batch cap
 test("ATTACHMENT_UPLOAD_ENABLED=false disables human and agent uploads", async () => {
   const previous = process.env.ATTACHMENT_UPLOAD_ENABLED;
   process.env.ATTACHMENT_UPLOAD_ENABLED = "false";
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   try {
     const { userB, serverB, channelB } = await seedCrossServerFixture();
     const tokenB = await tokenForHuman(userB.email);
@@ -1421,7 +1538,7 @@ test("ATTACHMENT_UPLOAD_ENABLED=false disables human and agent uploads", async (
 
     const agent = await createAgent(serverB.id, "attachment-disabled-agent", { runtime: "codex" });
     const { machine, apiKey } = await registerMachine(serverB.id, userB.id, "attachment-disabled-machine");
-    await assignMachine(agent.id, machine.id);
+    await placeAgentOnMachine(agent.id, machine.id);
     await addAgent(channelB.id, agent.id);
 
     const agentBody = new FormData();
@@ -1446,34 +1563,97 @@ test("ATTACHMENT_UPLOAD_ENABLED=false disables human and agent uploads", async (
   }
 });
 
-test("GET /api/attachments/:id/url two-hop flow: query-token caller gets a URL carrying the query token", async ({ app }) => {
-  const { userB, serverB, attachmentId } = await seedCrossServerFixture();
+test("GET /api/attachments/:id/url and POST /urls local-storage fallback mint short-lived scoped downloadToken (never raw access token)", async ({ app }) => {
+  const { userB, serverB, channelB, attachmentId } = await seedCrossServerFixture();
   const tokenB = await tokenForHuman(userB.email);
 
-  // Hop 1: `<img src>` / fresh-tab callers cannot set Authorization. The
-  // attachment service sends them to `/:id/url?token=...&serverId=...`.
-  // Local storage is not configured in the pglite harness, so `/:id/url`
-  // returns an absolute streaming URL (not a presigned CDN URL). That
-  // returned URL MUST carry the token that got us through hop 1, or hop 2
-  // re-fails with 401. (Regression guard for Cody's review on PR #945.)
-  const hop1 = await fetch(
+  // Calling /:id/url with ?token= and no Authorization header is rejected (401).
+  const queryRejected = await fetch(
     `${app.baseUrl}/api/attachments/${attachmentId}/url?serverId=${serverB.id}&token=${tokenB}`,
   );
+  assert.equal(queryRejected.status, 401);
+
+  // Hop 1: Bearer-authenticated /:id/url returns a local streaming URL with a
+  // short-lived single-attachment downloadToken and finite expiresAt.
+  const bearerHeaders = { Authorization: `Bearer ${tokenB}`, "X-Server-Id": serverB.id };
+  const hop1 = await fetch(`${app.baseUrl}/api/attachments/${attachmentId}/url`, { headers: bearerHeaders });
   assert.equal(hop1.status, 200, `hop 1 expected 200, got ${hop1.status}`);
   const { url: streamUrl, expiresAt } = (await hop1.json()) as { url: string; expiresAt: string | null };
-  assert.equal(expiresAt, null, "local streaming URLs should be cacheable without a presigned expiry");
+  assert.ok(typeof expiresAt === "string" && Date.parse(expiresAt) > Date.now(), "downloadToken URL must carry a future expiresAt");
 
   const parsed = new URL(streamUrl);
-  assert.equal(parsed.searchParams.get("token"), tokenB, "hop 1 must propagate query token to the stream URL");
-  assert.equal(parsed.searchParams.get("serverId"), serverB.id, "hop 1 must propagate serverId to the stream URL");
+  assert.equal(parsed.searchParams.get("token"), null, "local streaming URL must never embed raw access token");
+  const downloadToken = parsed.searchParams.get("downloadToken");
+  assert.ok(downloadToken && downloadToken !== tokenB, "hop 1 must mint a dedicated downloadToken");
+  assert.equal(parsed.searchParams.get("serverId"), serverB.id, "hop 1 must include serverId on the stream URL");
 
-  // Hop 2: fetch the URL that hop 1 handed back. Auth/scope must still pass
-  // (we're not checking the body — local storage is not seeded in pglite, but
-  // auth runs before storage). The key assertion is: not 401 / 400 / 403.
-  //
-  // A 404 is NOT a failure of this contract: since #8209 a missing storage
-  // object is a not-found, which is exactly what an unseeded harness produces.
-  // Requiring anything other than 404 here would re-assert the old 500.
+  // Batch POST /urls local fallback also mints downloadToken (never raw token)
+  // and returns a real finite expiresAt matching the token's TTL.
+  const batchRes = await fetch(`${app.baseUrl}/api/attachments/urls`, {
+    method: "POST",
+    headers: { ...bearerHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ attachmentIds: [attachmentId] }),
+  });
+  assert.equal(batchRes.status, 200);
+  const { urls: batchUrls } = (await batchRes.json()) as { urls: Array<{ id: string; url: string; expiresAt: string | null }> };
+  assert.equal(batchUrls.length, 1);
+  assert.ok(
+    typeof batchUrls[0]!.expiresAt === "string" && Date.parse(batchUrls[0]!.expiresAt) > Date.now(),
+    "POST /urls local fallback must return a real future expiresAt",
+  );
+  const batchParsed = new URL(batchUrls[0]!.url);
+  assert.equal(batchParsed.searchParams.get("token"), null);
+  assert.ok(batchParsed.searchParams.get("downloadToken") && batchParsed.searchParams.get("downloadToken") !== tokenB);
+
+  // Local-storage inline video/audio previews get the 1-hour media TTL (matching
+  // S3 presigned media URLs) so range-request seeking does not fail after 5m,
+  // while downloads and non-media files keep the 5-minute TTL.
+  const videoId = "00000000-0000-4000-8000-0000000000d9";
+  await insertLinkedAttachmentsWithObjects({
+    id: videoId,
+    channelId: channelB.id,
+    uploaderId: userB.id,
+    uploaderType: "user",
+    filename: "demo.mp4",
+    mimeType: "video/mp4",
+    sizeBytes: 128,
+    storageKey: `${serverB.id}/demo.mp4`,
+    thumbnailKey: null,
+    contentHash: "feedface99",
+  });
+  const mediaInlineRes = await fetch(`${app.baseUrl}/api/attachments/${videoId}/url?disposition=inline`, { headers: bearerHeaders });
+  assert.equal(mediaInlineRes.status, 200);
+  const mediaInlineBody = (await mediaInlineRes.json()) as { url: string; expiresAt: string };
+  const mediaInlineToken = new URL(mediaInlineBody.url).searchParams.get("downloadToken")!;
+  const mediaInlineClaims = jwt.decode(mediaInlineToken) as { iat?: number; exp?: number };
+  assert.equal((mediaInlineClaims.exp ?? 0) - (mediaInlineClaims.iat ?? 0), ATTACHMENT_MEDIA_PREVIEW_PRESIGNED_URL_TTL_SECONDS);
+  const mediaInlineDelta = (Date.parse(mediaInlineBody.expiresAt) - Date.now()) / 1000;
+  assert.ok(Math.abs(mediaInlineDelta - ATTACHMENT_MEDIA_PREVIEW_PRESIGNED_URL_TTL_SECONDS) < 30);
+
+  const mediaDownloadRes = await fetch(`${app.baseUrl}/api/attachments/${videoId}/url?disposition=attachment`, { headers: bearerHeaders });
+  assert.equal(mediaDownloadRes.status, 200);
+  const mediaDownloadBody = (await mediaDownloadRes.json()) as { url: string; expiresAt: string };
+  const mediaDownloadToken = new URL(mediaDownloadBody.url).searchParams.get("downloadToken")!;
+  const mediaDownloadClaims = jwt.decode(mediaDownloadToken) as { iat?: number; exp?: number };
+  assert.equal((mediaDownloadClaims.exp ?? 0) - (mediaDownloadClaims.iat ?? 0), ATTACHMENT_PRESIGNED_URL_TTL_SECONDS);
+
+  const batchMediaRes = await fetch(`${app.baseUrl}/api/attachments/urls`, {
+    method: "POST",
+    headers: { ...bearerHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ attachmentIds: [videoId] }),
+  });
+  assert.equal(batchMediaRes.status, 200);
+  const { urls: batchMediaUrls } = (await batchMediaRes.json()) as { urls: Array<{ id: string; url: string; expiresAt: string | null }> };
+  assert.equal(batchMediaUrls.length, 1);
+  const batchMediaToken = new URL(batchMediaUrls[0]!.url).searchParams.get("downloadToken")!;
+  const batchMediaClaims = jwt.decode(batchMediaToken) as { iat?: number; exp?: number };
+  assert.equal((batchMediaClaims.exp ?? 0) - (batchMediaClaims.iat ?? 0), ATTACHMENT_MEDIA_PREVIEW_PRESIGNED_URL_TTL_SECONDS);
+  assert.ok(
+    typeof batchMediaUrls[0]!.expiresAt === "string"
+    && Math.abs((Date.parse(batchMediaUrls[0]!.expiresAt) - Date.now()) / 1000 - ATTACHMENT_MEDIA_PREVIEW_PRESIGNED_URL_TTL_SECONDS) < 30,
+  );
+
+  // Hop 2: fetch the URL that hop 1 handed back. Auth/scope must pass before storage.
   const hop2 = await fetch(streamUrl, { redirect: "manual" });
   assert.notEqual(hop2.status, 401, "hop 2 must not reject on auth");
   assert.notEqual(hop2.status, 400, "hop 2 must not reject on scope");
@@ -1488,7 +1668,7 @@ test("GET /api/attachments/:id/html-preview-url returns scoped preview URL for H
   const { userB, serverB, channelB } = await seedCrossServerFixture();
   const db = getDb();
   const htmlAttachmentId = "00000000-0000-4000-8000-0000000000ff";
-  await db.insert(attachments).values({
+  await insertLinkedAttachmentsWithObjects({
     id: htmlAttachmentId,
     channelId: channelB.id,
     uploaderId: userB.id,
@@ -1531,7 +1711,7 @@ test("GET /api/attachments/:id/html-preview-url scoped token cannot be reused fo
   const db = getDb();
   const firstAttachmentId = "00000000-0000-4000-8000-0000000000a1";
   const secondAttachmentId = "00000000-0000-4000-8000-0000000000a2";
-  await db.insert(attachments).values([
+  await insertLinkedAttachmentsWithObjects([
     {
       id: firstAttachmentId,
       channelId: channelB.id,
@@ -1581,7 +1761,7 @@ test("HTML preview token cannot authorize normal attachment download or URL endp
   const { userB, serverB, channelB } = await seedCrossServerFixture();
   const db = getDb();
   const htmlAttachmentId = "00000000-0000-4000-8000-0000000000c1";
-  await db.insert(attachments).values({
+  await insertLinkedAttachmentsWithObjects({
     id: htmlAttachmentId,
     channelId: channelB.id,
     uploaderId: userB.id,
@@ -1633,7 +1813,7 @@ test("HTML preview token rejects expired and wrong-audience tokens", async ({ ap
   const { userB, serverB, channelB } = await seedCrossServerFixture();
   const db = getDb();
   const htmlAttachmentId = "00000000-0000-4000-8000-0000000000c2";
-  await db.insert(attachments).values({
+  await insertLinkedAttachmentsWithObjects({
     id: htmlAttachmentId,
     channelId: channelB.id,
     uploaderId: userB.id,
@@ -1682,11 +1862,10 @@ test("HTML preview token rejects expired and wrong-audience tokens", async ({ ap
   assert.equal(wrongTypeRes.status, 401, `expected wrong-type preview token to 401, got ${wrongTypeRes.status}`);
 });
 
-test("HTML preview response rejects leaked user bearer token query after URL minting", async ({ app }) => {
+test("HTML preview response rejects both raw query access token and scoped downloadToken", async ({ app }) => {
   const { userB, serverB, channelB } = await seedCrossServerFixture();
-  const db = getDb();
   const htmlAttachmentId = "00000000-0000-4000-8000-0000000000b1";
-  await db.insert(attachments).values({
+  await insertLinkedAttachmentsWithObjects({
     id: htmlAttachmentId,
     channelId: channelB.id,
     uploaderId: userB.id,
@@ -1700,11 +1879,24 @@ test("HTML preview response rejects leaked user bearer token query after URL min
   });
   const tokenB = await tokenForHuman(userB.email);
 
-  const res = await fetch(
+  const rawQueryRes = await fetch(
     `${app.baseUrl}/api/attachments/${htmlAttachmentId}/html-preview?serverId=${serverB.id}&token=${tokenB}`,
     { redirect: "manual" },
   );
-  assert.equal(res.status, 403, `expected user bearer query token not to authorize HTML preview, got ${res.status}`);
+  assert.equal(rawQueryRes.status, 401, `expected raw query access token to 401 at requireFlexAuth, got ${rawQueryRes.status}`);
+
+  const urlRes = await fetch(`${app.baseUrl}/api/attachments/${htmlAttachmentId}/url`, {
+    headers: { Authorization: `Bearer ${tokenB}`, "X-Server-Id": serverB.id },
+  });
+  assert.equal(urlRes.status, 200);
+  const { url: downloadUrl } = (await urlRes.json()) as { url: string };
+  const downloadToken = new URL(downloadUrl).searchParams.get("downloadToken")!;
+
+  const scopedRes = await fetch(
+    `${app.baseUrl}/api/attachments/${htmlAttachmentId}/html-preview?serverId=${serverB.id}&downloadToken=${downloadToken}`,
+    { redirect: "manual" },
+  );
+  assert.equal(scopedRes.status, 401, `expected downloadToken not to authorize HTML preview, got ${scopedRes.status}`);
 });
 
 test("GET /api/attachments/:id/html-preview-url checks access before previewability", async ({ app }) => {
@@ -1757,7 +1949,7 @@ test("GET /api/attachments/:id/html-preview allows configured web origin framing
     filePath = path.resolve(process.env.UPLOADS_DIR || path.join(process.cwd(), "uploads"), storageKey);
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, html);
-    await db.insert(attachments).values({
+    await insertLinkedAttachmentsWithObjects({
       id: htmlAttachmentId,
       channelId: channelB.id,
       uploaderId: userB.id,
@@ -1814,24 +2006,14 @@ test("authenticated preview forbids shared and persistent caches", async ({ app 
   } finally { resetStorageForTests(); }
 });
 
-test("legacy attachment visibility follows its message, not its original upload channel", async ({ app }) => {
-  const { userA, userB, serverB, channelB, attachmentId } = await seedCrossServerFixture();
-  await getDb().insert((await import("../db/schema")).serverMembers).values({ serverId: serverB.id, userId: userA.id, role: "member" });
-  const privateChannel = await createChannel(serverB.id, "audit-private-attachment", undefined, "private");
-  await addHuman(privateChannel.id, userB.id);
-  const message = await createMessage(privateChannel.id, "user", userB.id, "private document");
-  await getDb().update(attachments).set({ messageId: message.id, objectId: null, channelId: channelB.id }).where(eq(attachments.id, attachmentId));
-  __setStorageForTests({ async put() {}, async delete() {}, async get() { return Readable.from([Buffer.alloc(42, 65)]); } });
-  try {
-    for (const [user, status] of [[userA, 404], [userB, 200]] as const) {
-      for (const suffix of ["", "/preview", "/url"]) {
-        const response = await fetch(`${app.baseUrl}/api/attachments/${attachmentId}${suffix}`, {
-          headers: { Authorization: `Bearer ${signAccessToken(user.id)}`, "X-Server-Id": serverB.id },
-        });
-        assert.equal(response.status, status, `${suffix}: ${await response.text()}`);
-      }
-    }
-  } finally { resetStorageForTests(); }
+// Storage step 2c: every attachment projection is bound to an object; the
+// database refuses one without (attachments.object_id is NOT NULL), so the
+// objectless read path no longer exists.
+test("the database refuses an attachment projection without an object", async ({ db }) => {
+  const { attachmentId } = await seedCrossServerFixture();
+  await assert.rejects(
+    db.update(attachments).set({ objectId: null as unknown as string }).where(eq(attachments.id, attachmentId)),
+  );
 });
 
 for (const denial of ["cannot-post", "quota"] as const) test(`legacy upload rejects ${denial} before storage`, async ({ app }) => {
@@ -1845,7 +2027,7 @@ for (const denial of ["cannot-post", "quota"] as const) test(`legacy upload reje
   try {
     const body = new FormData(); body.set("channelId", channelB.id); body.append("files", new Blob(["audit upload"]), "audit.txt");
     const response = await fetch(`${app.baseUrl}/api/attachments/upload`, {
-      method: "POST", body, headers: { Authorization: `Bearer ${signAccessToken(userB.id)}`, "X-Server-Id": serverB.id },
+      method: "POST", body, headers: { Authorization: `Bearer ${await accessTokenForTest(userB.id)}`, "X-Server-Id": serverB.id },
     });
     assert.equal(response.status, 403, await response.text());
     assert.equal(writes, 0);

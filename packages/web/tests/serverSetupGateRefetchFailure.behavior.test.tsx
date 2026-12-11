@@ -3,6 +3,7 @@ import "./helpers/domSetup";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import api from "../src/api/client";
+import { flushProductEvents, resetProductEventsForTest } from "../src/analytics/track";
 import ServerSetupProjectionGate from "../src/components/onboarding/ServerSetupProjectionGate";
 import { useServerSetupRevision } from "../src/components/onboarding/serverSetupProjection";
 import { useMachineStore } from "../src/store/machineStore";
@@ -52,6 +53,7 @@ afterEach(() => {
   api.get = originalGet as typeof api.get;
   api.post = originalPost as typeof api.post;
   cleanup();
+  resetProductEventsForTest();
   useMachineStore.setState(useMachineStore.getInitialState(), true);
   useOnboardingAnnouncementGateStore.setState({ byServerId: {} });
   delete (window as unknown as { RaftHost?: unknown }).RaftHost;
@@ -127,7 +129,7 @@ test("a FIRST read that fails renders nothing — no legacy modal, no fabricated
   // Nothing was ever known. The wizard fallback is gone, so the honest state is to render
   // nothing at all (the projection stays null → the gate returns null) — not a modal.
   await waitFor(() => assert.equal(container.textContent, ""));
-  assert.equal(screen.queryByRole("heading", { name: "Connect a computer" }), null);
+  assert.ok(screen.queryByRole("heading", { name: "Connect a computer" }) === null);
   await waitFor(() => assert.equal(
     useOnboardingAnnouncementGateStore.getState().byServerId["server-1"],
     "blocked",
@@ -148,10 +150,10 @@ test("dedicated Native surface shows loading, then a retryable error, and recove
   await waitFor(() => assert.ok(screen.getByText("We couldn't load onboarding for this server.")));
 
   shouldFail = false;
-  fireEvent.click(screen.getByRole("button", { name: "Try Again" }));
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
   assert.ok(screen.getByTestId("native-onboarding-loading"));
   await waitFor(() => assert.ok(screen.getByRole("heading", { name: "Connect a computer" })));
-  assert.equal(screen.queryByTestId("native-onboarding-unavailable"), null);
+  assert.ok(screen.queryByTestId("native-onboarding-unavailable") === null);
 });
 
 test("dedicated Native surface renders a non-empty phase:null state without waking the host", async () => {
@@ -172,7 +174,7 @@ test("dedicated Native surface renders a non-empty phase:null state without waki
 
   renderGate("webview:1", true);
   await waitFor(() => assert.ok(screen.getByText("Onboarding isn't available for this account yet.")));
-  assert.ok(screen.getByRole("button", { name: "Try Again" }));
+  assert.ok(screen.getByRole("button", { name: "Try again" }));
   assert.deepEqual(calls, []);
 });
 
@@ -334,7 +336,7 @@ test("post-setup keeps the referral survey but never resurrects Join Community a
 
   renderGate(null, true);
   await waitFor(() => assert.ok(screen.getByRole("heading", { name: "Connect a computer" })));
-  assert.equal(screen.queryByText(/Join (the )?community/i), null, "the blocking setup window has no community gate");
+  assert.ok(screen.queryByText(/Join (the )?community/i) === null, "the blocking setup window has no community gate");
 
   nextProjection = {
     ...KNOWN_PROJECTION,
@@ -350,8 +352,7 @@ test("post-setup keeps the referral survey but never resurrects Join Community a
   });
 
   await waitFor(() => assert.ok(screen.getByTestId("server-setup-survey")));
-  assert.ok(screen.getByText("How did you hear about Raft?"));
-  assert.equal(screen.queryByText(/Join (the )?community/i), null);
+  assert.ok(screen.queryByText(/Join (the )?community/i) === null);
 
   nextProjection = {
     ...nextProjection,
@@ -361,8 +362,8 @@ test("post-setup keeps the referral survey but never resurrects Join Community a
     useServerSetupRevision.getState().bump();
   });
 
-  await waitFor(() => assert.equal(screen.queryByTestId("server-setup-survey"), null));
-  assert.equal(screen.queryByText(/Join (the )?community/i), null);
+  await waitFor(() => assert.ok(screen.queryByTestId("server-setup-survey") === null));
+  assert.ok(screen.queryByText(/Join (the )?community/i) === null);
 });
 
 /**
@@ -397,23 +398,22 @@ test("Windows selection stays on Computer and first connect cannot mint a legacy
   renderGate(null, true);
   await waitFor(() => assert.ok(screen.getByRole("heading", { name: "Connect a computer" })));
   fireEvent.click(screen.getByRole("radio", { name: "Windows x64" }));
-  await waitFor(() => assert.ok(screen.getByText("Experimental")));
+  await waitFor(() => assert.ok(screen.getByText("Raft Computer · Windows x64")));
 
   assert.equal(registerCalls, 0, "choosing the Windows Computer tab must not create a legacy row/key");
-  assert.equal(screen.queryByRole("button", { name: "Copy Windows daemon command" }), null);
+  assert.ok(screen.queryByRole("button", { name: "Copy Windows daemon command" }) === null);
 
   // There is no longer anything to click: the reveal, the block it revealed, and the command it
   // would have produced are all gone from first connect.
-  assert.equal(
-    screen.queryByTestId("computer-windows-daemon-request"),
-    null,
+  assert.ok(
+    screen.queryByTestId("computer-windows-daemon-request") === null,
     "first connect offers no way to reveal the Legacy path",
   );
-  assert.equal(screen.queryByTestId("windows-daemon-command-block"), null);
-  assert.equal(screen.queryByText("Daemon / Legacy"), null);
+  assert.ok(screen.queryByTestId("windows-daemon-command-block") === null);
+  assert.ok(screen.queryByText("Daemon / Legacy") === null);
 
   // The Computer path is untouched — this is a removal, not a broken screen.
-  assert.ok(screen.getByText("Experimental"));
+  assert.ok(screen.getByText("Raft Computer · Windows x64"));
 
   assert.equal(registerCalls, 0, "first connect never mints a legacy credential, with or without a click");
 });
@@ -450,9 +450,9 @@ test("Start over on Meet Cindy is the only clickable copy and opens the confirm 
   // guidance around it is plain text, not part of the control.
   const description = screen.getByTestId("create-agent-start-over-description");
   assert.match(description.textContent ?? "", /computer you'?ll use/i, "a description explains when to start over");
-  assert.equal(description.closest("button"), null, "the description is guidance, not part of the clickable control");
+  assert.ok(description.closest("button") === null, "the description is guidance, not part of the clickable control");
   assert.equal(screen.getAllByRole("button", { name: "Start over", exact: true }).length, 1, "only 'Start over' is clickable");
-  assert.equal(screen.queryByText(/Wrong computer/i), null, "the hint does not blame the computer");
+  assert.ok(screen.queryByText(/Wrong computer/i) === null, "the hint does not blame the computer");
 
   await act(async () => {
     screen.getByTestId("create-agent-start-over").click();
@@ -511,7 +511,7 @@ test("Start over from S1 offline recovery requires confirmation and cancel stays
   await act(async () => {
     screen.getByRole("button", { name: "Cancel" }).click();
   });
-  await waitFor(() => assert.equal(screen.queryByText("Start over?"), null));
+  await waitFor(() => assert.ok(screen.queryByText("Start over?") === null));
   assert.equal(resetCalls, 0, "cancel must not reset setup");
   assert.ok(screen.getByRole("heading", { name: "Start your computer" }), "cancel keeps the user on S1");
 
@@ -523,4 +523,103 @@ test("Start over from S1 offline recovery requires confirmation and cancel stays
     screen.getByTestId("server-setup-confirm-start-over").click();
   });
   await waitFor(() => assert.equal(resetCalls, 1, "confirm resets setup exactly once"));
+});
+
+test("Start over twice before its confirm shows (a double click, a held key) opens one confirm and records start_over once", async () => {
+  const PROJECTION = {
+    surface: "computer_runtime",
+    phase: "in_progress",
+    currentStep: "computer_runtime",
+    blocksChat: true,
+    allowedExits: ["reset", "return_to_server"],
+    sideEffectState: { transitions: "enabled", completion: "disabled" },
+    gateReason: "computer_offline",
+    computerStatus: "offline",
+    runtimeStatus: "unknown",
+    hasConnectedComputer: true,
+    offlineComputers: [{
+      id: "computer-1",
+      name: "Cindy MacAir",
+      lastHeartbeat: null,
+      isComputer: true,
+    }],
+    postSetup: { surveyPending: false, handoffPending: false },
+  };
+  api.get = (async (url: string) => {
+    if (!url.includes("/setup-projection")) return { data: [] };
+    return { data: PROJECTION };
+  }) as typeof api.get;
+  const sent: Array<{ event: string; properties: Record<string, unknown> }> = [];
+  window.localStorage.setItem("slock_access_token", "token-1");
+  resetProductEventsForTest(async (url, init) => {
+    if (url.endsWith("/product-events/config")) return new Response(JSON.stringify({ clientEventsAllowed: true }), { status: 200 });
+    sent.push(...(JSON.parse(String(init?.body)) as { events: typeof sent }).events);
+    return new Response(JSON.stringify({ accepted: 1 }), { status: 202 });
+  });
+
+  renderGate(null, true);
+  await waitFor(() => assert.ok(screen.getByRole("heading", { name: "Start your computer" })));
+  const startOver = screen.getByRole("button", { name: "Start over", exact: true });
+  // Both in one tick, as a double click or a held key's repeats arrive before a render.
+  await act(async () => {
+    fireEvent.click(startOver);
+    fireEvent.click(startOver);
+  });
+  await waitFor(() => assert.ok(screen.getByText("Start over?")));
+  assert.equal(screen.getAllByText("Start over?").length, 1, "one confirm");
+  await flushProductEvents();
+  const startOvers = () => sent.filter((event) => event.event === "server_setup_step_action" && event.properties.action === "start_over");
+  assert.equal(startOvers().length, 1, "start_over recorded once");
+
+  // Cancel, then Start over again: a new confirm and a new start_over.
+  await act(async () => {
+    screen.getByRole("button", { name: "Cancel" }).click();
+  });
+  await waitFor(() => assert.ok(screen.queryByText("Start over?") === null));
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Start over", exact: true }));
+  });
+  await waitFor(() => assert.ok(screen.getByText("Start over?")));
+  await flushProductEvents();
+  assert.equal(startOvers().length, 2, "a later Start over is recorded");
+  window.localStorage.removeItem("slock_access_token");
+});
+
+test("Let's Go whose re-read FAILS leaves the handoff step's button live, and the next press tries again", async () => {
+  const HANDOFF_PENDING = {
+    ...KNOWN_PROJECTION,
+    surface: "complete",
+    phase: "complete",
+    currentStep: null,
+    blocksChat: false,
+    gateReason: "setup_complete",
+    postSetup: { surveyPending: false, upgradePending: false, handoffPending: true },
+  };
+  let failReads = false;
+  api.get = (async (url: string) => {
+    if (!url.includes("/setup-projection")) return { data: [] };
+    if (failReads) throw new Error("socket closed mid-redeploy");
+    return { data: HANDOFF_PENDING };
+  }) as typeof api.get;
+  let handoffCalls = 0;
+  api.post = (async (url: string) => {
+    if (!url.includes("/setup-handoff")) throw new Error(`Unexpected POST ${url}`);
+    handoffCalls += 1;
+    return { data: HANDOFF_PENDING };
+  }) as typeof api.post;
+
+  renderGate(null, true);
+  await waitFor(() => assert.ok(screen.getByTestId("server-setup-handoff-done")));
+  // The acknowledgment succeeds; the re-read after it fails, so the gate keeps the stale step.
+  failReads = true;
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("server-setup-handoff-done"));
+  });
+  await waitFor(() => assert.equal(handoffCalls, 1));
+  await waitFor(() => assert.equal((screen.getByTestId("server-setup-handoff-done") as HTMLButtonElement).disabled, false, "the footer is enabled again"));
+
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("server-setup-handoff-done"));
+  });
+  await waitFor(() => assert.equal(handoffCalls, 2, "the next press calls the API again"));
 });

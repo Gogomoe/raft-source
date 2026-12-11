@@ -2,12 +2,18 @@
  * Ordinary login accepts an existing sk_agent_* through a hidden prompt or
  * stdin, verifies its identity, and atomically saves a mode-0600 profile.
  * It does not request device authorization or mint another credential.
- * Explicit `login start` / `login wait` retain the legacy browser flow.
+ * Explicit `login start` / `login wait` are the browser flow: `start` asks
+ * the server for an `agent_key` grant, a person approves it and picks the
+ * agent, and `wait` saves the `sk_agent_*` the token poll returns, then has
+ * the key the profile held before revoke itself. No user session is
+ * requested or kept on that path. `raft agent logout` (logout.ts) revokes the
+ * profile's key the same way and removes the file.
  * `login status` verifies an existing profile. Subsequent commands select
  * it with `raft --profile <slug>` or RAFT_PROFILE. Tokens are never printed.
  */
 
 import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { hostname as osHostname } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
@@ -17,15 +23,18 @@ import { undiciFetch } from "../../proxy";
 
 import {
   authorizeDeviceCode,
+  DEFAULT_DEVICE_LOGIN_CLIENT_NAME,
   DeviceCodeLoginError,
   describeDeviceCodeLoginError,
-  pollDeviceToken,
+  pollAgentKey,
+  type AgentKeyGrantRequest,
+  type AgentKeyTokenResult,
   type DeviceAuthorization,
 } from "../../agentLogin/deviceAuthClient";
 import { resolveProfileDir } from "../../auth/env";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandContext, CommandRuntimeOptions } from "../../core/context";
-import { cliError } from "../../core/errors";
+import { cliError, listedCliErrorCode, serverRefusalCode } from "../../core/errors";
 import { NL, writeDiagnostic, writeText } from "../../core/renderer";
 import {
   formatAlreadyLoggedIn,
@@ -39,7 +48,9 @@ import {
   startCommandLine,
   waitCommandLine,
   type LoginProfilePaths as ProfilePaths,
+  type PreviousKeyOutcome,
 } from "./_format";
+import { selfRevokeAgentKey } from "../../agentLogin/selfRevoke";
 
 // Re-export for existing test imports; canonical home is agent/_format.ts.
 export { formatAuthorizedLoginReport } from "./_format";
@@ -158,11 +169,11 @@ Token input:
         signal: AbortSignal.timeout(15_000),
       });
     } catch {
-      throw cliError("CREDENTIAL_CHECK_FAILED", "Could not verify the token with this server. The profile was not changed.");
+      throw cliError(undefined, "Could not verify the token with this server. The profile was not changed.");
     }
     if (!response.ok) {
       throw cliError(
-        response.status === 401 || response.status === 403 ? "INVALID_AGENT_TOKEN" : "CREDENTIAL_CHECK_FAILED",
+        undefined,
         "The server did not accept the token. The profile was not changed.",
       );
     }
@@ -171,10 +182,10 @@ Token input:
       || typeof identity.serverId !== "string" || !identity.serverId
       || typeof identity.credentialId !== "string" || !identity.credentialId
       || !Array.isArray(identity.scopes) || !identity.scopes.every((scope) => typeof scope === "string")) {
-      throw cliError("CREDENTIAL_CHECK_FAILED", "The server returned an invalid identity response. The profile was not changed.");
+      throw cliError(undefined, "The server returned an invalid identity response. The profile was not changed.");
     }
     if (identity.agentId !== options.agent) {
-      throw cliError("AGENT_IDENTITY_MISMATCH", "This token belongs to a different agent. The profile was not changed.");
+      throw cliError(undefined, "This token belongs to a different agent. The profile was not changed.");
     }
     await persistCredential(ctx, options, { ...identity, apiKey } as AgentCredentialResponse, paths);
   },
@@ -183,7 +194,7 @@ Token input:
 /** Never accept a bearer in argv or echo it, including readline's TTY redraws. */
 async function readAgentToken(ctx: CommandContext): Promise<string> {
   const input = ctx.io.stdin;
-  if (!input) throw cliError("AGENT_TOKEN_REQUIRED", `No token input is available. ${agentTokenStdinGuidance}`);
+  if (!input) throw cliError(undefined, `No token input is available. ${agentTokenStdinGuidance}`);
   const terminal = Boolean((input as NodeJS.ReadStream).isTTY);
   writeDiagnostic(ctx.io, formatAgentTokenPrompt(terminal));
   const muted = new Writable({ write(_chunk, _encoding, callback) { callback(); } });
@@ -193,17 +204,17 @@ async function readAgentToken(ctx: CommandContext): Promise<string> {
     reader.once("close", () => resolve(""));
     reader.once("SIGINT", () => { reader.close(); });
     input.once("error", onError);
-    function onError() { reject(cliError("AGENT_TOKEN_REQUIRED", "Could not read an agent token.")); reader.close(); }
+    function onError() { reject(cliError(undefined, "Could not read an agent token.")); reader.close(); }
     reader.once("close", () => input.removeListener("error", onError));
   });
   if (terminal) writeDiagnostic(ctx.io, NL);
   if (!token) {
-    throw cliError("AGENT_TOKEN_REQUIRED", terminal
+    throw cliError(undefined, terminal
       ? "No agent token was entered. Run login again and paste the token at the hidden prompt."
       : `No agent token was received on stdin. ${agentTokenStdinGuidance}`);
   }
   if (!/^sk_agent_[A-Za-z0-9_-]+$/.test(token) || token.length > 4096) {
-    throw cliError("INVALID_AGENT_TOKEN", "Enter a valid agent token from the External Agent setup page.");
+    throw cliError(undefined, "Enter a valid agent token from the External Agent setup page.");
   }
   return token;
 }
@@ -216,7 +227,7 @@ export const agentLoginStartCommand = defineCommand(
   {
     name: "start",
     description:
-      "Begin device-code login and print the browser handoff, then exit (does not wait for approval).",
+      "Ask for an agent key through browser approval and print the handoff, then exit (does not wait for approval).",
     options: [SERVER_OPTION, AGENT_OPTION, CLIENT_NAME_OPTION, PROFILE_SLUG_OPTION, PROFILE_DIR_OPTION],
   },
   async (ctx, rawOptions: BaseLoginOptions & { clientName?: string }, command?: Command) => {
@@ -229,6 +240,7 @@ export const agentLoginStartCommand = defineCommand(
       authorization = await authorizeDeviceCode({
         serverUrl: options.server,
         ...(options.clientName ? { clientName: options.clientName } : {}),
+        grant: agentKeyGrantRequest(options),
       });
     } catch (err) {
       throw asCliError(err);
@@ -239,14 +251,14 @@ export const agentLoginStartCommand = defineCommand(
 );
 
 // ---------------------------------------------------------------------------
-// `raft agent login wait` — resume polling + mint
+// `raft agent login wait` — resume polling + save the issued agent key
 // ---------------------------------------------------------------------------
 
 export const agentLoginWaitCommand = defineCommand(
   {
     name: "wait",
     description:
-      "Wait for the user to approve a `login start` request, then mint and save the credential.",
+      "Wait for the user to approve a `login start` request, then save the agent key it gives.",
     options: [SERVER_OPTION, AGENT_OPTION, DEVICE_CODE_OPTION, PROFILE_SLUG_OPTION, PROFILE_DIR_OPTION],
   },
   async (ctx, rawOptions: BaseLoginOptions & { deviceCode: string }, command?: Command) => {
@@ -257,9 +269,9 @@ export const agentLoginWaitCommand = defineCommand(
     }
     const paths = resolveProfilePaths(options);
 
-    let userSession: { accessToken: string; refreshToken: string; userId: string };
+    let answer: AgentKeyTokenResult;
     try {
-      userSession = await pollDeviceToken({
+      answer = await pollAgentKey({
         serverUrl: options.server,
         deviceCode: options.deviceCode,
         pollIntervalMs: 5000,
@@ -269,9 +281,71 @@ export const agentLoginWaitCommand = defineCommand(
       throw asCliError(err);
     }
 
-    await mintAndPersist(ctx, options, userSession.accessToken, paths);
+    if (answer.kind === "legacy_session") {
+      // A server older than one-time grants ignored the grant and answered
+      // with a device session: mint with it as before (rotating this
+      // profile's key), then drop it. It is never written or signed out on
+      // the server: revoking it revokes the credential it just minted
+      // (server deviceSessionKeys.ts).
+      await mintAndPersist(ctx, options, answer.session.accessToken, paths);
+      return;
+    }
+
+    const { credential } = answer;
+    // The person picks the agent on the approval page; `--agent` only asks.
+    // A key for another agent never lands in this profile.
+    if (credential.agentId.toLowerCase() !== options.agent.toLowerCase()) {
+      throw cliError(
+        undefined,
+        `The approval gave a key for a different agent ('${credential.agentName}'), not ${options.agent}. The profile was not changed.`,
+        {
+          suggestedNextAction: `Ask the user to revoke the new key in the token list on the External setup card of '${credential.agentName}', then run \`${startCommandLine(options, paths)}\` and have them pick agent ${options.agent} on the approval page.`,
+        },
+      );
+    }
+    // The grant cannot rotate. Once the new key is saved, the key this
+    // profile held revokes itself (it is the bearer, so only it can end);
+    // the report says once what became of it. A failed revoke never fails
+    // the login: the new key stays saved and the user is asked to revoke.
+    const previous = await readReplaceableCredential(paths.credentialPath, options);
+    const replaced = previous && previous.credentialId !== credential.credentialId ? previous : null;
+    await writeCredentialFile(options, credential, paths);
+    let previousKey: { credentialId: string; outcome: PreviousKeyOutcome } | undefined;
+    if (replaced) {
+      const outcome = replaced.apiKey && replaced.apiKey !== credential.apiKey
+        ? await selfRevokeAgentKey(ctx, {
+          serverUrl: replaced.serverUrl,
+          agentId: replaced.agentId,
+          serverId: replaced.serverId,
+          apiKey: replaced.apiKey,
+        })
+        : "failed";
+      previousKey = {
+        credentialId: replaced.credentialId,
+        outcome: outcome === "revoked" || outcome === "already_inactive" ? outcome : "still_active",
+      };
+    }
+    writeAuthorizedLoginReport(ctx, options, credential, paths, previousKey);
   },
 );
+
+/**
+ * The `agent_key` grant `login start` asks for. `agentId` is sent only when
+ * it is a UUID (the server refuses anything else); the approval page shows
+ * the machine fields as this machine's own account of itself.
+ */
+function agentKeyGrantRequest(options: { agent: string; clientName?: string }): AgentKeyGrantRequest {
+  const label = (value: string): string | null => value.trim().slice(0, 200) || null;
+  return {
+    kind: "agent_key",
+    machineName: label(options.clientName ?? "") ?? DEFAULT_DEVICE_LOGIN_CLIENT_NAME,
+    hostname: label(osHostname()),
+    os: process.platform === "darwin" ? "macOS" : process.platform === "win32" ? "Windows" : process.platform === "linux" ? "Linux" : process.platform,
+    ...(UUID_RE.test(options.agent) ? { agentId: options.agent } : {}),
+  };
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // ---------------------------------------------------------------------------
 // `raft agent login status` — classify the existing profile credential
@@ -318,13 +392,13 @@ function validateServerAgent(options: { server: string; agent: string }): void {
     throw cliError("INVALID_ARG", "--server is required");
   }
   if (!options.agent?.trim()) {
-    throw cliError("INVALID_AGENT_ID", "--agent must not be empty.");
+    throw cliError(undefined, "--agent must not be empty.");
   }
   // Catches the most common operator confusion (passing a handle / channel
   // name / URL where the server expects an agent id) before any browser step.
   const invalidShape = describeInvalidAgentIdShape(options.agent);
   if (invalidShape) {
-    throw cliError("INVALID_AGENT_ID", invalidShape, {
+    throw cliError(undefined, invalidShape, {
       suggestedNextAction: `Run \`raft agent list --server ${options.server}\` to see valid agent ids, then rerun login with --agent <id>.`,
     });
   }
@@ -359,7 +433,7 @@ async function handleExistingCredential(
   }
   if (outcome === "mismatch") {
     throw cliError(
-      "PROFILE_ALREADY_EXISTS",
+      undefined,
       `Profile '${paths.profileSlug}' is already bound to a different agent or server at ${paths.credentialPath}.`,
       {
         suggestedNextAction: `Use a different \`--profile-slug <slug>\` to save another agent's token.`,
@@ -368,7 +442,7 @@ async function handleExistingCredential(
   }
   if (outcome === "unverified") {
     throw cliError(
-      "CREDENTIAL_CHECK_FAILED",
+      undefined,
       `Could not verify the existing credential for profile '${paths.profileSlug}' because the server is unreachable.`,
       {
         suggestedNextAction: `The existing credential may still be valid. Retry when the server is reachable.`,
@@ -391,7 +465,18 @@ export async function readReplaceableCredentialId(
   credentialPath: string,
   options: { server: string; agent: string },
 ): Promise<string | null> {
-  let credential: { agentId?: unknown; serverUrl?: unknown; credentialId?: unknown };
+  return (await readReplaceableCredential(credentialPath, options))?.credentialId ?? null;
+}
+
+/**
+ * The credential this profile already holds for the same agent + server
+ * (id, and the key `login wait` revokes it with), or null.
+ */
+async function readReplaceableCredential(
+  credentialPath: string,
+  options: { server: string; agent: string },
+): Promise<{ credentialId: string; apiKey: string | null; agentId: string; serverUrl: string; serverId: string | null } | null> {
+  let credential: { agentId?: unknown; serverUrl?: unknown; serverId?: unknown; credentialId?: unknown; apiKey?: unknown };
   try {
     credential = JSON.parse(await readFile(credentialPath, "utf-8"));
   } catch {
@@ -401,11 +486,19 @@ export async function readReplaceableCredentialId(
   const sameServer = typeof credential.serverUrl === "string"
     && credential.serverUrl.replace(/\/+$/, "") === options.server.replace(/\/+$/, "");
   if (credential.agentId !== options.agent || !sameServer) return null;
-  return typeof credential.credentialId === "string" && credential.credentialId ? credential.credentialId : null;
+  if (typeof credential.credentialId !== "string" || !credential.credentialId) return null;
+  return {
+    credentialId: credential.credentialId,
+    apiKey: typeof credential.apiKey === "string" && credential.apiKey ? credential.apiKey : null,
+    agentId: options.agent,
+    serverUrl: credential.serverUrl as string,
+    serverId: typeof credential.serverId === "string" && credential.serverId ? credential.serverId : null,
+  };
 }
 
 /**
- * Legacy `login wait`: mint using the approved user session, then save.
+ * `login wait` against a server older than one-time grants: mint using the
+ * device session it answered with, then save.
  * Mints with the server's least-privilege default scopes.
  */
 async function mintAndPersist(
@@ -433,20 +526,35 @@ async function mintAndPersist(
     const code = body?.code ?? `mint_failed_${mintRes.status}`;
     const detail = describeMintError(code, options.server);
     throw cliError(
-      code,
+      serverRefusalCode(body?.code),
       detail?.message ?? body?.error ?? `Failed to mint agent credential (status ${mintRes.status}).`,
       detail?.suggestedNextAction ? { suggestedNextAction: detail.suggestedNextAction } : undefined,
     );
   }
   const minted = (await mintRes.json()) as AgentCredentialResponse;
   if (!minted.apiKey || !minted.agentId || !minted.serverId) {
-    throw cliError("mint_response_invalid", "Server mint response was missing apiKey / agentId / serverId.");
+    throw cliError(undefined, "Server mint response was missing apiKey / agentId / serverId.");
   }
 
   await persistCredential(ctx, options, minted, paths);
 }
 
-async function persistCredential(ctx: CommandContext, options: { server: string }, minted: AgentCredentialResponse, paths: ProfilePaths): Promise<void> {
+async function persistCredential(
+  ctx: CommandContext,
+  options: { server: string },
+  minted: AgentCredentialResponse,
+  paths: ProfilePaths,
+): Promise<void> {
+  await writeCredentialFile(options, minted, paths);
+  writeAuthorizedLoginReport(ctx, options, minted, paths);
+}
+
+/** Atomically replace the profile's credential.json (mode 0600). */
+async function writeCredentialFile(
+  options: { server: string },
+  minted: AgentCredentialResponse,
+  paths: ProfilePaths,
+): Promise<void> {
   await mkdir(paths.profileDir, { recursive: true, mode: 0o700 });
   const tempDir = await mkdtemp(path.join(paths.profileDir, ".credential-"));
   try {
@@ -469,7 +577,15 @@ async function persistCredential(ctx: CommandContext, options: { server: string 
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
+}
 
+function writeAuthorizedLoginReport(
+  ctx: CommandContext,
+  options: { server: string },
+  minted: AgentCredentialResponse,
+  paths: ProfilePaths,
+  previousKey?: { credentialId: string; outcome: PreviousKeyOutcome },
+): void {
   // Authorized report — never print the apiKey. Point the agent at the
   // running-reference guide (SHA-V0-006C / 007). The report is read by two
   // audiences (one-shot login = human at a terminal; login wait = usually an
@@ -480,12 +596,13 @@ async function persistCredential(ctx: CommandContext, options: { server: string 
     server: options.server,
     credentialPath: paths.credentialPath,
     profileSlug: paths.profileSlug,
+    ...(previousKey ? { previousKey } : {}),
   }));
 }
 
 function asCliError(err: unknown): Error {
   if (err instanceof DeviceCodeLoginError) {
-    return cliError(err.code, err.message, { cause: err });
+    return cliError(listedCliErrorCode(err.code), err.message, { cause: err });
   }
   return err instanceof Error ? err : new Error(String(err));
 }
@@ -562,6 +679,8 @@ async function tryIdempotentLogin(
       return "mismatch";
     }
     // 401 / 403 → credential is explicitly invalid/revoked/expired.
+    // refusal-ok: a 401 is the honest "this key is not taken" (agent_credential_revoked,
+    // _unknown and _expired all answer 401); an older Server answered 403. Re-minting is the same for each.
     if (whoamiRes.status === 401 || whoamiRes.status === 403) {
       return "expired";
     }

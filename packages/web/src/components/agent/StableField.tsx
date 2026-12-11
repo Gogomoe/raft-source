@@ -16,7 +16,9 @@
  *
  * 2. **Leave the label to the library.** raft-ui's FieldLabel already draws the
  *    Raft Design System label (13/18 600 ink-2, sentence case); the page adds
- *    only the required marker, never its own type or colour.
+ *    no type or colour of its own. A required field's label carries no mark
+ *    (DS Forms: only optional fields are marked); `required` reaches the
+ *    control as `aria-required` instead.
  *
  * `FieldControl` adopts the control passed as `children` via `render`, so id,
  * `aria-describedby` and `aria-invalid` are wired by the library instead of by
@@ -32,13 +34,14 @@
  */
 import { Children, createContext, isValidElement, useContext, useId, useMemo } from "react";
 import type { ReactElement, ReactNode } from "react";
-import { Field, FieldControl, FieldLabel, LabelAsterisk, SelectTrigger } from "@botiverse/raft-ui";
+import { Field, FieldControl, FieldLabel, SelectTrigger } from "@botiverse/raft-ui";
+import { IntlContext } from "react-intl";
+import { enFallback } from "../../i18n/messages/enFallback";
 
 /**
- * required XOR optional, mirroring raft-ui's own `LabelMarker`. The shared
- * `FormField` types both as plain optional booleans and only *documents* that
- * they are mutually exclusive, so `<FormField required optional>` compiles and
- * renders both markers. Here it is a compile error, as it is in the library.
+ * required XOR optional, mirroring raft-ui's own `LabelMarker`: a field that
+ * is both is a compile error, as it is in the library. Only `optional` marks
+ * the label; `required` is said by the control (`aria-required`).
  */
 type LabelMarker =
   | { required?: boolean; optional?: never }
@@ -52,6 +55,9 @@ export type StableFieldProps = LabelMarker & {
   error?: ReactNode;
   /** Persistent right-aligned auxiliary text (e.g. a character counter). */
   counter?: ReactNode;
+  /** `false`: with nothing to say, the message row takes no space. For a field
+   *  that never has a message and no neighbour whose height it must match. */
+  reserveMessage?: boolean;
   /** Small control rendered beside the label (e.g. a rescan action). */
   labelAccessory?: ReactNode;
   /** Composite fields (a repeating list of rows, say) have no single
@@ -72,6 +78,10 @@ export type StableFieldProps = LabelMarker & {
    *  They must not go through `FieldControl`, which adopts exactly one
    *  interactive control. */
   belowControl?: ReactNode;
+  /** Nodes rendered after the message row, last in the field: a notice about
+   *  the chosen value (a runtime's sign-in notice) reads after the field's own
+   *  description, not between the control and it. */
+  belowDescription?: ReactNode;
   htmlFor?: string;
   className?: string;
   children: ReactNode;
@@ -90,7 +100,7 @@ export type StableFieldProps = LabelMarker & {
  * A context lets the trigger pick both up itself. `FieldSelectTrigger` below is
  * the one-line opt-in for a select-shaped field.
  */
-const FieldMessageContext = createContext<{ messageId: string; invalid: boolean } | null>(null);
+const FieldMessageContext = createContext<{ messageId: string; invalid: boolean; required: boolean } | null>(null);
 
 /**
  * `SelectTrigger` that wires itself to the enclosing StableField.
@@ -107,6 +117,7 @@ export function FieldSelectTrigger({ children, ...props }: React.ComponentProps<
     <SelectTrigger
       aria-describedby={ctx?.messageId}
       data-invalid={ctx?.invalid ? "true" : undefined}
+      aria-required={ctx?.required ? "true" : undefined}
       {...props}
     >
       {children}
@@ -115,8 +126,10 @@ export function FieldSelectTrigger({ children, ...props }: React.ComponentProps<
 }
 
 export default function StableField({
-  label, required, optional, hint, error, counter, labelAccessory, belowControl, adopt = true, layout = "stacked", htmlFor, className, children,
+  label, required, optional, hint, error, counter, reserveMessage = true, labelAccessory, belowControl, belowDescription, adopt = true, layout = "stacked", htmlFor, className, children,
 }: StableFieldProps) {
+  // The optional marker in the reader's language (raft-ui's own is English); no IntlProvider in some test seams, as FormField.
+  const optionalMarker = useContext(IntlContext)?.formatMessage({ id: "ui.formField.optional" }) ?? enFallback["ui.formField.optional"];
 
   // Exactly one interactive control per field, or fail closed. `Children.toArray`
   // drops JSX comments and conditional nulls, which is what previously made a
@@ -149,8 +162,8 @@ export default function StableField({
   /** Memoised so a keystroke in a sibling control does not re-render every select
    *  trigger under this field. */
   const fieldMessage = useMemo(
-    () => ({ messageId, invalid: Boolean(error) }),
-    [messageId, error],
+    () => ({ messageId, invalid: Boolean(error), required: Boolean(required) }),
+    [messageId, error, required],
   );
   // Only *interactive* children count as the control. Counting every element
   // meant a legitimate field — one control plus a non-interactive notice or
@@ -235,7 +248,7 @@ export default function StableField({
       <div className={layout === "row" ? "flex items-center justify-between gap-3" : "contents"}>
       {labelAccessory ? (
         <div className="flex items-center gap-2">
-          <FieldLabel {...(optional ? { optional } : {})} htmlFor={htmlFor}>{label}{required ? <LabelAsterisk className="ml-1" /> : null}</FieldLabel>
+          <FieldLabel {...(optional ? { optional: optionalMarker } : {})} htmlFor={htmlFor}>{label}</FieldLabel>
           {/* A label action (refresh, edit, random name) is a 32px raft-ui icon
               button (the DS has two icon sizes, 32 and 44) on the 18px DS label
               line (13/18). The negative margin (7px a side) keeps the row at
@@ -247,7 +260,7 @@ export default function StableField({
           </span>
         </div>
       ) : (
-        <FieldLabel {...(optional ? { optional } : {})} htmlFor={htmlFor}>{label}{required ? <LabelAsterisk className="ml-1" /> : null}</FieldLabel>
+        <FieldLabel {...(optional ? { optional: optionalMarker } : {})} htmlFor={htmlFor}>{label}</FieldLabel>
       )}
 
       {control ? (
@@ -280,6 +293,7 @@ export default function StableField({
             <FieldControl
               key="field-control"
               {...(error ? { "data-invalid": "true" } : {})}
+              {...(required ? { "aria-required": "true" } : {})}
               /* Always, not only when there is a message. The row is reserved
                  and always rendered, so this matches what FieldDescription did:
                  with nothing to say it resolves to empty text and announces
@@ -300,7 +314,14 @@ export default function StableField({
       {/* A plain element, deliberately not `FieldDescription` — see `messageId`
           above. `data-slot="field-description"` is kept so the slot still names
           what this row is for anything selecting on it. */}
-      <div id={messageId} data-slot="field-description" className="text-caption">
+      {/* With nothing to say, the reserved row gives way to a notice below it:
+          the notice holds the space instead, so an empty line does not sit
+          between the control and the notice. The id stays for aria. */}
+      <div
+        id={messageId}
+        data-slot="field-description"
+        className={`text-caption ${message || counter ? "" : reserveMessage ? "[&:has(+[data-slot=field-below-description]:not(:empty))]:hidden" : "hidden"}`}
+      >
         {/* One line reserved, not two. Per cindyz: reserve a single line and let
             the dialog grow when a message genuinely wraps, rather than paying two
             lines of empty space on every field to keep the height pinned. */}
@@ -318,6 +339,12 @@ export default function StableField({
           ) : null}
         </span>
       </div>
+      {/* `empty:hidden`: a notice that renders nothing leaves no box behind.
+          The bottom padding stands in for the reserved row it replaced, so the
+          next field keeps its distance. */}
+      {belowDescription !== undefined ? (
+        <div data-slot="field-below-description" className="pb-4 empty:hidden">{belowDescription}</div>
+      ) : null}
       </FieldMessageContext.Provider>
     </Field>
   );

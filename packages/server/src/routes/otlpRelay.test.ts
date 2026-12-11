@@ -19,6 +19,11 @@ function createResponse() {
   return { res, result };
 }
 
+/** Every request here is one the relay serves: falling through is a failure. */
+const noNext = () => {
+  throw new Error("the relay fell through");
+};
+
 function createRequest(options: { authorization?: string; contentType?: string; body?: Buffer }) {
   return {
     body: options.body ?? Buffer.from("{}"),
@@ -34,7 +39,7 @@ function createRequest(options: { authorization?: string; contentType?: string; 
 test("otlp relay requires exact authorization header", async () => {
   const { res, result } = createResponse();
 
-  await otlpRelayHandler(createRequest({ authorization: "Bearer wrong" }) as any, res as any, {
+  await otlpRelayHandler(createRequest({ authorization: "Bearer wrong" }) as any, res as any, noNext, {
     authorization: "Bearer expected",
     targetUrl: "https://telescope.test",
   });
@@ -55,6 +60,7 @@ test("otlp relay forwards raw body to configured telescope endpoint", async () =
       body: rawBody,
     }) as any,
     res as any,
+    noNext,
     {
       authorization: "Bearer expected",
       targetUrl: "https://telescope.test",
@@ -72,6 +78,32 @@ test("otlp relay forwards raw body to configured telescope endpoint", async () =
   assert.equal(Buffer.from(calls[0].init.body as Uint8Array).toString("utf8"), rawBody.toString("utf8"));
 });
 
+test("RAFT_PRIVACY_MODE: the relay forwards nothing, even when fully configured", async () => {
+  const { res, result } = createResponse();
+  let calls = 0;
+  let fellThrough = 0;
+
+  await otlpRelayHandler(
+    createRequest({ authorization: "Bearer expected", contentType: "application/json" }) as any,
+    res as any,
+    () => { fellThrough += 1; },
+    {
+      authorization: "Bearer expected",
+      targetUrl: "https://telescope.test",
+      privacyMode: true,
+      fetch: async () => {
+        calls += 1;
+        return new Response("", { status: 200 });
+      },
+    },
+  );
+
+  // The relay isn't there: the request goes on (next()) and is answered as a path no route takes.
+  assert.equal(fellThrough, 1);
+  assert.equal(result.body, undefined, "the relay writes nothing");
+  assert.equal(calls, 0);
+});
+
 test("otlp relay rejects oversized bodies before forwarding", async () => {
   const { res, result } = createResponse();
   let fetchCalled = false;
@@ -82,6 +114,7 @@ test("otlp relay rejects oversized bodies before forwarding", async () => {
       body: Buffer.alloc(6),
     }) as any,
     res as any,
+    noNext,
     {
       authorization: "Bearer expected",
       targetUrl: "https://telescope.test",
@@ -100,7 +133,7 @@ test("otlp relay rejects oversized bodies before forwarding", async () => {
 test("otlp relay maps upstream failure without leaking response body", async () => {
   const { res, result } = createResponse();
 
-  await otlpRelayHandler(createRequest({ authorization: "Bearer expected" }) as any, res as any, {
+  await otlpRelayHandler(createRequest({ authorization: "Bearer expected" }) as any, res as any, noNext, {
     authorization: "Bearer expected",
     targetUrl: "https://telescope.test",
     fetch: async () => new Response("raw upstream error text", { status: 503 }),

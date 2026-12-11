@@ -1,4 +1,16 @@
-import { traceFamilyRegistration } from "./traceFamilyRegistry";
+import type { TRACE_FAMILY_REGISTRY } from "./traceFamilyRegistry";
+
+// Compile-time guard (zero runtime import of the registry runbook table):
+// slock.state.transition must stay present in TRACE_FAMILY_REGISTRY as bisect tier to carry entityId.
+type AssertBisectEntry<E> = [E] extends [never]
+  ? "family missing from TRACE_FAMILY_REGISTRY"
+  : E extends { readonly privacyTier: "bisect" }
+    ? "ok"
+    : "family privacyTier is not bisect";
+type AssertOk<T extends "ok"> = T;
+type _StateTransitionPrivacyTierGuard = AssertOk<
+  AssertBisectEntry<Extract<(typeof TRACE_FAMILY_REGISTRY)[number], { readonly family: "slock.state.transition" }>>
+>;
 
 export const STATE_TRANSITION_DOMAINS = [
   "inbox",
@@ -9,6 +21,8 @@ export const STATE_TRANSITION_DOMAINS = [
   "task",
   "messages",
   "notification_prefs",
+  // The web's socket reconnects and live-session recoveries (trigger, tab.visibility).
+  "live_session",
 ] as const;
 
 export type StateTransitionDomain = (typeof STATE_TRANSITION_DOMAINS)[number];
@@ -81,11 +95,6 @@ export interface StateTransitionTraceInput {
 }
 
 export function buildStateTransitionTraceAttrs(input: StateTransitionTraceInput): StateTransitionTraceAttrs {
-  const registration = traceFamilyRegistration("slock.state.transition");
-  if (registration.privacyTier !== "bisect") {
-    throw new Error("slock.state.transition must remain registered as bisect tier to carry entityId");
-  }
-
   const touched = Math.max(0, input.touched ?? 0);
   const outcome = input.outcome ?? (touched > 0 ? "applied" : "noop");
   return dropUndefined({

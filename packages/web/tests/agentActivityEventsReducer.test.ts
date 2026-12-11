@@ -1119,3 +1119,100 @@ function shuffledEvents(events: AgentActivityEvent[]): fc.Arbitrary<AgentActivit
   return fc.shuffledSubarray(indexes, { minLength: indexes.length, maxLength: indexes.length })
     .map((order) => order.map((index) => events[index]!));
 }
+
+test("#proj-runtime:#43: a full-window reload over a full live log keeps the newest window, each fact once", () => {
+  const live: AgentActivityEvent[] = [];
+  for (let i = 0; i < MAX_TRAJECTORY_ENTRIES; i += 1) {
+    live.push({
+      kind: "patch:trajectory-append",
+      agentId: "agent-1",
+      entries: [{ kind: "status", activity: "working", detail: `step ${i}` }],
+      timestamp: 10_000 + i,
+      serverSeq: i + 1,
+      joinKeys: { launchId: "launch-1", clientSeq: i + 1 },
+    });
+  }
+  // The reload brings more than the window, overlapping the live half: the
+  // durable twins of live entries carry no socket identity.
+  const reloaded = [];
+  for (let i = -200; i < MAX_TRAJECTORY_ENTRIES + 100; i += 1) {
+    reloaded.push({ timestamp: 10_000 + i, entry: { kind: "status", activity: "working", detail: `step ${i}` } as TrajectoryEntry });
+  }
+  const before = fold(live);
+  // Every entry key is one JSON.stringify: count them over the reload's merge only.
+  const stringify = vi.spyOn(JSON, "stringify");
+  const state = fold([{ kind: "hydrate:trajectory-log", agentId: "agent-1", entries: reloaded }], before);
+  const keyed = stringify.mock.calls.length;
+  stringify.mockRestore();
+  const log = state.trajectoryLogs["agent-1"]!;
+  assert.equal(log.length, MAX_TRAJECTORY_ENTRIES);
+  const details = log.map((item) => (item.entry as { detail: string }).detail);
+  assert.equal(new Set(details).size, details.length, "a live entry and its durable twin are one");
+  assert.equal(details.at(-1), `step ${MAX_TRAJECTORY_ENTRIES + 99}`);
+  assert.equal(details[0], `step 100`);
+  // Linear merge: a few keys per entry, whatever the runner's speed. The
+  // quadratic merge keyed every incoming entry against every live one
+  // (about 800 x 500 x 2 here); a wall-clock bound failed on busy runners.
+  assert.ok(keyed < 10 * (live.length + reloaded.length), `merge keyed ${keyed} entries for ${live.length + reloaded.length}`);
+});
+
+test("#oar-raft:#18: a sub-agent's own tool call says nothing about the main turn: no conflict with its idle frame", () => {
+  const initial = fold([socketEvent(12, "online", "Idle", 100, "idle")]);
+  const domain = createAgentActivityDomain({ initialState: initial });
+  const step: TrajectoryEntry = { kind: "tool_start", toolName: "bash", toolInput: "ls", callId: "c-1", subagent: { taskId: "child-1" } };
+
+  const transition = domain.store.dispatch({ kind: "patch:trajectory-append", agentId: "agent-1", entries: [step], serverSeq: 12, timestamp: 101 });
+
+  assert.notEqual(transition.outcome, "producer_seq_conflict");
+  assert.equal(transition.reconcileSuggested, false);
+  assert.equal(domain.store.getState().agentActivities["agent-1"]?.activity, "online");
+  // The main turn's own tool call still reads as working.
+  const main = createAgentActivityDomain({ initialState: initial }).store
+    .dispatch({ kind: "patch:trajectory-append", agentId: "agent-1", entries: [{ ...step, subagent: undefined }], serverSeq: 12, timestamp: 101 });
+  assert.equal(main.outcome, "producer_seq_conflict");
+});
+
+test("live serviceTier carrier is stored on AgentActivityState and a tier change counts as a state change", () => {
+  const domain = createAgentActivityDomain({ initialState: emptyState() });
+  const first = domain.store.dispatch({
+    kind: "patch:socket-activity",
+    agentId: "agent-1",
+    activity: "working",
+    activityKind: "working",
+    activityDetail: "Starting…",
+    detailKind: "starting",
+    serverSeq: 1,
+    timestamp: 100,
+    serviceTier: "priority",
+  });
+  assert.equal(first.outcome, "applied");
+  assert.equal(domain.store.getState().agentActivities["agent-1"]?.serviceTier, "priority");
+
+  const second = domain.store.dispatch({
+    kind: "patch:socket-activity",
+    agentId: "agent-1",
+    activity: "working",
+    activityKind: "working",
+    activityDetail: "Starting…",
+    detailKind: "starting",
+    serverSeq: 2,
+    timestamp: 200,
+    serviceTier: "default",
+  });
+  assert.equal(second.outcome, "applied");
+  assert.equal(second.currentTouched, 1, "serviceTier downgrade updates current state even when activity/detail stay the same");
+  assert.equal(domain.store.getState().agentActivities["agent-1"]?.serviceTier, "default");
+
+  const offline = domain.store.dispatch({
+    kind: "patch:socket-activity",
+    agentId: "agent-1",
+    activity: "offline",
+    activityKind: "offline",
+    activityDetail: "",
+    detailKind: "other",
+    serverSeq: 3,
+    timestamp: 300,
+  });
+  assert.equal(offline.outcome, "applied");
+  assert.equal(domain.store.getState().agentActivities["agent-1"]?.serviceTier, undefined);
+});

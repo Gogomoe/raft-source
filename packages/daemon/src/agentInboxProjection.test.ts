@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fc from "fast-check";
-import { ATTENTION_HINT_COPY_VERSION, ATTENTION_HINT_SCHEMA } from "@botiverse/raft-shared";
+import { ATTENTION_HINT_COPY_VERSION, ATTENTION_HINT_SCHEMA, thirdPartyEventInboxItemTarget } from "@botiverse/raft-shared";
 
 import {
   AGENT_INBOX_TARGET_ROW_KEYS,
@@ -176,7 +176,7 @@ test("agent inbox projection groups pending messages by target without content",
   ] as any));
 
   assert.equal(rows.length, 2);
-  assert.deepEqual(Object.keys(rows[0]).sort(), [...AGENT_INBOX_TARGET_ROW_KEYS].filter((key) => key !== "attentionHint" && key !== "suppressedCount").sort());
+  assert.deepEqual(Object.keys(rows[0]).sort(), [...AGENT_INBOX_TARGET_ROW_KEYS].filter((key) => key !== "attentionHint" && key !== "suppressedCount" && key !== "waitingSince" && key !== "latestExternalSender").sort());
   assert.equal(rows[0].target, "#proj-aiax:12345678");
   assert.equal(rows[0].pendingCount, 2);
   assert.equal(rows[0].firstPendingMsgId, "aaaaaaaa-0000-4000-8000-000000000000");
@@ -293,7 +293,7 @@ test("agent inbox projection renders explicit structured M2 attention hint", () 
   assert.equal(rows[0]?.attentionHint?.trigger, "M2");
   assert.equal(rows[0]?.attentionHint?.scope, "#proj-runtime");
   assert.equal(rows[0]?.attentionHint?.thresholds.K, 12);
-  assert.deepEqual(Object.keys(rows[0] ?? {}).sort(), [...AGENT_INBOX_TARGET_ROW_KEYS].filter((key) => key !== "suppressedCount").sort());
+  assert.deepEqual(Object.keys(rows[0] ?? {}).sort(), [...AGENT_INBOX_TARGET_ROW_KEYS].filter((key) => key !== "suppressedCount" && key !== "waitingSince" && key !== "latestExternalSender").sort());
   const delta = formatAgentInboxDelta(rows, { totalPendingMessages: 12 });
   assert.match(delta, /attention_hint=/);
   assert.match(delta, /"schema":"attention-dependency-hint\.v1"/);
@@ -470,4 +470,95 @@ for (const [label, bad] of [["Infinity", Infinity], ["fraction", 1.5], ["negativ
 test("#143 count domain control: a valid positive integer still passes", () => {
   const rows = projectAgentInboxSnapshot([], new Map([["#ok", 2]]));
   assert.equal(rows[0]?.suppressedCount, 2);
+});
+
+test("RFC 081: an event's inbox_item_target buckets it under its app item only when the caller opts in", () => {
+  const event = (seq: number, inbox_item_target?: string): AgentInboxProjectionMessage => ({
+    message_id: `${String(seq).padStart(8, "0")}-0000-4000-8000-000000000000`,
+    seq,
+    channel_type: "dm",
+    channel_name: "third-party-agent-events:agent-123",
+    sender_type: "third_party_app",
+    sender_name: "stamp-bot",
+    third_party_event: { id: `e-${seq}`, kind: "notification", client_id: "stamp", client_name: "Stamp", ...(inbox_item_target ? { inbox_item_target } : {}) },
+  });
+  const messages = [event(1, "app:stamp/pr-1"), event(2, "app:stamp/pr-1"), event(3, "app:stamp"), event(4)];
+
+  // Default (the server's External Agent push, and the daemon with inbox items off): one grouped row.
+  const grouped = projectAgentInboxSnapshot(messages);
+  assert.deepEqual(grouped.map((row) => [row.target, row.pendingCount]), [["dm:@third-party-agent-events:agent-123", 4]]);
+  assert.deepEqual(projectAgentInboxSnapshot(messages, undefined, {}), grouped);
+
+  const items = projectAgentInboxSnapshot(messages, undefined, { appInboxItemTargets: true });
+  assert.deepEqual(items.map((row) => [row.target, row.pendingCount]), [
+    ["dm:@third-party-agent-events:agent-123", 1],
+    ["app:stamp", 1],
+    ["app:stamp/pr-1", 2],
+  ]);
+});
+
+test("#wg-ax:#24: an app item's count is the Server's inbox_item_unread, never below what was pushed, only with inbox items", () => {
+  const event = (seq: number, target: string, unread?: unknown): AgentInboxProjectionMessage => ({
+    message_id: `${String(seq).padStart(8, "0")}-0000-4000-8000-000000000000`,
+    seq,
+    channel_type: "dm",
+    channel_name: "third-party-agent-events:agent-123",
+    sender_type: "third_party_app",
+    sender_name: "stamp-bot",
+    third_party_event: { id: `e-${seq}`, kind: "notification", client_id: "stamp", client_name: "Stamp", inbox_item_target: target, ...(unread === undefined ? {} : { inbox_item_unread: unread as number }) },
+  });
+  // One pushed event on an item that holds 4 (3 joined it without a wake): the row says 4.
+  const merged = projectAgentInboxSnapshot([event(1, "app:stamp/pr-1", 4)], undefined, { appInboxItemTargets: true });
+  assert.deepEqual(merged.map((row) => [row.target, row.pendingCount]), [["app:stamp/pr-1", 4]]);
+  // Never below what is here; the largest of the pushed ones counts.
+  const two = projectAgentInboxSnapshot([event(1, "app:stamp/pr-1", 1), event(2, "app:stamp/pr-1", 3)], undefined, { appInboxItemTargets: true });
+  assert.equal(two[0]!.pendingCount, 3);
+  const stale = projectAgentInboxSnapshot([event(1, "app:stamp/pr-1", 1), event(2, "app:stamp/pr-1")], undefined, { appInboxItemTargets: true });
+  assert.equal(stale[0]!.pendingCount, 2);
+  // Not believed when it is not a positive integer in range.
+  for (const bad of [0, -2, 2.5, "9", Number.NaN, 10_000_000]) {
+    assert.equal(projectAgentInboxSnapshot([event(1, "app:stamp/pr-1", bad)], undefined, { appInboxItemTargets: true })[0]!.pendingCount, 1, String(bad));
+  }
+  // Inbox items off: the grouped row counts what is here.
+  assert.equal(projectAgentInboxSnapshot([event(1, "app:stamp/pr-1", 4)])[0]!.pendingCount, 1);
+});
+
+test("RFC 081: thirdPartyEventInboxItemTarget accepts only a well-formed app: target", () => {
+  const read = (value: unknown) => thirdPartyEventInboxItemTarget({ third_party_event: { inbox_item_target: value as string } });
+  assert.deepEqual(read("app:stamp/pr-1"), { target: "app:stamp/pr-1", objectRef: "pr-1" });
+  assert.deepEqual(read("app:stamp/a/b"), { target: "app:stamp/a/b", objectRef: "a/b" });
+  assert.deepEqual(read("app:stamp"), { target: "app:stamp" });
+  assert.equal(thirdPartyEventInboxItemTarget({}), null);
+  assert.equal(thirdPartyEventInboxItemTarget({ third_party_event: null }), null);
+  for (const bad of [
+    undefined, null, 7, {}, "", "app:", "app:/x", "app:stamp/", "stamp", "#general", " app:stamp", "app:stamp ",
+    "app:st amp", "app:stamp/a\tb", "app:stamp/a\nb", "app:stamp/a\u0000b", "app:stamp/a‮b", "app:stamp/a​b",
+    "app:stamp/a\"b", "app:stamp/a\\b", "app:stamp/a`b", "app:stamp/$x", `app:${"k".repeat(509)}`,
+  ]) {
+    assert.equal(read(bad), null, JSON.stringify(bad));
+  }
+  assert.notEqual(read(`app:${"k".repeat(508)}`), null);
+});
+
+test("a person waiting: the oldest held message from a person in a DM or @mentioning the agent; never an agent's", () => {
+  const base = { channel_id: "c-1", channel_name: "general", channel_type: "channel", sender_type: "human", sender_name: "artea" };
+  const rows = projectAgentInboxSnapshot([
+    // #general: an agent's mention, then a person's message that is no mention, then a person's mention.
+    { ...base, seq: 1, message_id: "m-1", sender_type: "agent", sender_name: "builder", mentioned: true, personal_mention: true, timestamp: "2026-11-23T10:00:00.000Z" },
+    { ...base, seq: 2, message_id: "m-2", timestamp: "2026-11-23T10:30:00.000Z" },
+    // A task assignment by a person: `mentioned` without `personal_mention` is no wait.
+    { ...base, seq: 3, message_id: "m-3", mentioned: true, timestamp: "2026-11-23T11:00:00.000Z" },
+    { ...base, seq: 4, message_id: "m-4", mentioned: true, personal_mention: true, timestamp: "2026-11-23T11:44:00.000Z" },
+    { ...base, seq: 5, message_id: "m-5", mentioned: true, personal_mention: true, timestamp: "2026-11-23T11:50:00.000Z" },
+    // A person's DM thread reply.
+    { channel_id: "t-1", channel_name: "thread-aaaabbbb", channel_type: "thread", parent_channel_name: "amida", parent_channel_type: "dm", sender_type: "human", sender_name: "amida", seq: 6, message_id: "m-5b", timestamp: "2026-11-23T10:48:00.000Z" },
+    // An agent's DM.
+    { channel_id: "d-1", channel_name: "builder", channel_type: "dm", sender_type: "agent", sender_name: "builder", seq: 7, message_id: "m-6", timestamp: "2026-11-23T09:00:00.000Z" },
+  ] as any);
+  const waiting = Object.fromEntries(rows.map((row) => [row.target, row.waitingSince ?? null]));
+  assert.deepEqual(waiting, {
+    "#general": "2026-11-23T11:44:00.000Z",
+    "dm:@amida:aaaabbbb": "2026-11-23T10:48:00.000Z",
+    "dm:@builder": null,
+  });
 });

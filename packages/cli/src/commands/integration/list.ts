@@ -34,7 +34,7 @@ export function integrationListJsonResponse(
 export const integrationListCommand = defineCommand(
   {
     name: "list",
-    description: "List the scoped Raft Agent Login service and active-login inventory",
+    description: "List the scoped Raft App inventory: Agent Login services, active logins, and MCP Apps",
     options: [{ flags: "--json", description: "Emit machine-readable JSON" }],
   },
   async (ctx, opts: ListOptions) => {
@@ -43,7 +43,7 @@ export const integrationListCommand = defineCommand(
     const client = ctx.createApiClient(agentContext);
     const res = await createAgentApiSurfaceClient(client).integrations.list();
     if (!res.ok || !res.data) {
-      throw apiFailureError(res, "INTEGRATION_LIST_FAILED");
+      throw apiFailureError(res, undefined);
     }
 
     if (opts.json) {

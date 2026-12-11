@@ -40,6 +40,9 @@ function makeStore(refresh: () => Promise<MachineReplicaRefreshResult>): Replica
     compareAndSetWakeCrashLoopState: async () => true,
     setAgentRuntimeError: async () => {},
     getAgentRuntimeError: async () => null,
+    setAgentContextViewAvailability: async () => {},
+    getAgentContextViewAvailability: async () => null,
+    clearAgentContextViewAvailability: async () => {},
     setMachineMeta: async () => {},
     getMachineMeta: async () => null,
     clearMachineMeta: async () => {},
@@ -486,39 +489,6 @@ test("task #374: the lease holder publishes its daemon identity after a successf
   await orchestrator.shutdown();
 });
 
-test("task #374: an old daemon that sends no instance id in `ready` still publishes its version and hostname hash as lease holder", async ({ db: _db }) => {
-  const { serverId, machineId } = await seedMachine("publish-old");
-  const { state, clock } = controlledClock();
-  const published: Array<[string, unknown]> = [];
-  const store = {
-    ...makeStore(async () => "refreshed"),
-    setMachineReplicaInstance: async (machine: string, instance: unknown) => { published.push([machine, instance]); },
-  } as ReplicaStateStore;
-  const orchestrator = new AgentOrchestrator(store, clock as never, new BasicTracer({ sink: new MemoryTraceSink() }));
-  const ws = fakeWs();
-  await orchestrator.registerMachine(machineId, serverId, ws as never);
-  // computer-v1.0.4..1.0.2x: `ready` carries the hostname but no daemonInstanceId.
-  await orchestrator.handleMachineMessage(machineId, {
-    type: "ready",
-    runtimes: [],
-    runningAgents: [],
-    hostname: "Old-Box",
-    daemonVersion: "1.0.17",
-  } as never, ws as never);
-  await settle();
-  state.now = 1_000_000 + 30_000;
-  await orchestrator.handleMachineMessage(machineId, { type: "pong" } as never, ws as never);
-  await settle();
-  assert.ok(published.length >= 1, "an old holder publishes too");
-  assert.deepEqual(published[0], [machineId, {
-    generation: "generation-1",
-    daemonInstanceId: null,
-    daemonVersion: "1.0.17",
-    reportedHostnameHash: reportedHostnameHash("old-box"),
-  }]);
-  await orchestrator.shutdown();
-});
-
 test("task #374: a duplicate report names both daemons and whether they are the same instance", async ({ db: _db }) => {
   async function report(
     label: string,
@@ -616,12 +586,36 @@ test("task #374: `ready` records the daemon identity and a hash of its reported 
     runningAgents: [],
     hostname: "Tenant-Laptop",
     daemonInstanceId: "inst-ready",
-    daemonVersion: "1.0.45",
+    daemonVersion: "1.0.53",
+    computerVersion: "1.0.53",
   } as never, ws as never);
   await settle();
   const conn = (orchestrator as unknown as { machineConnections: Map<string, { daemonInstanceId: string | null; reportedHostnameHash?: string | null }> }).machineConnections.get(machineId)!;
   assert.equal(conn.daemonInstanceId, "inst-ready");
   assert.equal(conn.reportedHostnameHash, reportedHostnameHash("tenant-laptop"));
   assert.match(conn.reportedHostnameHash ?? "", /^[0-9a-f]{12}$/);
+  await orchestrator.shutdown();
+});
+
+test("a committed replica registration names the machine and server, so a rollout readout can join it with the daemon's disconnect", async ({ db: _db }) => {
+  const [user] = await getDb()
+    .insert(users)
+    .values({ email: "register-committed@slock.test", name: "register-committed", passwordHash: "hash", emailVerified: true })
+    .returning();
+  const server = await createServer("Register committed", "register-committed", user!.id);
+  const { machine } = await registerMachine(server.id, user!.id, "register-committed-machine");
+  const sink = new MemoryTraceSink();
+  const orchestrator = new AgentOrchestrator(makeStore(async () => "refreshed" as MachineReplicaRefreshResult), undefined, new BasicTracer({ sink }));
+  const ws = { readyState: 1, OPEN: 1, send: () => {}, close() { this.readyState = 3; }, terminate() { this.readyState = 3; } };
+  await orchestrator.registerMachine(machine.id, server.id, ws as never);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const events = [
+    ...sink.getAllLogEvents(),
+    ...sink.getAllSpans().flatMap((span) => span.events),
+  ].filter((event) => event.name === "machine.replica.register_committed");
+  assert.equal(events.length, 1);
+  assert.equal(events[0]!.attrs?.machine_id, machine.id);
+  assert.equal(events[0]!.attrs?.server_id, server.id);
   await orchestrator.shutdown();
 });

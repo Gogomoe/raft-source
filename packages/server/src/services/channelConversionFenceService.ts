@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { RefusalError } from "../lib/refusal";
+import { isOnlineMovePhase } from "./channelConversionReadScope";
 import { and, eq, sql } from "drizzle-orm";
 import { getDb, isDatabaseInitialized, type DatabaseExecutor, type DatabaseTransaction } from "../db/index";
 import {
@@ -12,8 +14,10 @@ import {
 } from "../db/schema";
 import {
   lockServerResourceInTransaction,
+  probeServerResourceLockFree,
   setBeforeServerResourceLockQueryForTest,
   setServerResourceLockProbeForTest,
+  tryLockServerResourceInTransaction,
   withServerResourceLock,
 } from "./planService";
 
@@ -103,16 +107,35 @@ export const CHANNEL_CONVERSION_LOCK_NAMESPACE = 136;
  */
 export const ACTION_CARD_SOURCE_LOCK_NAMESPACE = 138;
 
-export class ChannelConversionInProgressError extends Error {
+/**
+ * A write to a channel under a conversion fence. A RefusalError, so a route
+ * that only ends in sendJsonServerError still answers this 409 rather than a
+ * 500 (slock issue 15637 item 4: agent sends during the freeze were 500s).
+ * Routes that catch it by name keep adding `conversionEpoch`.
+ */
+export class ChannelConversionInProgressError extends RefusalError {
   readonly code = "channel_conversion_in_progress" as const;
-  readonly status = 409 as const;
+  declare readonly status: 409;
 
   constructor(
     public readonly sourceChannelId: string,
     public readonly conversionEpoch: string,
   ) {
-    super("Channel conversion is in progress; this write must be retried after conversion completes.");
+    super(409, { code: "channel_conversion_in_progress", error: "This channel is being converted. Try again when the conversion has finished." });
     this.name = "ChannelConversionInProgressError";
+  }
+}
+
+/**
+ * The writer gate of a gated online switch (onlineDrainGateHolds) refused
+ * this write: the same 409 as any conversion in progress, typed apart so
+ * withChannelWriterFence can wait it out (CHANNEL_WRITER_GATE_RETRY_MS) instead
+ * of answering it at once.
+ */
+export class ChannelConversionDrainGateError extends ChannelConversionInProgressError {
+  constructor(sourceChannelId: string, conversionEpoch: string) {
+    super(sourceChannelId, conversionEpoch);
+    this.name = "ChannelConversionDrainGateError";
   }
 }
 
@@ -160,7 +183,7 @@ export async function resolveChannelConversionLockTarget(
   }
   const result = await executor.execute(sql`
     WITH input_channel AS (
-      SELECT id, server_id, type, parent_message_id
+      SELECT id, server_id, type, parent_message_id, parent_channel_id
         FROM channels
        WHERE id = ${channelId}
          AND deleted_at IS NULL
@@ -184,6 +207,14 @@ export async function resolveChannelConversionLockTarget(
         JOIN ${messages} parent_message
           ON parent_message.id = canonical_thread.parent_message_id
        WHERE input_channel.type = 'thread'
+    ), task_conversation_scope AS (
+      -- Task v2: a task conversation (canonical or a joint local projection)
+      -- names its parent channel on the row; it is fenced with that channel,
+      -- as a thread is with its parent message's channel.
+      SELECT input_channel.parent_channel_id AS channel_id
+        FROM input_channel
+       WHERE input_channel.type = 'task'
+         AND input_channel.parent_channel_id IS NOT NULL
     ), active_job AS (
       SELECT job.server_id, job.source_channel_id
         FROM channel_conversion_jobs job
@@ -195,6 +226,8 @@ export async function resolveChannelConversionLockTarget(
            OR job.canonical_channel_id IN (SELECT channel_id FROM parent_scope)
            OR job.source_channel_id IN (SELECT channel_id FROM thread_projection_scope)
            OR job.canonical_channel_id IN (SELECT channel_id FROM thread_projection_scope)
+           OR job.source_channel_id IN (SELECT channel_id FROM task_conversation_scope)
+           OR job.canonical_channel_id IN (SELECT channel_id FROM task_conversation_scope)
          )
        ORDER BY job.created_at DESC
        LIMIT 1
@@ -204,6 +237,7 @@ export async function resolveChannelConversionLockTarget(
       COALESCE(
         active_job.source_channel_id,
         (SELECT channel_id FROM parent_scope LIMIT 1),
+        (SELECT channel_id FROM task_conversation_scope LIMIT 1),
         input_channel.id
       )::text AS "sourceChannelId"
       FROM input_channel
@@ -238,7 +272,57 @@ export async function getActiveChannelConversionFence(
   return fence ?? null;
 }
 
-/** Throws the typed writer-fence error when a source is actively converting. */
+/**
+ * Throws the typed writer-fence error when a source is actively converting.
+ * Every writer fence (withChannelWriterFence, assertChannelWritableInTransaction,
+ * the upload drain, assertChannelConversionSourceFence) asks this. One active
+ * job admits writers: an online move (phase `online_move`,
+ * channel_conversion_online_move_v1), which holds no fence row by design,
+ * and the cleanup after its switch (`online_switched`).
+ * Writers still take the shared conversion lock, so they wait for the
+ * start, a cancel or the switch, which take it exclusively.
+ */
+/**
+ * Whether a channel's active conversion job, as stored, refuses its writers:
+ * pending, running or failed (not one whose failure restored the source),
+ * except an online move (channel_conversion_online_move_v1) that has not
+ * failed and the cleanup after its switch in any status (the channel is joint
+ * already). The one rule: assertChannelConversionWritable applies it, and
+ * the job view clients get carries it (conversionJobView's blocksSending).
+ */
+export function conversionJobRefusesWriters(job: { status: string; phase: string; progress: unknown }): boolean {
+  if (job.status !== "pending" && job.status !== "running" && job.status !== "failed") return false;
+  const progress = job.progress;
+  if (progress && typeof progress === "object" && !Array.isArray(progress)
+    && (progress as Record<string, unknown>).rollbackState === "restored") return false;
+  if (isOnlineMovePhase(job.phase) && job.status !== "failed") return false;
+  // After an online move's switch the channel is joint: its cleanup (even one
+  // that failed and waits for Retry) never refuses writers.
+  if (job.phase === "online_switched") return false;
+  return true;
+}
+
+/**
+ * Whether a job's writer gate holds (channel_conversion_online_gated_switch_v1,
+ * finishOnlineMoveSwitch): set, the job running in online_moved, and set on
+ * this mover finish (progress.onlineMover.finishedAt). Any phase change voids
+ * it (a job sent back to the mover finishes again with a new finishedAt), so a
+ * gate key left behind never refuses writers again. Not part of
+ * conversionJobRefusesWriters: the gate lasts a verify and a switch (well
+ * under CHANNEL_WRITER_GATE_RETRY_MS at the online cap), so clients are not
+ * told sending is blocked; withChannelWriterFence waits it out.
+ */
+export function onlineDrainGateHolds(job: { status: string; phase: string; progress: unknown }): boolean {
+  if (job.status !== "running" || job.phase !== "online_moved") return false;
+  const progress = job.progress;
+  if (!progress || typeof progress !== "object" || Array.isArray(progress)) return false;
+  const gate = (progress as Record<string, unknown>).onlineDrainGate;
+  if (!gate || typeof gate !== "object" || typeof (gate as Record<string, unknown>).epoch !== "string") return false;
+  const mover = (progress as Record<string, unknown>).onlineMover;
+  const finishedAt = mover && typeof mover === "object" ? (mover as Record<string, unknown>).finishedAt : undefined;
+  return ((gate as Record<string, unknown>).moverFinishedAt ?? null) === (typeof finishedAt === "string" ? finishedAt : null);
+}
+
 export async function assertChannelConversionWritable(
   sourceChannelId: string,
   executor: DatabaseExecutor = getDb(),
@@ -246,17 +330,15 @@ export async function assertChannelConversionWritable(
   const fence = await getActiveChannelConversionFence(executor, sourceChannelId);
   if (fence) throw new ChannelConversionInProgressError(sourceChannelId, fence.conversionEpoch);
   const [activeJob] = await executor
-    .select({ conversionEpoch: channelConversionJobs.conversionEpoch, progress: channelConversionJobs.progress })
+    .select({ conversionEpoch: channelConversionJobs.conversionEpoch, progress: channelConversionJobs.progress, status: channelConversionJobs.status, phase: channelConversionJobs.phase })
     .from(channelConversionJobs)
     .where(and(
       eq(channelConversionJobs.sourceChannelId, sourceChannelId),
       sql`${channelConversionJobs.status} IN ('pending', 'running', 'failed')`,
     ))
     .limit(1);
-  const progress = activeJob?.progress;
-  const rolledBack = progress && typeof progress === "object" && !Array.isArray(progress)
-    && (progress as Record<string, unknown>).rollbackState === "restored";
-  if (activeJob && !rolledBack) throw new ChannelConversionInProgressError(sourceChannelId, activeJob.conversionEpoch);
+  if (activeJob && conversionJobRefusesWriters(activeJob)) throw new ChannelConversionInProgressError(sourceChannelId, activeJob.conversionEpoch);
+  if (activeJob && onlineDrainGateHolds(activeJob)) throw new ChannelConversionDrainGateError(sourceChannelId, activeJob.conversionEpoch);
 }
 
 /**
@@ -274,6 +356,97 @@ export async function withChannelConversionResourceLock<T>(
     return fn(transaction);
   }
   return withServerResourceLock(serverId, CHANNEL_CONVERSION_LOCK_NAMESPACE, sourceChannelId, fn);
+}
+
+/**
+ * The conversion worker's form of the lock: the same exclusive key, without
+ * waiting. Not acquired (another replica's phase, or a start, retry or cancel,
+ * holds it): `{ acquired: false }`, and `fn` does not run. Every replica runs
+ * the worker on the same jobs; a blocking lock here parked one pooled
+ * connection per replica behind a phase for its whole length (1.23.0).
+ */
+export async function withChannelConversionResourceTryLock<T>(
+  serverId: string,
+  sourceChannelId: string,
+  fn: (tx: DatabaseTransaction) => Promise<T>,
+  transaction?: DatabaseTransaction,
+): Promise<{ acquired: true; value: T } | { acquired: false }> {
+  const run = async (tx: DatabaseTransaction): Promise<{ acquired: true; value: T } | { acquired: false }> => {
+    if (!await tryLockServerResourceInTransaction(tx, serverId, CHANNEL_CONVERSION_LOCK_NAMESPACE, sourceChannelId)) {
+      return { acquired: false };
+    }
+    return { acquired: true, value: await fn(tx) };
+  };
+  return transaction ? run(transaction) : getDb().transaction(run);
+}
+
+/**
+ * The conversion worker's check before it opens a phase's transaction: is the
+ * conversion lock free right now? Held (a phase is running elsewhere): the
+ * pass is busy without reading the channel's people, locking their users rows
+ * or opening a transaction. Free: the phase goes on as before (users rows,
+ * then withChannelConversionResourceTryLock, which decides). Holds nothing.
+ */
+export function probeChannelConversionResourceLockFree(serverId: string, sourceChannelId: string): Promise<boolean> {
+  return probeServerResourceLockFree(serverId, CHANNEL_CONVERSION_LOCK_NAMESPACE, sourceChannelId);
+}
+
+/**
+ * How long a request (start, retry, cancel, a connect's reservation) or a
+ * phase's failure record waits for the conversion lock. A phase holds it for
+ * its whole transaction (seconds, up to tens of seconds on a big channel);
+ * past this the caller is told the conversion is busy instead of holding a
+ * pooled connection for the rest of the phase.
+ */
+export const CHANNEL_CONVERSION_LOCK_WAIT_TIMEOUT = "2s";
+
+function isLockNotAvailable(error: unknown): boolean {
+  for (let current: unknown = error, depth = 0; current && depth < 5; depth += 1) {
+    if ((current as { code?: unknown }).code === "55P03") return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+/**
+ * lockChannelConversionResourceInTransaction, waiting at most
+ * CHANNEL_CONVERSION_LOCK_WAIT_TIMEOUT: past it, throws `onTimeout()` (the
+ * caller's "conversion in progress" refusal). The transaction's own
+ * lock_timeout is put back once the lock is held, so later statements wait as
+ * they did. The failed statement aborts the transaction (or the caller's
+ * savepoint), which also drops the SET LOCAL.
+ */
+export async function lockChannelConversionResourceBoundedInTransaction(
+  tx: DatabaseExecutor,
+  serverId: string,
+  sourceChannelId: string,
+  onTimeout: (cause: unknown) => Error,
+): Promise<void> {
+  const previous = await tx.execute(sql`SELECT current_setting('lock_timeout') AS previous`);
+  await tx.execute(sql`SELECT set_config('lock_timeout', ${CHANNEL_CONVERSION_LOCK_WAIT_TIMEOUT}, true)`);
+  try {
+    await lockChannelConversionResourceInTransaction(tx, serverId, sourceChannelId);
+  } catch (error) {
+    if (isLockNotAvailable(error)) throw onTimeout(error);
+    throw error;
+  }
+  const restore = (previous.rows[0] as { previous?: unknown } | undefined)?.previous;
+  await tx.execute(sql`SELECT set_config('lock_timeout', ${typeof restore === "string" ? restore : "0"}, true)`);
+}
+
+/** withChannelConversionResourceLock with lockChannelConversionResourceBoundedInTransaction's wait. */
+export async function withChannelConversionResourceBoundedLock<T>(
+  serverId: string,
+  sourceChannelId: string,
+  onTimeout: (cause: unknown) => Error,
+  fn: (tx: DatabaseTransaction) => Promise<T>,
+  transaction?: DatabaseTransaction,
+): Promise<T> {
+  const run = async (tx: DatabaseTransaction): Promise<T> => {
+    await lockChannelConversionResourceBoundedInTransaction(tx, serverId, sourceChannelId, onTimeout);
+    return fn(tx);
+  };
+  return transaction ? run(transaction) : getDb().transaction(run);
 }
 
 /**
@@ -337,25 +510,57 @@ export async function lockActionCardScope(
   );
 }
 
+/**
+ * How long withChannelWriterFence waits out a gated switch's writer gate
+ * (Tenny, #wg-rbac:#114 d7dab2be): a fresh fence attempt every
+ * CHANNEL_WRITER_GATE_POLL_MS (the shared lock taken, the gate read, the lock
+ * released: never a sleep holding the shared lock, which would hold off the
+ * exclusive takers), then today's 409. The gate's refusal window at the
+ * incident's size must stay under it (channelConversionOnlineMoveTiming.realPg).
+ */
+export const CHANNEL_WRITER_GATE_RETRY_MS = 2_000;
+export const CHANNEL_WRITER_GATE_POLL_MS = 100;
+
 export async function withChannelWriterFence<T>(
   channelId: string,
   fn: (tx: DatabaseTransaction) => Promise<T>,
 ): Promise<T> {
+  const deadline = performance.now() + CHANNEL_WRITER_GATE_RETRY_MS;
+  for (;;) {
+    // Only the fence's own refusal is waited out: once `fn` ran, a refusal
+    // (or anything else) is the caller's, never retried.
+    const attempt = { fnStarted: false };
+    try {
+      return await withChannelWriterFenceOnce(channelId, fn, attempt);
+    } catch (error) {
+      if (!(error instanceof ChannelConversionDrainGateError) || attempt.fnStarted
+        || performance.now() + CHANNEL_WRITER_GATE_POLL_MS > deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, CHANNEL_WRITER_GATE_POLL_MS));
+    }
+  }
+}
+
+async function withChannelWriterFenceOnce<T>(
+  channelId: string,
+  fn: (tx: DatabaseTransaction) => Promise<T>,
+  attempt: { fnStarted: boolean },
+): Promise<T> {
+  const run = (tx: DatabaseTransaction): Promise<T> => { attempt.fnStarted = true; return fn(tx); };
   // Dependency-injected tests may install the explicit adapter above. The
   // production writer path is always initialized before it can reach this
   // helper; without the adapter this branch fails closed.
   if (!isDatabaseInitialized()) {
-    if (channelWriterFenceTestAdapter) return channelWriterFenceTestAdapter(channelId, fn);
+    if (channelWriterFenceTestAdapter) return channelWriterFenceTestAdapter(channelId, run);
     throw new Error("channel conversion writer fence requires initialized database");
   }
   // Channel identifiers are UUIDs in the persisted schema. Symbolic IDs are
   // accepted only through the explicit test adapter and never reach SQL.
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(channelId)) {
-    if (channelWriterFenceTestAdapter) return channelWriterFenceTestAdapter(channelId, fn);
+    if (channelWriterFenceTestAdapter) return channelWriterFenceTestAdapter(channelId, run);
     throw new Error("channel conversion writer fence requires persisted channel id");
   }
   const target = await resolveChannelConversionLockTarget(getDb(), channelId);
-  if (!target) return getDb().transaction(fn);
+  if (!target) return getDb().transaction(run);
   // An already-published fence rejects immediately, without waiting behind
   // a copy batch or a provider call that owns the source lock.
   await assertChannelConversionWritable(target.sourceChannelId);
@@ -366,7 +571,7 @@ export async function withChannelWriterFence<T>(
       throw new Error("channel conversion lock target changed while acquiring writer lock");
     }
     await assertChannelConversionWritable(target.sourceChannelId, tx);
-    return fn(tx);
+    return run(tx);
   });
 }
 
@@ -381,13 +586,75 @@ export async function assertChannelWritableInTransaction(
   }
   const target = await resolveChannelConversionLockTarget(tx, channelId);
   if (!target) return;
-  await assertChannelConversionWritable(target.sourceChannelId, tx);
+  try {
+    await assertChannelConversionWritable(target.sourceChannelId, tx);
+  } catch (error) {
+    if (!(error instanceof ChannelConversionDrainGateError)) throw error;
+    await waitOutDrainGateBeforeSharedLock(tx, target.sourceChannelId, error);
+  }
   await lockChannelConversionResourceSharedInTransaction(tx, target.serverId, target.sourceChannelId);
   const fresh = await resolveChannelConversionLockTarget(tx, channelId);
   if (!fresh || fresh.serverId !== target.serverId || fresh.sourceChannelId !== target.sourceChannelId) {
     throw new Error("channel conversion lock target changed while acquiring writer lock");
   }
+  // Under the shared lock: never waited out here (a sleep holding it would
+  // hold off the gated switch's exclusive takers). A gate set since the check
+  // above is the 409.
   await assertChannelConversionWritable(target.sourceChannelId, tx);
+}
+
+let drainGateWaitObserverForTest: ((event: "waiting" | "cleared" | "gave_up" | "not_waited") => void | Promise<void>) | null = null;
+
+/** Test seam: told when assertChannelWritableInTransaction starts waiting out a writer gate, and how the wait ended. */
+export function setDrainGateWaitObserverForTest(observer: typeof drainGateWaitObserverForTest): void {
+  if (process.env.NODE_ENV !== "test") throw new Error("drain gate wait observers are test-only");
+  drainGateWaitObserverForTest = observer;
+}
+
+/**
+ * assertChannelWritableInTransaction's wait for a gated switch's writer gate,
+ * the bound withChannelWriterFence gives its writers
+ * (CHANNEL_WRITER_GATE_RETRY_MS, a check every CHANNEL_WRITER_GATE_POLL_MS),
+ * before the shared conversion lock is taken. It runs in the caller's
+ * transaction, so it only waits when that transaction holds nothing the
+ * switch could need: no advisory lock (the conversion lock shared, an
+ * action-card or admission lock taken earlier), no transaction id (no row
+ * written or locked yet: FOR SHARE / FOR UPDATE assign one) and READ
+ * COMMITTED (each check sees the gate's latest commit). Otherwise, as before,
+ * the gate's 409 at once. Still held after the bound: the 409.
+ */
+async function waitOutDrainGateBeforeSharedLock(
+  tx: DatabaseExecutor,
+  sourceChannelId: string,
+  refused: ChannelConversionDrainGateError,
+): Promise<void> {
+  const [holding] = (await tx.execute<{ holdsNothing: boolean }>(sql`
+    SELECT (txid_current_if_assigned() IS NULL
+      AND current_setting('transaction_isolation') = 'read committed'
+      AND NOT EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory')) AS "holdsNothing"
+  `)).rows;
+  if (!holding?.holdsNothing) {
+    await drainGateWaitObserverForTest?.("not_waited");
+    throw refused;
+  }
+  await drainGateWaitObserverForTest?.("waiting");
+  const deadline = performance.now() + CHANNEL_WRITER_GATE_RETRY_MS;
+  let last = refused;
+  for (;;) {
+    if (performance.now() + CHANNEL_WRITER_GATE_POLL_MS > deadline) {
+      await drainGateWaitObserverForTest?.("gave_up");
+      throw last;
+    }
+    await new Promise((resolve) => setTimeout(resolve, CHANNEL_WRITER_GATE_POLL_MS));
+    try {
+      await assertChannelConversionWritable(sourceChannelId, tx);
+      await drainGateWaitObserverForTest?.("cleared");
+      return;
+    } catch (error) {
+      if (!(error instanceof ChannelConversionDrainGateError)) throw error;
+      last = error;
+    }
+  }
 }
 
 /**

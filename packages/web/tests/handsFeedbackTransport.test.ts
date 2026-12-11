@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { FeedbackTransportError } from "@botiverse/hands-feedback-react";
 import api from "../src/api/client";
 import {
+  feedbackCurrentClient,
   feedbackTransportError,
   handsFeedbackTransport,
 } from "../src/feedback/handsFeedbackTransport";
@@ -85,10 +86,10 @@ test("transport maps authoritative list and detail unread fields", async () => {
 test("attachment preview reads the authenticated ticket attachment as a blob", async () => {
   const attachmentId = "55555555-5555-4555-8555-555555555555";
   const blob = new Blob(["image"], { type: "image/png" });
-  let request: { url: string; responseType?: string; signal?: AbortSignal } | null = null;
+  let request: { url: string; responseType?: string; params?: unknown; signal?: AbortSignal } | null = null;
   api.get = (async (
     url: string,
-    config?: { responseType?: string; signal?: AbortSignal },
+    config?: { responseType?: string; params?: unknown; signal?: AbortSignal },
   ) => {
     request = { url, ...config };
     return { data: blob };
@@ -105,6 +106,8 @@ test("attachment preview reads the authenticated ticket attachment as a blob", a
   assert.deepEqual(request, {
     url: `/product-feedback/tickets/${TICKET}/attachments/${attachmentId}`,
     responseType: "blob",
+    // A web ticket names no platform.
+    params: {},
     signal,
   });
 });
@@ -207,14 +210,42 @@ test("create uses the existing private submission endpoint and then opens its ti
 });
 
 test("transport exposes only the SDK closed error vocabulary", () => {
-  for (const [code, expected] of [
-    ["feedback_comment_conflict", "conflict"],
-    ["feedback_not_found", "not_found"],
-    ["feedback_rate_limited", "rate_limited"],
-    ["feedback_attachment_type_invalid", "invalid"],
+  // By status (refusal P3 B4: the codes only named the kind), with the code or in the old shape without one.
+  for (const [status, code, expected] of [
+    [409, "feedback_comment_conflict", "conflict"],
+    [404, "feedback_not_found", "not_found"],
+    [429, "feedback_rate_limited", "rate_limited"],
+    [400, "feedback_attachment_type_invalid", "invalid"],
+    [413, "feedback_attachment_too_large", "invalid"],
+    [403, "forbidden", "unauthorized"],
+    [503, "feedback_unavailable", "unavailable"],
   ] as const) {
-    const error = feedbackTransportError({ response: { data: { code } } });
-    assert.ok(error instanceof FeedbackTransportError);
-    assert.equal(error.code, expected);
+    for (const data of [{ code, error: "A sentence for the person." }, { error: code }]) {
+      const error = feedbackTransportError({ response: { status, data } });
+      assert.ok(error instanceof FeedbackTransportError);
+      assert.equal(error.code, expected);
+    }
   }
+});
+
+test("the list names other clients' tickets against Raft Desktop inside the desktop shell, else the web", () => {
+  try {
+    assert.equal(feedbackCurrentClient(), "web");
+    vi.stubGlobal("window", { raftDesktop: { isDesktop: true } });
+    assert.equal(feedbackCurrentClient(), "desktop");
+    vi.stubGlobal("window", { raftDesktop: { isDesktop: false } });
+    assert.equal(feedbackCurrentClient(), "web");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test("the web's transport lists every client's tickets", async () => {
+  const params: unknown[] = [];
+  api.get = (async (_url: string, config?: { params?: unknown }) => {
+    params.push(config?.params);
+    return { data: { tickets: [], next_cursor: null, unread_total: 0 } };
+  }) as typeof api.get;
+  await handsFeedbackTransport.listTickets({ limit: 20, signal: new AbortController().signal });
+  assert.deepEqual(params, [{ limit: 20, sources: "all", degraded_ok: 1 }]);
 });

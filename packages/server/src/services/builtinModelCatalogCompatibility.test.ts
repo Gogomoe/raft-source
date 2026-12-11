@@ -3,6 +3,7 @@ import type { BuiltInRuntimeProviderId, RuntimeConfig } from "@botiverse/raft-sh
 import {
   BuiltInModelCatalogError,
   assertBuiltInPresetSupportedByCatalog,
+  builtInCatalogSelection,
   builtInPresetSelectionChanged,
   filterBuiltInPiFormOptionSourceForCatalog,
 } from "./builtinModelCatalogCompatibility";
@@ -113,6 +114,17 @@ test("only a Built-in preset identity change needs a new catalog authorization",
   );
 });
 
+test("a Built-in config that lost its provider is no catalog selection, and saving a provider over it reads as a change", () => {
+  // Lenient hydration keeps a Built-in row with no provider (runtimeConfigLegacy.ts);
+  // a settings save compares the new config against it.
+  const { provider: _provider, ...providerless } = preset("model-a");
+  const stored = providerless as unknown as RuntimeConfig;
+  // Before: `provider.kind` threw a TypeError.
+  assert.equal(builtInCatalogSelection(stored), null);
+  assert.equal(builtInPresetSelectionChanged(stored, preset("model-a")), true);
+  assert.equal(builtInPresetSelectionChanged(preset("model-a"), stored), false);
+});
+
 test("offline and timeout outcomes remain typed and never become empty catalogs", () => {
   for (const outcome of [
     { kind: "unsupported" as const },
@@ -132,7 +144,7 @@ test("offline and timeout outcomes remain typed and never become empty catalogs"
   }
 });
 
-test("gateway and connection configs stay outside the closed preset catalog", () => {
+test("gateway configs stay outside the closed preset catalog", () => {
   const gateway: RuntimeConfig = {
     version: 1,
     runtime: "builtin",

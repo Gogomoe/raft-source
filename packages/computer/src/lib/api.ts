@@ -26,7 +26,7 @@ import {
   type ResetServiceResult,
   type LegacyMachineCandidate,
 } from "./types";
-import { ServersClient, type UserServerEntry, type UserServersResult } from "../apiClient";
+import { ServersClient, type DevicePairingRequest, type UserServerEntry, type UserServersResult } from "../apiClient";
 import {
   resetRunner as resetRunnerDisk,
   resetService as resetServiceDisk,
@@ -44,8 +44,14 @@ import {
   serviceLogPath,
 } from "../paths";
 import { resolveServerUrl, resolveServerUrlEnv } from "../serverUrl";
-import { login as loginService, type LoginResult } from "../services/login";
+import { login as loginService, type LoginResult, type LoopbackLoginOptions } from "../services/login";
 import { attach as attachService, type AttachResult } from "../services/attach";
+import {
+  approveMachine as approveMachineService,
+  attachWithApproval as attachWithApprovalService,
+  attachWithToken as attachWithTokenService,
+  type ApproveMachineResult,
+} from "../services/attachGrant";
 import { start as startService, type StartResult, type StartDeps } from "../services/start";
 import { stop as stopService, type StopResult, type StopDeps, type StopStatus } from "../services/stop";
 import {
@@ -53,7 +59,12 @@ import {
   type DiagnosticsPushResult,
 } from "../services/diagnosticsPush";
 import type { ComputerApiEvent } from "./events";
-import { runDoctorChecks, type DoctorCheck, redactSecrets } from "../doctor";
+import {
+  exportDiagnostics as exportDiagnosticsBundle,
+  type DiagnosticsWindow,
+  type ExportDiagnosticsResult,
+} from "../diagnosticsExport";
+import { runDoctorChecks, type DoctorCheck, redactSecretLines, redactSecrets } from "../doctor";
 import { runFullCleanup, type CleanupReport } from "../cleanup";
 import { readCrashHistory } from "../health";
 import { clearServerManaged, formatServerSlugDisplay, listAttachedServerIds } from "../serverState";
@@ -180,7 +191,7 @@ export interface ComputerApi {
    * the device-code flow; the presenter-supplied `onEvent` sink prints the
    * verification URL/code + waiting lines. The api itself never prints.
    */
-  login(opts: { serverUrl?: string }, onEvent?: (event: ComputerApiEvent) => void): Promise<LoginResult>;
+  login(opts: { serverUrl?: string; loopback?: LoopbackLoginOptions }, onEvent?: (event: ComputerApiEvent) => void): Promise<LoginResult>;
   /** Clear the saved user session (idempotent). Pure: returns a result. */
   logout(onEvent?: (event: ComputerApiEvent) => void, deps?: StopDeps): Promise<LogoutResult>;
   /**
@@ -191,6 +202,35 @@ export interface ComputerApi {
     opts: { serverSlug: string; serverUrl?: string; name?: string },
     onEvent?: (event: ComputerApiEvent) => void,
   ): Promise<AttachResult>;
+  /**
+   * Attach this Computer to one server through a one-time approval (no user
+   * session; device-auth design v2 §3.2). The presenter prints the approval
+   * code from the `login.device-code` event. On a server older than one-time
+   * grants this falls back to the user-session attach.
+   */
+  attachWithApproval(
+    opts: { serverSlug: string; serverUrl?: string; name?: string; loopback?: LoopbackLoginOptions; pairing?: DevicePairingRequest },
+    onEvent?: (event: ComputerApiEvent) => void,
+  ): Promise<AttachResult>;
+  /**
+   * Attach this Computer to one server with a single-use `dvat_*` attach
+   * token the caller already obtained (Raft Desktop runs the device flow and
+   * approves it with its own web session). No user session is read or
+   * written; the token is never logged, put on an event or in an error.
+   */
+  attachWithToken(
+    opts: { serverSlug: string; serverId: string; serverUrl: string; attachToken: string; name?: string },
+    onEvent?: (event: ComputerApiEvent) => void,
+  ): Promise<AttachResult>;
+  /**
+   * The approval flow without a server slug (the old `login` command): the
+   * server picked on the approval page is attached. An older server signs in
+   * with a user session instead.
+   */
+  approveMachine(
+    opts: { serverUrl?: string; name?: string; loopback?: LoopbackLoginOptions },
+    onEvent?: (event: ComputerApiEvent) => void,
+  ): Promise<ApproveMachineResult>;
   /** Start/ensure the Computer service. `onEvent` formats the start lines. */
   start(
     opts: {
@@ -233,6 +273,15 @@ export interface ComputerApi {
    * formats (with `redactSecrets`) and sets the exit code from `allOk`.
    */
   doctor(opts: { cleanup?: boolean; serverId?: string; serverLabel?: string }): Promise<DoctorReport>;
+
+  /**
+   * Write one local zip of this Computer's logs, installer/upgrade records and
+   * a status snapshot for a support report: whitelisted files only, redacted,
+   * filtered to `window`, size-capped, with a manifest.json. Local only (no
+   * login, service or network). Default location
+   * `<Raft home>/computer/diagnostics/`, where only the newest 5 are kept.
+   */
+  exportDiagnostics(opts: { window: DiagnosticsWindow; serverId?: string; outPath?: string }): Promise<ExportDiagnosticsResult>;
 
   /**
    * Tail one server's runner log (or the service log). Returns the trailing
@@ -319,6 +368,15 @@ export interface CreateComputerApiOptions {
  * injects a `computer.cli` trace-client, the menu-bar a `computer.menu-bar`
  * one — so the same lib code attributes correctly across both surfaces.
  */
+/** The service options of an approval: the event sink and, from a terminal adapter, the loopback offer and `--pair`. */
+function loginOptions(
+  loopback: LoopbackLoginOptions | undefined,
+  onEvent: ((event: ComputerApiEvent) => void) | undefined,
+  pairing?: DevicePairingRequest,
+): { onEvent?: (event: ComputerApiEvent) => void; loopback?: LoopbackLoginOptions; pairing?: DevicePairingRequest } {
+  return { ...(onEvent ? { onEvent } : {}), ...(loopback ? { loopback } : {}), ...(pairing ? { pairing } : {}) };
+}
+
 export function createComputerApi(slockHome: string, opts?: CreateComputerApiOptions): ComputerApi {
   const tracer = opts?.tracer ?? noopTracer;
   const configuredHostLifecycleOwner = opts?.hostLifecycleOwner ?? "none";
@@ -376,7 +434,7 @@ export function createComputerApi(slockHome: string, opts?: CreateComputerApiOpt
 
     login(opts, onEvent): Promise<LoginResult> {
       return viaService(() =>
-        loginService({ serverUrl: opts.serverUrl, slockHome }, onEvent ? { onEvent } : {}),
+        loginService({ serverUrl: opts.serverUrl, slockHome }, loginOptions(opts.loopback, onEvent)),
       );
     },
 
@@ -422,6 +480,40 @@ export function createComputerApi(slockHome: string, opts?: CreateComputerApiOpt
         attachService(
           { serverSlug: opts.serverSlug, serverUrl: opts.serverUrl, name: opts.name, slockHome },
           onEvent ? { onEvent } : {},
+        ),
+      );
+    },
+
+    attachWithApproval(opts, onEvent): Promise<AttachResult> {
+      return viaService(() =>
+        attachWithApprovalService(
+          { serverSlug: opts.serverSlug, serverUrl: opts.serverUrl, name: opts.name, slockHome },
+          loginOptions(opts.loopback, onEvent, opts.pairing),
+        ),
+      );
+    },
+
+    attachWithToken(opts, onEvent): Promise<AttachResult> {
+      return viaService(() =>
+        attachWithTokenService(
+          {
+            serverSlug: opts.serverSlug,
+            serverId: opts.serverId,
+            serverUrl: opts.serverUrl,
+            attachToken: opts.attachToken,
+            ...(opts.name ? { name: opts.name } : {}),
+            slockHome,
+          },
+          onEvent ? { onEvent } : {},
+        ),
+      );
+    },
+
+    approveMachine(opts, onEvent): Promise<ApproveMachineResult> {
+      return viaService(() =>
+        approveMachineService(
+          { serverUrl: opts.serverUrl, name: opts.name, slockHome },
+          loginOptions(opts.loopback, onEvent),
         ),
       );
     },
@@ -499,6 +591,10 @@ export function createComputerApi(slockHome: string, opts?: CreateComputerApiOpt
       };
     },
 
+    exportDiagnostics(opts): Promise<ExportDiagnosticsResult> {
+      return exportDiagnosticsBundle(slockHome, opts);
+    },
+
     async logs(opts): Promise<string[]> {
       const candidates = opts.service
         ? [serviceLogPath(slockHome)]
@@ -538,7 +634,9 @@ export function createComputerApi(slockHome: string, opts?: CreateComputerApiOpt
       const lines = content.split("\n");
       if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
       const tail = lines.slice(-n);
-      return tail.map((line) => redactSecrets(line));
+      // Line for line (`--lines N` stays N lines), but a YAML block secret or
+      // a complete PEM block is read across the lines it spans.
+      return redactSecretLines(tail);
     },
 
     async runnersList(serverId, opts): Promise<RunnersListResult> {

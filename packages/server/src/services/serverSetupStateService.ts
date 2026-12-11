@@ -7,12 +7,13 @@ import { getActorServerRoleInServer } from "../lib/actorPermissions";
 import type { AgentOrchestrator } from "./agentOrchestrator";
 import { resolveHostedCindySetupState, type HostedCindySetupState } from "./hostedCindyService";
 import { hasOfficialOnboardingAgentIdentity } from "./officialOnboardingAgentIdentity";
-import { withAgentCreateLock } from "./planService";
+import { getServerBillingEntitlement, withAgentCreateLock } from "./planService";
 import {
   projectSetupRuntimeOptions,
-  resolveRuntimeAdmissionPolicy,
 } from "./runtimeAdmissionService";
 import { hasServerCompletedSetupForProjection } from "./serverSetupCompletionService";
+import { newAuditOperationId, recordIntegrationAuditEvent, serverAuditContextMetadata } from "./integrationAuditService";
+import { computerRevocationCauseOf, computerRevocationColumns } from "./computerRevocationCause";
 
 /**
  * ONBOARDING HAS ONE SERVER-WIDE TERMINAL STATE. One owner completing setup completes the
@@ -142,6 +143,12 @@ export interface ServerSetupLiveFacts {
    */
   ownerSurveyPending: boolean;
   ownerHandoffPending: boolean;
+  /**
+   * The Pro step is still owed: the handoff is still owed, the owner has not answered the
+   * step, and the server is on Free. Tied to the handoff so a server whose owner already
+   * pressed "Let's Go" never gets it.
+   */
+  ownerUpgradePromptPending: boolean;
   /** The person looking. The survey and the handoff are the OWNER's, and nobody else's. */
   actorIsOwner: boolean;
 }
@@ -209,9 +216,10 @@ export interface ServerSetupProjection {
    * The recovery screen exists to say "I remember you". One question, one source.
    */
   offlineComputers: ServerSetupOfflineComputer[];
-  /** Post-setup steps still owed: survey, then handoff. Persisted, not client state. */
+  /** Post-setup steps still owed: survey, Pro, then handoff. Persisted, not client state. */
   postSetup: {
     surveyPending: boolean;
+    upgradePending: boolean;
     handoffPending: boolean;
   };
 }
@@ -330,7 +338,7 @@ function noSetupProjection(reason: Exclude<ServerSetupGateReason, null>): Server
     runtimeOptions: [],
     hasConnectedComputer: false,
     offlineComputers: [],
-    postSetup: { surveyPending: false, handoffPending: false },
+    postSetup: { surveyPending: false, upgradePending: false, handoffPending: false },
   };
 }
 
@@ -348,7 +356,7 @@ function retryProjection(phase: ServerSetupStatus | null, reason: ServerSetupGat
     runtimeOptions: [],
     hasConnectedComputer: false,
     offlineComputers: [],
-    postSetup: { surveyPending: false, handoffPending: false },
+    postSetup: { surveyPending: false, upgradePending: false, handoffPending: false },
   };
 }
 
@@ -370,6 +378,7 @@ export function projectServerSetup(
   const postSetupEligible = flowCompleted && live.actorIsOwner;
   const postSetup = {
     surveyPending: postSetupEligible && live.ownerSurveyPending,
+    upgradePending: postSetupEligible && live.ownerHandoffPending && live.ownerUpgradePromptPending,
     handoffPending: postSetupEligible && live.ownerHandoffPending,
   };
 
@@ -505,24 +514,24 @@ export function createServerSetupStateService(deps: ServerSetupStateServiceDeps)
 
   async function assertMutationAuthority(input: TransitionServerSetupStateInput): Promise<void> {
     if (input.actor.type !== "user") {
-      throw new ServerSetupStateError("ACTOR_NOT_HUMAN", "Only human setup managers may change server setup state");
+      throw new ServerSetupStateError("ACTOR_NOT_HUMAN", "Only a person can change server setup, not an agent. Ask a person on this server to do it.");
     }
     if (input.actor.id !== input.userId) {
-      throw new ServerSetupStateError("CROSS_USER_TRANSITION", "Setup managers may only change their own setup state row");
+      throw new ServerSetupStateError("CROSS_USER_TRANSITION", "You can change only your own setup progress on this server.");
     }
 
     let role: ServerRole | null;
     try {
       role = await deps.resolveActorRole(input.serverId, input.actor);
     } catch (error) {
-      throw new ServerSetupStateError("INSUFFICIENT_PERMISSION", "Could not verify server setup authority", { cause: error });
+      throw new ServerSetupStateError("INSUFFICIENT_PERMISSION", "Raft couldn't check your role on this server, so setup didn't change. Try again in a moment.", { cause: error });
     }
     // Setting up a server is the OWNER's business, not "anyone who can manage the server".
     // An admin arriving at a half-set-up server was being handed the wizard — and with it
     // the owner's survey and the owner's handoff, which are personal and not theirs to
     // answer (stdrc, 2026-07-13: "只有 owner 才能看到").
     if (role !== "owner") {
-      throw new ServerSetupStateError("INSUFFICIENT_PERMISSION", "Server setup belongs to the server owner");
+      throw new ServerSetupStateError("INSUFFICIENT_PERMISSION", "Only the server's owner can set up this server.");
     }
   }
 
@@ -534,7 +543,7 @@ export function createServerSetupStateService(deps: ServerSetupStateServiceDeps)
     if (input.action === "complete") {
       const current = await deps.repository.get(input.serverId, input.userId);
       if (!current) {
-        throw new ServerSetupStateError("STATE_NOT_FOUND", "Server setup state was not found");
+        throw new ServerSetupStateError("STATE_NOT_FOUND", "This server's setup wasn't found. Reload the page and try again.");
       }
       if (current.status === "complete") return { state: current, changed: false };
 
@@ -542,12 +551,12 @@ export function createServerSetupStateService(deps: ServerSetupStateServiceDeps)
       try {
         live = await deps.resolveLiveFacts(input.serverId, input.userId);
       } catch (error) {
-        throw new ServerSetupStateError("LIVE_FACTS_UNAVAILABLE", "Could not verify official onboarding agent state", { cause: error });
+        throw new ServerSetupStateError("LIVE_FACTS_UNAVAILABLE", "Raft couldn't check whether the onboarding agent is ready, so setup isn't finished yet. Try again in a moment.", { cause: error });
       }
       if (live.officialOnboardingAgent !== "usable") {
         throw new ServerSetupStateError(
           "OFFICIAL_ONBOARDING_AGENT_NOT_USABLE",
-          "Server setup cannot complete until the official onboarding agent is usable",
+          "Setup can't finish until the onboarding agent is ready. Wait for it to come online, then try again.",
         );
       }
     }
@@ -571,7 +580,7 @@ export function createServerSetupStateService(deps: ServerSetupStateServiceDeps)
     });
 
     if (!transition) {
-      throw new ServerSetupStateError("STATE_NOT_FOUND", "Server setup state was not found");
+      throw new ServerSetupStateError("STATE_NOT_FOUND", "This server's setup wasn't found. Reload the page and try again.");
     }
 
     const changed = transition.changed && !statesEqual(transition.previous, transition.state);
@@ -651,6 +660,7 @@ export function createServerSetupStateService(deps: ServerSetupStateServiceDeps)
           officialOnboardingAgent: "unknown",
           ownerSurveyPending: false,
           ownerHandoffPending: false,
+          ownerUpgradePromptPending: false,
           actorIsOwner: false,
         },
       );
@@ -745,15 +755,17 @@ export class DrizzleServerSetupStateRepository implements ServerSetupStateReposi
 }
 
 async function resolveOnboardingAgentFacts(serverId: string): Promise<Pick<ServerSetupLiveFacts, "officialOnboardingAgent" | "hostedOnboardingAgent">> {
+  // The official Cindy only. The joiner greeter (`onboardingAgentId`) is never read here: an
+  // ordinary agent picked as greeter must not make Cindy "unusable".
   const [server] = await getDb()
-    .select({ onboardingAgentId: servers.onboardingAgentId })
+    .select({ officialOnboardingAgentId: servers.officialOnboardingAgentId })
     .from(servers)
     .where(and(eq(servers.id, serverId), isNull(servers.deletedAt)));
 
   let officialOnboardingAgent: OfficialOnboardingAgentState = "unknown";
   let hostedOnboardingAgent: HostedCindySetupState | null = null;
   if (server) {
-    if (!server.onboardingAgentId) {
+    if (!server.officialOnboardingAgentId) {
       officialOnboardingAgent = "missing";
     } else {
       const [agent] = await getDb()
@@ -775,14 +787,14 @@ async function resolveOnboardingAgentFacts(serverId: string): Promise<Pick<Serve
           ),
         )
         .where(and(
-          eq(agents.id, server.onboardingAgentId),
+          eq(agents.id, server.officialOnboardingAgentId),
           eq(agents.serverId, serverId),
           isNull(agents.deletedAt),
         ));
 
       // A hosted Cindy has no machine; she is usable by her hosted state instead.
       hostedOnboardingAgent = agent && !agent.machineId && isExternalAgentRuntime(agent.runtime)
-        ? await resolveHostedCindySetupState({ serverId, agentId: server.onboardingAgentId })
+        ? await resolveHostedCindySetupState({ serverId, agentId: server.officialOnboardingAgentId })
         : null;
       officialOnboardingAgent = agent
         && (agent.machineId || hostedOnboardingAgent === "usable")
@@ -806,6 +818,12 @@ async function resolveOnboardingAgentFacts(serverId: string): Promise<Pick<Serve
 async function resolveOwnerPostSetupFacts(serverId: string, actorUserId: string): Promise<{
   ownerSurveyPending: boolean;
   ownerHandoffPending: boolean;
+  /**
+   * The Pro step is still owed: the handoff is still owed, the owner has not answered the
+   * step, and the server is on Free. Tied to the handoff so a server whose owner already
+   * pressed "Let's Go" never gets it.
+   */
+  ownerUpgradePromptPending: boolean;
   /** The person looking. The survey and the handoff are the OWNER's, and nobody else's. */
   actorIsOwner: boolean;
 }> {
@@ -816,11 +834,11 @@ async function resolveOwnerPostSetupFacts(serverId: string, actorUserId: string)
   try {
     db = getDb();
   } catch {
-    return { ownerSurveyPending: false, ownerHandoffPending: false, actorIsOwner: false };
+    return { ownerSurveyPending: false, ownerHandoffPending: false, ownerUpgradePromptPending: false, actorIsOwner: false };
   }
 
   const [server] = await db.select({ ownerId: servers.ownerId }).from(servers).where(eq(servers.id, serverId));
-  if (!server) return { ownerSurveyPending: false, ownerHandoffPending: false, actorIsOwner: false };
+  if (!server) return { ownerSurveyPending: false, ownerHandoffPending: false, ownerUpgradePromptPending: false, actorIsOwner: false };
 
   const [owner] = await db
     .select({ signupSurveyCompletedAt: users.signupSurveyCompletedAt })
@@ -828,9 +846,17 @@ async function resolveOwnerPostSetupFacts(serverId: string, actorUserId: string)
     .where(eq(users.id, server.ownerId));
 
   const [prefs] = await db
-    .select({ setupHandoffAcknowledgedAt: serverMembers.setupHandoffAcknowledgedAt })
+    .select({
+      setupHandoffAcknowledgedAt: serverMembers.setupHandoffAcknowledgedAt,
+      setupUpgradePromptSeenAt: serverMembers.setupUpgradePromptSeenAt,
+    })
     .from(serverMembers)
     .where(and(eq(serverMembers.serverId, serverId), eq(serverMembers.userId, server.ownerId)));
+
+  const ownerHandoffPending = !prefs?.setupHandoffAcknowledgedAt;
+  const ownerUpgradePromptPending = ownerHandoffPending && !!prefs && !prefs.setupUpgradePromptSeenAt
+    ? await isUpgradePromptOwed(db, serverId)
+    : false;
 
   return {
     ownerSurveyPending: !!owner && owner.signupSurveyCompletedAt === null,
@@ -841,9 +867,24 @@ async function resolveOwnerPostSetupFacts(serverId: string, actorUserId: string)
     // "Starting…", and an old server that never had a briefing read as "still owes a
     // handoff" — which is how existing users were shown the completion celebration.
     // Delivery is delivery. It never speaks for the user.
-    ownerHandoffPending: !prefs?.setupHandoffAcknowledgedAt,
+    ownerHandoffPending,
+    ownerUpgradePromptPending,
     actorIsOwner: actorUserId === server.ownerId,
   };
+}
+
+/**
+ * The Pro step is an offer, never a gate: like the other facts here, an entitlement we
+ * could not read means "not owed". Only checked while the step is otherwise owed, so an
+ * owner past the handoff costs no extra reads.
+ */
+async function isUpgradePromptOwed(db: DatabaseExecutor, serverId: string): Promise<boolean> {
+  try {
+    const entitlement = await getServerBillingEntitlement(db, serverId);
+    return entitlement.plan === "free";
+  } catch {
+    return false;
+  }
 }
 
 async function resolvePersistedCompletionFacts(serverId: string, actorUserId: string): Promise<ServerSetupLiveFacts> {
@@ -868,7 +909,7 @@ const RECOMMENDED_SETUP_RUNTIMES = new Set(["claude", "codex"]);
 export async function resolveServerSetupLiveFacts(
   serverId: string,
   actorUserId: string,
-  orchestrator: Pick<AgentOrchestrator, "getMachineStatus">,
+  orchestrator: Pick<AgentOrchestrator, "getMachineStatus"> & Partial<Pick<AgentOrchestrator, "resolveEffectiveMachineRuntimesForMachines">>,
 ): Promise<ServerSetupLiveFacts> {
   const serverMachines = await getDb()
     .select({ id: machines.id, runtimes: machines.runtimes })
@@ -953,10 +994,14 @@ export async function resolveServerSetupLiveFacts(
     // lag" to avoid (that was the mistaken premise of #142's in-memory read).
     // `null` = not reported yet → "unknown" (self-heals on `ready`). See task
     // #154 / Screen B Next readiness (multi-replica).
-    const perMachineRuntimes = onlineConnected.map(({ machine }) => machine.runtimes);
+    const perMachineRuntimes = orchestrator.resolveEffectiveMachineRuntimesForMachines
+      ? await orchestrator.resolveEffectiveMachineRuntimesForMachines(
+          serverId,
+          onlineConnected.map(({ machine }) => machine),
+        )
+      : onlineConnected.map(({ machine }) => machine.runtimes);
     const runtimeIds = perMachineRuntimes.flatMap((runtimes) => runtimes ?? []);
-    const policy = await resolveRuntimeAdmissionPolicy({ serverId, userId: actorUserId });
-    runtimeOptions = projectSetupRuntimeOptions(runtimeIds, policy);
+    runtimeOptions = projectSetupRuntimeOptions(runtimeIds);
     const availableRuntimeIds = runtimeOptions
       .filter((option) => option.canSelectInThisContext)
       .map((option) => option.runtimeId);
@@ -969,12 +1014,14 @@ export async function resolveServerSetupLiveFacts(
           : "not_ready";
   }
 
-  // The commit point. Deleted Cindy counts because `servers.onboarding_agent_id` remains
-  // populated; non-onboarding agents do not. This mirrors the top-level invariant:
+  // The commit point. Deleted Cindy counts because `servers.official_onboarding_agent_id`
+  // remains populated; non-onboarding agents do not. This mirrors the top-level invariant:
   // onboarding crosses the checkpoint when the official onboarding agent is created, not
-  // when a dev/bootstrap server happens to contain some other agent row.
+  // when a dev/bootstrap server happens to contain some other agent row. A greeter pointer
+  // counts too, only because `resetServerSetup`'s own guard still refuses on it: never offer
+  // a reset that guard would refuse.
   const [server] = await getDb()
-    .select({ onboardingAgentId: servers.onboardingAgentId })
+    .select({ onboardingAgentId: servers.onboardingAgentId, officialOnboardingAgentId: servers.officialOnboardingAgentId })
     .from(servers)
     .where(and(eq(servers.id, serverId), isNull(servers.deletedAt)));
 
@@ -983,7 +1030,7 @@ export async function resolveServerSetupLiveFacts(
     computer,
     hasConnectedComputer,
     offlineComputers,
-    everHadAgent: !!server?.onboardingAgentId,
+    everHadAgent: !!(server?.officialOnboardingAgentId || server?.onboardingAgentId),
     runtime,
     runtimeOptions,
     ...(await resolveOnboardingAgentFacts(serverId)),
@@ -1015,9 +1062,9 @@ export async function resolveServerSetupLiveFacts(
 export async function resetServerSetup(input: {
   serverId: string;
   actor: ServerSetupActor;
-}): Promise<{ revokedComputers: number }> {
+}): Promise<{ revokedComputers: number; revokedMachineIds: string[] }> {
   if (input.actor.type !== "user") {
-    throw new ServerSetupStateError("ACTOR_NOT_HUMAN", "Only a human may reset setup");
+    throw new ServerSetupStateError("ACTOR_NOT_HUMAN", "Only a person can start setup over, not an agent. Ask a person on this server to do it.");
   }
 
   // Namespace 1 is the agent-create lock. Reset and create are two competing answers to the
@@ -1031,12 +1078,12 @@ export async function resetServerSetup(input: {
       .from(servers)
       .where(and(eq(servers.id, input.serverId), isNull(servers.deletedAt)));
     if (!server) {
-      throw new ServerSetupStateError("STATE_NOT_FOUND", "Server not found");
+      throw new ServerSetupStateError("STATE_NOT_FOUND", "This server wasn't found; it may have been deleted.");
     }
     // The owner's flow, and the owner's server. An admin may help someone set a server up;
     // they may not throw someone else's away.
     if (server.ownerId !== input.actor.id) {
-      throw new ServerSetupStateError("INSUFFICIENT_PERMISSION", "Only the owner may reset setup");
+      throw new ServerSetupStateError("INSUFFICIENT_PERMISSION", "Only the server's owner can start setup over.");
     }
     // Task #91: `servers.ownerId` is immutable and another owner may remove or demote the primary owner, so the
     // stale field alone is not authority. Require a live owner member row, locked here (after the agent-create
@@ -1047,7 +1094,7 @@ export async function resetServerSetup(input: {
       throw error;
     });
     if (lockedRole !== "owner") {
-      throw new ServerSetupStateError("INSUFFICIENT_PERMISSION", "Only the owner may reset setup");
+      throw new ServerSetupStateError("INSUFFICIENT_PERMISSION", "Only the server's owner can start setup over.");
     }
 
     // Reset authority is deliberately independent from the UI projection helper. Both consume
@@ -1057,15 +1104,35 @@ export async function resetServerSetup(input: {
     if (await hasServerCrossedSetupResetBoundary(tx, input.serverId, server.onboardingAgentId)) {
       throw new ServerSetupStateError(
         "SERVER_ALREADY_SET_UP",
-        "Setup is complete; it cannot be rolled back",
+        "This server is already set up, so setup can't start over.",
       );
     }
 
+    // One reset, one operation id; the rows record why in the same write (#603).
+    const operationId = newAuditOperationId();
     const revoked = await tx
       .update(computers)
-      .set({ revokedAt: currentDate() })
+      .set({
+        revokedAt: currentDate(),
+        ...computerRevocationColumns(computerRevocationCauseOf({ via: "setup_reset", actorUserId: input.actor.id }), operationId),
+      })
       .where(and(eq(computers.serverId, input.serverId), isNull(computers.revokedAt)))
-      .returning({ id: computers.id });
+      .returning({ id: computers.id, name: computers.name, machineId: computers.machineId, attachedByUserId: computers.attachedByUserId });
+    // Each revoked Computer is audited in this commit: the owner reset it; whoever
+    // attached it had authorized its access.
+    const audit = serverAuditContextMetadata({ actorRole: lockedRole, operationId });
+    for (const computer of revoked) {
+      await recordIntegrationAuditEvent({
+        serverId: input.serverId,
+        eventType: "computer.key_revoked",
+        outcome: "success",
+        source: "web",
+        actor: { type: "human", id: input.actor.id },
+        requester: computer.attachedByUserId ? { type: "human", id: computer.attachedByUserId } : null,
+        target: { type: "computer", id: computer.id },
+        metadata: { computerId: computer.id, computerName: computer.name, machineId: computer.machineId, reason: "setup_reset", ...audit },
+      }, tx);
+    }
 
     await tx
       .update(serverMembers)
@@ -1075,7 +1142,10 @@ export async function resetServerSetup(input: {
         eq(serverMembers.userId, server.ownerId),
       ));
 
-    return { revokedComputers: revoked.length };
+    return {
+      revokedComputers: revoked.length,
+      revokedMachineIds: revoked.flatMap((computer) => (computer.machineId ? [computer.machineId] : [])),
+    };
   });
 }
 

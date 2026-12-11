@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { Input, Button, TextSans } from "@botiverse/raft-ui";
+import { Input, Button, TextSans, TextLink } from "@botiverse/raft-ui";
 import type { ChangeEvent, FormEvent } from "react";
 import { useIntl } from "react-intl";
 import { useAuthStore } from "../../store/authStore";
@@ -7,8 +7,10 @@ import { ArrowLeft } from "lucide-react";
 import AuthPageFrame, { AuthPageIntro } from "./AuthPageFrame";
 import Banner from "../ui/Banner";
 import FormField from "../ui/FormField";
-import TextLink from "../ui/TextLink";
 import { AUTH_MESSAGE_IDS, authServerErrorMessage } from "./authErrors";
+import { PasswordDisconnectNotice } from "./DisconnectPreview";
+import { useDisconnectPreview } from "./useDisconnectPreview";
+import { fetchResetDisconnectPreview } from "./disconnectPreviewApi";
 
 interface ResetPasswordPageProps {
   token: string;
@@ -24,6 +26,9 @@ export default function ResetPasswordPage({ token, onBack }: ResetPasswordPagePr
   const [success, setSuccess] = useState(false);
   const [error, setError] = useState("");
   const [fieldErrors, setFieldErrors] = useState<{ password?: string; confirmPassword?: string }>({});
+  // The page is signed out: the link's token says whose Computers a reset disconnects.
+  const loadPreview = useCallback(() => fetchResetDisconnectPreview(token), [token]);
+  const preview = useDisconnectPreview(token || null, loadPreview);
 
   const handlePasswordChange = useCallback((e: ChangeEvent<HTMLInputElement>) => {
     setPassword(e.target.value);
@@ -59,7 +64,7 @@ export default function ResetPasswordPage({ token, onBack }: ResetPasswordPagePr
       url.searchParams.delete("reset");
       window.history.replaceState({}, "", url.pathname + url.search + url.hash);
     } catch (err: any) {
-      setError(authServerErrorMessage(err, formatMessage({ id: "pages.resetPassword.failed" }), formatMessage));
+      setError(authServerErrorMessage(err, formatMessage({ id: "pages.resetPassword.failed" })));
     } finally {
       setLoading(false);
     }
@@ -69,10 +74,7 @@ export default function ResetPasswordPage({ token, onBack }: ResetPasswordPagePr
     return (
       <AuthPageFrame>
         <div className="w-full">
-          <AuthPageIntro
-            title={formatMessage({ id: "pages.resetPassword.successTitle" })}
-            description={formatMessage({ id: "pages.resetPassword.successDescription" })}
-          />
+          <AuthPageIntro title={formatMessage({ id: "pages.resetPassword.successTitle" })} />
           <Button
             onClick={onBack}
             size="xl"
@@ -96,7 +98,14 @@ export default function ResetPasswordPage({ token, onBack }: ResetPasswordPagePr
           <Banner intent="warning" className="mb-4">{error}</Banner>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+        <PasswordDisconnectNotice
+          preview={preview}
+          generalId="pages.resetPassword.deviceLoginNotice"
+          everywhereId="pages.resetPassword.signsOutEverywhere"
+          className="mb-4"
+        />
+
+        <form onSubmit={handleSubmit} className="stack-y-4 md:pointer-fine:stack-y-3" noValidate>
           <FormField label={formatMessage({ id: "pages.resetPassword.newPasswordLabel" })} error={fieldErrors.password}>
             <Input
               type="password"
@@ -130,7 +139,7 @@ export default function ResetPasswordPage({ token, onBack }: ResetPasswordPagePr
         </form>
 
         <TextSans size="small" className="mt-4 text-center">
-          <TextLink variant="primary" onClick={onBack}>
+          <TextLink onClick={onBack}>
             {formatMessage({ id: "auth.backToSignIn.link" })}
           </TextLink>
         </TextSans>

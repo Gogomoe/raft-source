@@ -1,3 +1,4 @@
+import { insertMessageBody } from "./messageBodyWriter";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, isNull, lt, or, sql } from "drizzle-orm";
 import type { Server as SocketServer } from "socket.io";
@@ -6,8 +7,16 @@ import {
   setClockInterval,
   type AgentMigrationHostedImportSummary,
   type AgentMigrationHostedSkipReason,
+  type AgentMigrationIgnoreLineNotAppliedReason,
+  type AgentMigrationIgnoreLineSource,
   type AgentMigrationTransferSummary,
+  MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT,
   EXTERNAL_AGENT_RUNTIME_ID,
+  AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY,
+  AGENT_MIGRATION_AGENT_RETRY_CAPABILITY,
+  AGENT_MIGRATION_MAX_ARCHIVE_ENTRIES,
+  MAX_AGENT_MIGRATION_TRANSFER_BYTES,
+  MAX_AGENT_MIGRATION_TRANSFER_FILE_COUNT,
 } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import {
@@ -21,6 +30,9 @@ import {
   messages,
 } from "../db/schema";
 import type { AgentOrchestrator } from "./agentOrchestrator";
+import { notifyStarterOfAgentMigrationRetry } from "./agentMigrationRetryNotice";
+import { enqueueNotificationRows } from "./notifications/enqueue";
+import type { NotificationNoticePayload } from "./notifications/envelope";
 import {
   broadcastSystemMessage,
   recordInboxFactsForPersistedMessages,
@@ -126,11 +138,254 @@ export function formatAgentMigrationCompletedReceipt(input: {
   summary: AgentMigrationTransferSummary | null;
   /** The source copy has not been archived yet (cleanup continues in the background). */
   sourceCleanupPending?: boolean;
+  /** This move used at least AGENT_MIGRATION_NEAR_CAP_PERCENT of a limit (agentMigrationNearCapUse). */
+  nearCap?: AgentMigrationCapUse | null;
 }): string {
   const cleanupLine = input.sourceCleanupPending
     ? `The old copy on ${input.sourceMachineName} is still being cleaned up in the background; this does not affect the agent.`
     : null;
-  return [formatCompletedReceiptBody(input), cleanupLine].filter((line): line is string => line !== null).join("\n");
+  return [
+    formatCompletedReceiptBody(input),
+    ...(input.nearCap ? formatAgentMigrationNearCapReceiptLines(input.nearCap) : []),
+    cleanupLine,
+  ].filter((line): line is string => line !== null).join("\n");
+}
+
+/**
+ * A move that completed close to a limit warns, so the workspace is trimmed
+ * before the next move goes over it and fails (Kirby, 11-24: 97% of the
+ * 10 GiB limit with no word, then too large two days later).
+ */
+export const AGENT_MIGRATION_NEAR_CAP_PERCENT = 80;
+
+/**
+ * Which limit a completed move came closest to:
+ * - `bytes`: the summary's uncompressed total vs MAX_AGENT_MIGRATION_TRANSFER_BYTES (the source fails a bigger workspace as too large);
+ * - `bundle_bytes`: the packed bundle (control manifest) vs the row's `transport_max_bytes`;
+ * - `entries`: the archive's files and links vs `transport_max_archive_entries`;
+ * - `files`: the summary's file count vs MAX_AGENT_MIGRATION_TRANSFER_FILE_COUNT (its schema bound).
+ */
+export type AgentMigrationCapUse = {
+  kind: "bytes" | "bundle_bytes" | "entries" | "files";
+  used: number;
+  limit: number;
+  /** Whole percent, rounded down and at most 100. */
+  percent: number;
+};
+
+/**
+ * The limit a completed move used the largest share of, when that share is at
+ * least AGENT_MIGRATION_NEAR_CAP_PERCENT; null otherwise, and for a row
+ * without a transfer summary or control manifest (only what is there counts).
+ * Reads only what the row already holds, so every Computer version gets it.
+ */
+export function agentMigrationNearCapUse(
+  migration: Pick<
+    typeof agentMigrations.$inferSelect,
+    "transferSummary" | "transportControlManifest" | "transportMaxBytes" | "transportMaxArchiveEntries"
+  >,
+): AgentMigrationCapUse | null {
+  const summary = migration.transferSummary;
+  const control = migration.transportControlManifest;
+  const candidates: Array<Omit<AgentMigrationCapUse, "percent">> = [];
+  if (summary) {
+    candidates.push(
+      { kind: "bytes", used: summary.includedBytes, limit: MAX_AGENT_MIGRATION_TRANSFER_BYTES },
+      { kind: "files", used: summary.includedFileCount, limit: MAX_AGENT_MIGRATION_TRANSFER_FILE_COUNT },
+    );
+  }
+  if (control?.bundle && migration.transportMaxBytes) {
+    candidates.push({ kind: "bundle_bytes", used: control.bundle.totalBytes, limit: migration.transportMaxBytes });
+  }
+  if (control?.archive) {
+    candidates.push({
+      kind: "entries",
+      used: control.archive.entryCount,
+      limit: migration.transportMaxArchiveEntries ?? AGENT_MIGRATION_MAX_ARCHIVE_ENTRIES,
+    });
+  }
+  let nearest: AgentMigrationCapUse | null = null;
+  for (const candidate of candidates) {
+    if (!Number.isSafeInteger(candidate.used) || !Number.isSafeInteger(candidate.limit) || candidate.limit <= 0) continue;
+    // Compared in integers: 80% exactly warns, 79.99% does not.
+    if (candidate.used * 100 < candidate.limit * AGENT_MIGRATION_NEAR_CAP_PERCENT) continue;
+    const share = candidate.used / candidate.limit;
+    if (nearest && share <= nearest.used / nearest.limit) continue;
+    nearest = { ...candidate, percent: Math.min(100, Math.floor((candidate.used * 100) / candidate.limit)) };
+  }
+  return nearest;
+}
+
+function formatCapCount(count: number): string {
+  return count.toLocaleString("en-US");
+}
+
+/** What was measured against which limit, for the receipt and the starter's notice. */
+function describeCapUse(use: AgentMigrationCapUse): { en: string; zh: string; short: string } {
+  switch (use.kind) {
+    case "bytes":
+      return {
+        en: `this move was ${formatReceiptBytes(use.used)} before compression, against a ${formatReceiptBytes(use.limit)} limit`,
+        zh: `这次迁移的内容压缩前有 ${formatReceiptBytes(use.used)}，上限是 ${formatReceiptBytes(use.limit)}`,
+        short: `${formatReceiptBytes(use.used)} of ${formatReceiptBytes(use.limit)}`,
+      };
+    case "bundle_bytes":
+      return {
+        en: `this move's packed bundle was ${formatReceiptBytes(use.used)}, against a ${formatReceiptBytes(use.limit)} limit`,
+        zh: `这次迁移打包后有 ${formatReceiptBytes(use.used)}，上限是 ${formatReceiptBytes(use.limit)}`,
+        short: `${formatReceiptBytes(use.used)} of ${formatReceiptBytes(use.limit)} packed`,
+      };
+    case "entries":
+      return {
+        en: `this move had ${formatCapCount(use.used)} files and links, against a limit of ${formatCapCount(use.limit)}`,
+        zh: `这次迁移有 ${formatCapCount(use.used)} 个文件和链接，上限是 ${formatCapCount(use.limit)} 个`,
+        short: `${formatCapCount(use.used)} of ${formatCapCount(use.limit)} files and links`,
+      };
+    case "files":
+      return {
+        en: `this move had ${formatCapCount(use.used)} files, against a limit of ${formatCapCount(use.limit)}`,
+        zh: `这次迁移有 ${formatCapCount(use.used)} 个文件，上限是 ${formatCapCount(use.limit)} 个`,
+        short: `${formatCapCount(use.used)} of ${formatCapCount(use.limit)} files`,
+      };
+  }
+}
+
+/** The completed receipt's warning to the agent, English and Chinese. */
+export function formatAgentMigrationNearCapReceiptLines(use: AgentMigrationCapUse): string[] {
+  const measured = describeCapUse(use);
+  return [
+    `Near the migration limit: ${measured.en} (${use.percent}%). The next migration fails once the workspace goes over it, so before then delete what you no longer need (merged worktrees, old screenshots) or list it in .raftbackupignore.`,
+    `接近迁移上限：${measured.zh}（${use.percent}%）。工作区一旦超过上限，下次迁移就会失败；请在那之前删掉不需要的内容（已合并的 worktree、旧截图等），或写进 .raftbackupignore。`,
+  ];
+}
+
+/** The starter's notice. Plain English, like the retry notice (agentMigrationRetryNotice.ts): no localization key yet. */
+export function agentMigrationNearCapNoticeText(use: AgentMigrationCapUse, input: {
+  agentName: string;
+  targetMachineName: string;
+}): { title: string; body: string } {
+  return {
+    title: `${input.agentName} moved to ${input.targetMachineName} at ${use.percent}% of the migration limit`,
+    body: `The move used ${describeCapUse(use).short}. ${input.agentName}'s next move will fail if its workspace grows past the limit; it was told to clean up.`,
+  };
+}
+
+/**
+ * Tells the person who started a move that completed near a limit, through
+ * the same `system_notice` outbox as the retry notice. Nothing when the
+ * starter is gone; deduped per migration.
+ */
+async function notifyStarterOfAgentMigrationNearCap(
+  executor: DatabaseExecutor,
+  migration: typeof agentMigrations.$inferSelect,
+  use: AgentMigrationCapUse,
+): Promise<void> {
+  if (!migration.initiatedByUserId) return;
+  const [row] = await executor.select({ agentName: agents.name, displayName: agents.displayName })
+    .from(agents)
+    .where(eq(agents.id, migration.agentId))
+    .limit(1);
+  if (!row) return;
+  const name = row.displayName?.trim() || row.agentName;
+  const text = agentMigrationNearCapNoticeText(use, { agentName: name, targetMachineName: receiptTargetName(migration) });
+  const payload: NotificationNoticePayload = {
+    title: text.title,
+    body: text.body,
+    kind: "agent",
+    event: "system_notice",
+    route: { type: "agent", serverId: migration.serverId, agentId: migration.agentId },
+    agent: { id: migration.agentId, name },
+  };
+  await enqueueNotificationRows([{
+    receiverId: migration.initiatedByUserId,
+    serverId: migration.serverId,
+    kind: null,
+    sourceChannelId: null,
+    messageId: null,
+    messageSeq: null,
+    activityAt: currentDate(),
+    personalMention: true,
+    eventKey: `migration:${migration.id}:near_cap`,
+    category: "system_notice",
+    payload: payload as unknown as Record<string, unknown>,
+  }], executor);
+}
+
+const IGNORE_FILE_NAMES = [
+  ["userFile", ".raftbackupignore.user"],
+  ["agentFile", ".raftbackupignore"],
+  ["legacyFile", ".raftmigrateignore"],
+] as const;
+
+const IGNORE_LINE_NOT_APPLIED_REASON_TEXT: Record<AgentMigrationIgnoreLineNotAppliedReason, { en: string; zh: string }> = {
+  pattern: { en: "unsupported pattern", zh: "不支持的写法" },
+  unsafe: { en: "not a path in the workspace", zh: "不是工作区内的路径" },
+  too_broad: { en: "would match nearly everything", zh: "范围过大" },
+  always_moved: { en: "names what always moves", zh: "指向总会迁移的内容" },
+  limit: { en: "too many pattern lines", zh: "通配行过多" },
+};
+
+/** The receipt's sentence on ignore-file lines that were not applied (`ignoreLinesNotApplied`), English and Chinese. */
+function describeIgnoreLinesNotApplied(notApplied: AgentMigrationTransferSummary["ignoreLinesNotApplied"]): string[] {
+  if (!notApplied) return [];
+  const fileName = (source: AgentMigrationIgnoreLineSource) =>
+    IGNORE_FILE_NAMES.find(([key]) => key === source)?.[1] ?? source;
+  const more = notApplied.count > notApplied.lines.length;
+  const english = notApplied.lines
+    .map((entry) => `${JSON.stringify(entry.line)} in ${fileName(entry.source)} (${IGNORE_LINE_NOT_APPLIED_REASON_TEXT[entry.reason].en})`)
+    .join("; ");
+  const chinese = notApplied.lines
+    .map((entry) => `${fileName(entry.source)} 中的 ${JSON.stringify(entry.line)}（${IGNORE_LINE_NOT_APPLIED_REASON_TEXT[entry.reason].zh}）`)
+    .join("；");
+  return [
+    `${countNoun(notApplied.count, "ignore-file line")} ${notApplied.count === 1 ? "was" : "were"} not applied, so what ${notApplied.count === 1 ? "it names" : "they name"} moved anyway: ${english}${more ? "; …" : ""}.`,
+    `有 ${notApplied.count} 行忽略规则没有生效，${notApplied.count === 1 ? "它" : "它们"}指向的内容照常迁移了：${chinese}${more ? "；…" : ""}。`,
+  ];
+}
+
+/**
+ * Which ignore files the excluded paths came from. A summary without
+ * `excludedIgnoredBySource` is from a Computer that reads only
+ * `.raftmigrateignore`.
+ */
+function describeIgnoredSources(bySource: AgentMigrationTransferSummary["excludedIgnoredBySource"]): {
+  files: string;
+  chineseFiles: string;
+  breakdown: string;
+  chineseBreakdown: string;
+} {
+  if (!bySource) return { files: ".raftmigrateignore", chineseFiles: ".raftmigrateignore", breakdown: "", chineseBreakdown: "" };
+  const used = IGNORE_FILE_NAMES.filter(([key]) => bySource[key].count > 0);
+  const names = used.map(([, name]) => name);
+  // Sources sum to excludedIgnored, so at least one is used; the fallback only
+  // keeps the sentence whole if a summary ever says otherwise.
+  const files = names.length > 0 ? joinWithAnd(names, ", ", " and ") : "the ignore files";
+  const chineseFiles = names.length > 0 ? joinWithAnd(names, "、", " 和 ") : "忽略文件";
+  const perFile = used.length > 1 ? used.map(([key, name]) => `${name} ${bySource[key].count}`) : [];
+  const wildcard = bySource.wildcard.count;
+  // Wildcard matches are a subset of the per-file paths, not another bucket.
+  const breakdown = [
+    perFile.length > 0 ? perFile.join(", ") : null,
+    wildcard > 0 ? `${perFile.length > 0 ? "of which " : ""}${wildcard} through pattern lines` : null,
+  ].filter((part): part is string => part !== null);
+  const chineseBreakdown = [
+    perFile.length > 0 ? perFile.join("，") : null,
+    wildcard > 0 ? `其中 ${wildcard} 个来自通配行` : null,
+  ].filter((part): part is string => part !== null);
+  return {
+    files,
+    chineseFiles,
+    breakdown: breakdown.length > 0 ? ` (${breakdown.join("; ")})` : "",
+    chineseBreakdown: chineseBreakdown.length > 0 ? `（${chineseBreakdown.join("；")}）` : "",
+  };
+}
+
+function joinWithAnd(items: readonly string[], separator: string, lastSeparator: string): string {
+  return items.length > 1 ? `${items.slice(0, -1).join(separator)}${lastSeparator}${items[items.length - 1]}` : items.join("");
+}
+
+function countNoun(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
 }
 
 function formatCompletedReceiptBody(input: {
@@ -163,10 +418,25 @@ function formatCompletedReceiptBody(input: {
 
   const ignored = summary.excludedIgnored;
   const ignoredLargest = ignored?.largest.map((entry) => `${entry.path} (${formatReceiptBytes(entry.bytes)})`).join(", ");
-  const ignoredLines = ignored
+  const ignoredSources = ignored ? describeIgnoredSources(summary.excludedIgnoredBySource) : null;
+  // The source stops counting at the schema bound, so a count at the bound
+  // (and the bytes counted with it) is a lower bound; so is one it marks
+  // partial (it stopped sizing before it was done).
+  const ignoredAtBound = ignored
+    ? ignored.fileCount >= MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT || summary.excludedIgnoredPartial === true
+    : false;
+  const ignoredLines = ignored && ignoredSources
     ? [
-      `Not moved, as listed in .raftmigrateignore: ${ignored.count} paths, ${ignored.fileCount} files (${formatReceiptBytes(ignored.bytes)})${ignoredLargest ? `; largest: ${ignoredLargest}` : ""}. The old workspace is archived on ${input.sourceMachineName} and kept for up to 30 days, so anything missing can be recovered from there.`,
-      `按 .raftmigrateignore 未迁移：${ignored.count} 个路径，${ignored.fileCount} 个文件（${formatReceiptBytes(ignored.bytes)}）。旧工作区归档在 ${input.sourceMachineName} 上，最多保留 30 天，缺了可以从那里找回。`,
+      `Not moved, as listed in ${ignoredSources.files}: ${countNoun(ignored.count, "path")}${ignoredSources.breakdown}, ${ignoredAtBound ? "at least " : ""}${countNoun(ignored.fileCount, "file")} (${formatReceiptBytes(ignored.bytes)}${ignoredAtBound ? " or more" : ""})${ignoredLargest ? `; largest: ${ignoredLargest}` : ""}. The old workspace is archived on ${input.sourceMachineName} and kept for up to 7 days, so anything missing can be recovered from there.`,
+      `按 ${ignoredSources.chineseFiles} 未迁移：${ignored.count} 个路径${ignoredSources.chineseBreakdown}，${ignoredAtBound ? "至少 " : ""}${ignored.fileCount} 个文件（${formatReceiptBytes(ignored.bytes)}${ignoredAtBound ? " 以上" : ""}）。旧工作区归档在 ${input.sourceMachineName} 上，最多保留 7 天，缺了可以从那里找回。`,
+    ]
+    : [];
+  const unreadable = summary.skippedUnreadable;
+  const unreadableNamed = unreadable ? `${unreadable.paths.join(", ")}${unreadable.count > unreadable.paths.length ? ", …" : ""}` : "";
+  const unreadableLines = unreadable
+    ? [
+      `Not moved, because the source had no permission to read them: ${countNoun(unreadable.count, "path")} (${unreadableNamed}). They are still in the old workspace archived on ${input.sourceMachineName} for up to 7 days.`,
+      `没有读取权限、未迁移：${unreadable.count} 个路径（${unreadableNamed}）。它们还在 ${input.sourceMachineName} 上归档的旧工作区里，最多保留 7 天。`,
     ]
     : [];
 
@@ -175,17 +445,20 @@ function formatCompletedReceiptBody(input: {
     `Migration support ref: ${input.supportRef}.`,
     `Moved ${summary.includedFileCount} files (${formatReceiptBytes(summary.includedBytes)}). Filtered ${summary.excludedRegenerableCount} regenerable entries: third-party dependencies ${excluded.thirdPartyDependencies}, caches ${excluded.caches}, build outputs ${excluded.buildArtifacts}, other regenerable files ${excluded.otherRegenerable}.`,
     ...ignoredLines,
+    ...unreadableLines,
+    ...describeIgnoreLinesNotApplied(summary.ignoreLinesNotApplied),
     `The workspace moved successfully.${keyEntrySentence}`,
     `迁移过程中会过滤部分第三方依赖、缓存、构建产物等可重新生成的非关键文件；工作区已迁移${chineseKeyEntrySentence}`,
   ].join("\n");
 }
 
-function wireValue(rawMessage: string, key: string): string | null {
+/** One `key=value` field of a daemon wire message (`CODE:key=value:key=value`). */
+export function wireValue(rawMessage: string, key: string): string | null {
   return rawMessage.match(new RegExp(`(?:^|:)${key}=([^:]*)`))?.[1] ?? null;
 }
 
 /** "path,n;path,n" with URI-encoded paths, as the source daemon reports them. */
-function parseWirePathList(encoded: string | null): Array<{ path: string; value: number }> {
+export function parseWirePathList(encoded: string | null): Array<{ path: string; value: number }> {
   if (!encoded) return [];
   const entries: Array<{ path: string; value: number }> = [];
   for (const item of encoded.split(";").slice(0, 3)) {
@@ -204,12 +477,31 @@ function parseWirePathList(encoded: string | null): Array<{ path: string; value:
   return entries;
 }
 
+/** The failed receipt's line when the failed migration was the agent's one retry. */
+export const AGENT_MIGRATION_RETRY_ALSO_FAILED_LINE = "The automatic retry also failed; a person needs to start the next migration.";
+
 /**
  * A workspace too big to move is the one failure the agent itself can act on.
  * State only what the source already measured while packing (no extra scan),
  * then the next step; which paths to remove is the agent's call.
+ *
+ * `sourceCapabilities` are the source Computer's migration capabilities when
+ * known. A source advertising AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY
+ * (1.0.63+) reads `.raftbackupignore` (1.0.62+), whose lines can also skip a
+ * folder name at any depth, so that file is named; otherwise (older, or
+ * unknown) the `.raftmigrateignore` every version reads.
+ *
+ * A source advertising AGENT_MIGRATION_AGENT_RETRY_CAPABILITY lets the
+ * agent retry the migration itself, once (`raft migration retry`), so the
+ * step ends with that, unless this failed migration already was that retry
+ * (`retry.isRetry`): then a person starts the next one. Missing capabilities
+ * keep the wording every version supports.
  */
-export function formatAgentMigrationWorkspaceSizeLines(rawMessage: string | null | undefined): string[] {
+export function formatAgentMigrationWorkspaceSizeLines(
+  rawMessage: string | null | undefined,
+  sourceCapabilities?: readonly string[] | null,
+  retry?: { isRetry: boolean; targetMachineName: string } | null,
+): string[] {
   if (!rawMessage) return [];
   let measured: string;
   let largest: string;
@@ -236,9 +528,39 @@ export function formatAgentMigrationWorkspaceSizeLines(rawMessage: string | null
   } else {
     return [];
   }
+  const trim = sourceCapabilities?.includes(AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY)
+    ? "To move it, delete what you no longer need or list it in .raftbackupignore (listed paths are not moved; a `**/<name>` line skips every folder with that name)"
+    : "To move it, delete what you no longer need or list it in .raftmigrateignore (listed paths are not moved)";
+  const nextStep = retry?.isRetry
+    ? `${trim}. ${AGENT_MIGRATION_RETRY_ALSO_FAILED_LINE}`
+    : retry && sourceCapabilities?.includes(AGENT_MIGRATION_AGENT_RETRY_CAPABILITY)
+      ? `${trim}, then run \`raft migration retry\` (once; it moves you to ${retry.targetMachineName} again).`
+      : `${trim}, then ask for the migration to be retried.`;
   return [
     largest ? `${measured} ${largestLabel}: ${largest}.` : measured,
-    "To move it, delete what you no longer need or list it in .raftmigrateignore (listed paths are not moved), then ask for the migration to be retried.",
+    nextStep,
+  ];
+}
+
+/**
+ * The source had no permission to read MEMORY.md, notes/ or the workspace
+ * (MIGRATION_WORKSPACE_KEY_PATH_UNREADABLE:path=<URI-encoded>). Retrying
+ * without fixing the permission fails the same way, so say which path.
+ */
+export function formatAgentMigrationKeyPathUnreadableLines(rawMessage: string | null | undefined): string[] {
+  if (!rawMessage?.startsWith("MIGRATION_WORKSPACE_KEY_PATH_UNREADABLE:")) return [];
+  let unreadable: string;
+  try {
+    unreadable = decodeURIComponent(wireValue(rawMessage, "path") ?? "");
+  } catch {
+    return [];
+  }
+  if (!unreadable || unreadable.length > 256 || /[\u0000-\u001f\u007f]/.test(unreadable)) return [];
+  const shown = unreadable === "." ? "the workspace folder" : unreadable;
+  const chineseShown = unreadable === "." ? "工作区目录" : unreadable;
+  return [
+    `The source had no permission to read ${shown}. MEMORY.md and notes/ always move with the agent, so the migration stopped instead of leaving it behind. Make it readable by the agent's user (for example with chown or chmod), then start the migration again.`,
+    `源电脑没有权限读取 ${chineseShown}。MEMORY.md 和 notes/ 必须随 agent 一起迁移，所以迁移停止了，没有把它留下。请让 agent 的用户能读取它（比如用 chown 或 chmod），再重新开始迁移。`,
   ];
 }
 
@@ -250,6 +572,10 @@ export function formatAgentMigrationTerminalReceipt(input: {
   reason?: string | null;
   /** Raw daemon error message; only workspace-size failures add lines from it. */
   detail?: string | null;
+  /** The source Computer's migration capabilities, when known (whether a size failure offers the agent's own retry). */
+  sourceCapabilities?: readonly string[] | null;
+  /** The failed migration was the agent's own retry (retry_of_migration_id set): there is no retry left. */
+  isRetry?: boolean;
   needsAttention?: boolean;
   /** Whether the agent had already been moved to the target when the migration ended. */
   flipped?: boolean;
@@ -278,11 +604,17 @@ export function formatAgentMigrationTerminalReceipt(input: {
       "This migration is no longer the active gate; messages held during it are delivered normally again.",
     ].join("\n");
   }
+  const sizeLines = formatAgentMigrationWorkspaceSizeLines(input.detail, input.sourceCapabilities, {
+    isRetry: input.isRetry === true,
+    targetMachineName: input.targetMachineName,
+  });
+  const keyPathLines = formatAgentMigrationKeyPathUnreadableLines(input.detail);
   return [
     `Migration failed. The migration ${direction} did not complete.`,
     placement,
     `Migration support ref: ${input.supportRef}.${reason}`,
-    ...formatAgentMigrationWorkspaceSizeLines(input.detail),
+    ...keyPathLines,
+    ...(sizeLines.length > 0 ? sizeLines : input.isRetry ? [AGENT_MIGRATION_RETRY_ALSO_FAILED_LINE] : []),
     "This migration has ended; a new migration can be started separately.",
   ].join("\n");
 }
@@ -340,7 +672,7 @@ async function enqueueAgentMigrationReceipt(
     return existingMessage;
   }
 
-  const [message] = await executor.insert(messages).values({
+  const [message] = await insertMessageBody(executor, {
     id: randomUUID(),
     channelId: channel.id,
     senderType: "user",
@@ -416,7 +748,7 @@ export function formatHostedMigrationCompletedReceipt(input: {
         const examples = group.largestPaths.length > 0 ? ` (e.g. ${group.largestPaths.slice(0, 3).join(", ")})` : "";
         return `${group.count} ${HOSTED_SKIP_REASON_LABELS[group.reason]}, ${formatReceiptBytes(group.bytes)}${examples}`;
       }).join("; ")}.`,
-      `The old workspace is archived on ${input.sourceMachineName} and kept for up to 30 days, so anything missing can be recovered from there.`,
+      `The old workspace is archived on ${input.sourceMachineName} and kept for up to 7 days, so anything missing can be recovered from there.`,
     ]
     : [];
   const cleanupLine = input.sourceCleanupPending
@@ -448,20 +780,22 @@ export async function enqueueAgentMigrationCompletedReceipt(
 ): Promise<typeof messages.$inferSelect> {
   if (migration.state !== "completed") throw new Error("MIGRATION_RECEIPT_NOT_COMPLETED");
   if (migration.targetKind === "hosted") throw new Error("MIGRATION_RECEIPT_HOSTED_NEEDS_SUMMARY");
-  return enqueueAgentMigrationReceipt(
-    executor,
-    migration,
-    "completed",
-    formatAgentMigrationCompletedReceipt({
-      sourceMachineName: migration.sourceMachineNameSnapshot,
-      targetMachineName: receiptTargetName(migration),
-      supportRef: migration.supportRef,
-      summary: migration.transferSummary,
-      sourceCleanupPending: !migration.sourceWorkspaceArchivedAt,
-    }),
-    now,
-    hooks,
-  );
+  const nearCap = agentMigrationNearCapUse(migration);
+  const content = formatAgentMigrationCompletedReceipt({
+    sourceMachineName: migration.sourceMachineNameSnapshot,
+    targetMachineName: receiptTargetName(migration),
+    supportRef: migration.supportRef,
+    summary: migration.transferSummary,
+    sourceCleanupPending: !migration.sourceWorkspaceArchivedAt,
+    nearCap,
+  });
+  const message = await enqueueAgentMigrationReceipt(executor, migration, "completed", content, now, hooks);
+  // Only when the stored receipt carries the warning: a receipt written
+  // earlier without it (a replay) gets no notice the agent was never told about.
+  if (nearCap && message.content === content) {
+    await notifyStarterOfAgentMigrationNearCap(executor, migration, nearCap);
+  }
+  return message;
 }
 
 /** The completed receipt of a hosted migration: what came over, what did not, and what to redo. */
@@ -519,8 +853,12 @@ export async function enqueueAgentMigrationFailedReceipt(
   migration: typeof agentMigrations.$inferSelect,
   now: Date,
   hooks: AgentMigrationReceiptEnqueueHooks = {},
+  /** The source Computer's migration capabilities, when the caller has them; missing keeps the wording every version supports. */
+  sourceCapabilities?: readonly string[] | null,
 ): Promise<typeof messages.$inferSelect> {
   if (migration.state !== "failed") throw new Error("MIGRATION_RECEIPT_NOT_FAILED");
+  // The agent's own retry failed too: its starter hears it (the receipt is the agent's).
+  if (migration.retryOfMigrationId) await notifyStarterOfAgentMigrationRetry(migration, "failed", executor);
   return enqueueAgentMigrationReceipt(
     executor,
     migration,
@@ -532,6 +870,8 @@ export async function enqueueAgentMigrationFailedReceipt(
       supportRef: migration.supportRef,
       reason: migration.failureReason ?? migration.transportErrorCode,
       detail: migration.transportErrorMessage,
+      sourceCapabilities,
+      isRetry: migration.retryOfMigrationId !== null,
       // A hosted switch undone because the provider never created the agent
       // leaves it on its Computer, as before the switch.
       flipped: migration.flippedAt !== null && migration.failureReason !== HOSTED_MIGRATION_NOT_CREATED_REASON,

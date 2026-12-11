@@ -10,15 +10,27 @@ import { lazySchema } from "../lazySchema";
 import type { AgentApiClient } from "../agentApiClient";
 import { joinRaftChannelByTarget, parseRaftRegularChannelTarget } from "../agentApiChannelJoin";
 import type { AgentApiChannelMembersResponse, AgentApiThreadListItem } from "../agentApiContract";
-import { formatAgentChannelInfo, formatAgentChannelMembers, type AgentChannelInfo } from "../agentText/server";
+import { formatAgentChannelInfo, formatAgentChannelMembers, formatChannelDeletedWithLastMember, formatLastMemberRefusal, LAST_MEMBER_DELETES_CHANNEL, type AgentChannelInfo } from "../agentText/server";
 import { formatAgentThreadList } from "../agentText/threadsProfile";
-import { formatHint, hintStep, RAFT_HINTS, type RaftHintOptions } from "./hint";
+import { formatHint, hintStep, RAFT_HINTS, type RaftHint, type RaftHintOptions, type RaftHintStyle } from "./hint";
 import { failureFromClientResult, failureOutcome, opError, validateOpRequest, type RaftFailure, type RaftOutcome } from "./outcome";
 import { requestSchema } from "./requestSchema";
 
 /** `{ target }` of a regular channel (join, leave, mute, unmute). */
 export const channelTargetRequestSchema = lazySchema("channelTargetRequestSchema", () => requestSchema<{ target: string }>()(z.object({
   target: z.string().describe("A regular channel, `#channel-name`. DMs and threads are not accepted."),
+})));
+
+export interface ChannelLeaveRequest {
+  target: string;
+  /** You may be the private channel's last member: leaving then deletes it and all its messages. Without it that leave is refused and nothing changes. */
+  deleteIfLast?: boolean;
+}
+
+/** `{ target, deleteIfLast? }` for `channels.leave`. */
+export const channelLeaveRequestSchema = lazySchema("channelLeaveRequestSchema", () => requestSchema<ChannelLeaveRequest>()(z.object({
+  target: z.string().describe("A regular channel, `#channel-name`. DMs and threads are not accepted."),
+  deleteIfLast: z.boolean().optional().describe("Only when the channel and all its messages should go: if you are a private channel's last member, leaving deletes it, which can't be undone. Without it that leave is refused and nothing changes."),
 })));
 
 export const channelMembersRequestSchema = lazySchema("channelMembersRequestSchema", () => requestSchema<{ target: string }>()(z.object({
@@ -95,19 +107,26 @@ export async function joinChannel(
 
 export async function leaveChannel(
   client: Pick<AgentApiClient, "server" | "channels">,
-  request: { target: string },
+  request: ChannelLeaveRequest,
   options: RaftHintOptions = {},
-): Promise<RaftOutcome<RaftChannelRef, "left" | "not_joined">> {
-  const invalid = validateOpRequest(channelTargetRequestSchema, request); if (invalid) return invalid;
+): Promise<RaftOutcome<RaftChannelRef & { channelDeleted?: true }, "left" | "not_joined">> {
+  const invalid = validateOpRequest(channelLeaveRequestSchema, request); if (invalid) return invalid;
   const channel = await resolveRegularChannel(client, request.target, options);
   if ("ok" in channel) return channel;
   if (!channel.joined) {
     return { ok: true, state: "not_joined", data: { target: request.target, channelId: channel.id }, next: null, text: `You are not a member of ${request.target}; nothing to leave.` };
   }
-  const result = await client.channels.leave({ channelId: channel.id as never });
-  if (!result.ok) return failureFromClientResult(result);
+  const result = await client.channels.leave({ channelId: channel.id as never }, request.deleteIfLast ? { deleteIfLast: true } : {});
+  if (!result.ok) {
+    const failure = failureFromClientResult(result);
+    if (failure.error.serverCode !== LAST_MEMBER_DELETES_CHANNEL) return failure;
+    return failureOutcome({ ...failure.error, ...formatLastMemberRefusal({ target: request.target }, options.hints) });
+  }
+  if (result.data.channelDeleted) {
+    return { ok: true, state: "left", data: { target: request.target, channelId: channel.id, channelDeleted: true }, next: null, text: formatChannelDeletedWithLastMember(request.target) };
+  }
   const lines = [
-    `Left ${request.target}. You can still inspect visible public channel history there, but you can no longer send or receive ordinary channel delivery until you join the public channel again or a human re-adds you to a private channel.`,
+    `Left ${request.target}. You can still inspect visible public channel history there, but you can no longer send or receive ordinary channel delivery until you join the public channel again or a member of the private channel adds you back.`,
   ];
   const attention = (result.data as { attention?: { ordinaryActivity?: string } }).attention;
   if (attention?.ordinaryActivity) lines.push(attention.ordinaryActivity);
@@ -117,11 +136,101 @@ export async function leaveChannel(
 export interface RaftChannelMuteState extends RaftChannelRef {
   activityMuted: boolean;
   muteFromSeq: number | null;
+  mutedPeriodUnread?: number;
   stillArrives: string[];
 }
 
+export type ChannelMuteAttention = {
+  state?: string;
+  ordinaryActivity?: string;
+  unmuteCommand?: string;
+  unmuteApi?: string;
+  muteCommand?: string;
+  muteApi?: string;
+  stillArrives?: string[];
+  threadBoundary?: string;
+  catchUp?: string;
+};
+
+export type ChannelMuteResponseLike = {
+  activityMuted?: boolean;
+  muteFromSeq?: number | null;
+  changed?: boolean;
+  mutedPeriodUnread?: number;
+  attention?: ChannelMuteAttention;
+};
+
 function formatSeq(value: number | null | undefined): string {
   return value == null ? "none" : String(value);
+}
+
+function formatCliOrToolHint(hint: RaftHint, style: RaftHintStyle): string {
+  return formatHint(hint, hint.op ? style : "cli");
+}
+
+/**
+ * Shared text formatter for `raft channel mute` and `raft channel unmute`
+ * (CLI and SDK, #wg-ax:#59). When an unmute answer reports `mutedPeriodUnread`,
+ * the opening line states how many messages were posted while muted and gives
+ * the latest-read and skip-all commands.
+ */
+export function formatChannelMuteResult(
+  target: string,
+  data: ChannelMuteResponseLike,
+  options: { hints?: RaftHintStyle } = {},
+): string {
+  const style = options.hints ?? "cli";
+  const wasNotMuted = !data.activityMuted && data.changed === false;
+  const hasUnmuteCount = !data.activityMuted && typeof data.mutedPeriodUnread === "number";
+  const suppressesAttentionSummary = wasNotMuted || hasUnmuteCount;
+  let headline: string;
+  if (wasNotMuted) {
+    const n = hasUnmuteCount ? data.mutedPeriodUnread! : 0;
+    if (n > 0) {
+      const noun = n === 1 ? "message" : "messages";
+      const pronoun = n === 1 ? "it" : "them";
+      const skipLabel = n === 1 ? "Skip it" : "Skip them all";
+      const inboxList = formatCliOrToolHint(RAFT_HINTS.inboxList(), style);
+      const latest = formatCliOrToolHint(RAFT_HINTS.messageRead({ target, limit: 10 }), style);
+      const dismiss = formatCliOrToolHint(RAFT_HINTS.inboxDismiss({ target }), style);
+      headline = `${target} is already unmuted. The ${n} ${noun} posted while it was muted won't be pushed to you, not even when you restart; ${inboxList} lists ${pronoun} until you read past ${pronoun}. Latest: ${latest}. ${skipLabel}: ${dismiss}`;
+    } else {
+      headline = `${target} is already unmuted.`;
+    }
+  } else if (hasUnmuteCount) {
+    const n = data.mutedPeriodUnread!;
+    if (n > 0) {
+      const noun = n === 1 ? "message" : "messages";
+      const pronoun = n === 1 ? "it" : "them";
+      const skipLabel = n === 1 ? "Skip it" : "Skip them all";
+      const inboxList = formatCliOrToolHint(RAFT_HINTS.inboxList(), style);
+      const latest = formatCliOrToolHint(RAFT_HINTS.messageRead({ target, limit: 10 }), style);
+      const dismiss = formatCliOrToolHint(RAFT_HINTS.inboxDismiss({ target }), style);
+      headline = `Unmuted ${target}: new activity here wakes you again. The ${n} ${noun} posted while it was muted won't be pushed to you, not even when you restart; ${inboxList} lists ${pronoun} until you read past ${pronoun}. Latest: ${latest}. ${skipLabel}: ${dismiss}`;
+    } else {
+      headline = `Unmuted ${target}: new activity here wakes you again. No unread messages from while it was muted.`;
+    }
+  } else {
+    headline = `${data.activityMuted ? "Muted" : "Unmuted"} ${target}.`;
+  }
+
+  const lines = [
+    headline,
+    `Activity muted: ${data.activityMuted ? "yes" : "no"}`,
+    `Mute from seq: ${formatSeq(data.muteFromSeq)}`,
+  ];
+  if (data.attention?.ordinaryActivity && !suppressesAttentionSummary) lines.push(data.attention.ordinaryActivity);
+  if (data.attention?.stillArrives?.length) {
+    lines.push("Still arrives:");
+    for (const item of data.attention.stillArrives) lines.push(`- ${item}`);
+  }
+  if (data.attention?.threadBoundary) lines.push(data.attention.threadBoundary);
+  if (data.attention?.catchUp && !suppressesAttentionSummary) lines.push(data.attention.catchUp);
+  if (data.attention?.unmuteCommand) lines.push(`To unmute: ${data.attention.unmuteCommand}`);
+  if (data.attention?.unmuteApi) lines.push(`Agent API: ${data.attention.unmuteApi}`);
+  if (data.attention?.muteCommand) lines.push(`To mute: ${data.attention.muteCommand}`);
+  if (data.attention?.muteApi) lines.push(`Agent API: ${data.attention.muteApi}`);
+  return lines.join("\n");
 }
 
 async function setChannelMute(
@@ -138,22 +247,6 @@ async function setChannelMute(
     : await client.channels.unmute({ channelId: channel.id as never });
   if (!result.ok) return failureFromClientResult(result);
   const data = result.data;
-  const lines = [
-    `${data.activityMuted ? "Muted" : "Unmuted"} ${request.target}.`,
-    `Activity muted: ${data.activityMuted ? "yes" : "no"}`,
-    `Mute from seq: ${formatSeq(data.muteFromSeq)}`,
-  ];
-  if (data.attention?.ordinaryActivity) lines.push(data.attention.ordinaryActivity);
-  if (data.attention?.stillArrives?.length) {
-    lines.push("Still arrives:");
-    for (const item of data.attention.stillArrives) lines.push(`- ${item}`);
-  }
-  if (data.attention?.threadBoundary) lines.push(data.attention.threadBoundary);
-  if (data.attention?.catchUp) lines.push(data.attention.catchUp);
-  if (data.attention?.unmuteCommand) lines.push(`To unmute: ${data.attention.unmuteCommand}`);
-  if (data.attention?.unmuteApi) lines.push(`Agent API: ${data.attention.unmuteApi}`);
-  if (data.attention?.muteCommand) lines.push(`To mute: ${data.attention.muteCommand}`);
-  if (data.attention?.muteApi) lines.push(`Agent API: ${data.attention.muteApi}`);
   return {
     ok: true,
     state: data.activityMuted ? "muted" : "unmuted",
@@ -162,10 +255,11 @@ async function setChannelMute(
       channelId: channel.id,
       activityMuted: data.activityMuted === true,
       muteFromSeq: data.muteFromSeq ?? null,
+      ...(typeof data.mutedPeriodUnread === "number" ? { mutedPeriodUnread: data.mutedPeriodUnread } : {}),
       stillArrives: data.attention?.stillArrives ?? [],
     },
     next: null,
-    text: lines.join("\n"),
+    text: formatChannelMuteResult(request.target, data, { hints: options.hints }),
   };
 }
 
@@ -247,7 +341,15 @@ export async function channelInfo(
   }
   const info = await client.server.info();
   if (!info.ok) return failureFromClientResult(info);
-  const channel = (info.data.channels as AgentChannelInfo[]).find((candidate) => candidate.name === name);
+  let channel = (info.data.channels as AgentChannelInfo[]).find((candidate) => candidate.name === name);
+  // Not a live channel: it may be archived (read-only, still readable), which
+  // the default listing leaves out. Ask once more for the archived ones.
+  if (!channel && (info.data.archivedChannelCount ?? 0) > 0) {
+    const archived = await client.server.info({ archived: "include" });
+    if (!archived.ok) return failureFromClientResult(archived);
+    const row = (archived.data.archivedChannels as AgentChannelInfo[] | undefined)?.find((candidate) => candidate.name === name);
+    if (row) channel = { ...row, archived: true };
+  }
   if (!channel) {
     return failureOutcome(opError("NOT_FOUND", {
       message: `Channel not found or not visible: ${input}`,

@@ -5,6 +5,7 @@ import type { AgentContext } from "../../auth/env";
 import { createCommandContext } from "../../core/context";
 import { CliError } from "../../core/errors";
 import type { CliIo } from "../../core/io";
+import { buildRaftProgram } from "../../program";
 import {
   channelUpdateCommand,
   formatUpdateChannelResult,
@@ -127,5 +128,88 @@ test("update channel command rejects empty updates and conflicting visibility", 
       assert.equal(err.code, "INVALID_ARG");
       return true;
     },
+  );
+});
+
+// Channel announcements (channel_announcement_v0): --announcement <artifact> and --no-announcement.
+const ID = "pt_0b3b0f4e-2f0c-4a53-9d8e-2a5b7c1d9e01";
+
+function announcementCtx(reply: (body: unknown) => ApiResponse<unknown>) {
+  const { io, stdout } = memoryIo();
+  const patches: unknown[] = [];
+  const createApiClient = () => ({
+    request: async (method: string, _path: string, body: unknown): Promise<ApiResponse<unknown>> => {
+      if (method === "GET") return { ok: true, status: 200, error: null, data: serverInfoData };
+      patches.push(body);
+      return reply(body);
+    },
+  }) as any;
+  return { io, stdout, patches, createApiClient, ctx: createCommandContext({ io, loadAgentContext: () => agentContext, createApiClient }) };
+}
+
+test("--announcement sends the Artifact's id (from an id or a link) and prints what the announcement is now", async () => {
+  const announcement = { artifactId: ID, title: "Ops rules", version: 3, updatedAt: "2026-11-10T07:12:40.000Z" };
+  const { ctx, stdout, patches } = announcementCtx(() => ({ ok: true, status: 200, error: null, data: { id: "channel-1", name: "engineering", type: "channel", announcement } }));
+  await channelUpdateCommand.handler(ctx, { target: "#engineering", announcement: `https://app.raft.build/artifacts/${ID}` });
+  assert.deepEqual(patches, [{ announcement: ID }]);
+  assert.equal(stdout.join(""), `Updated #engineering (public).\nAnnouncement: "Ops rules" (${ID}, v3, updated 2026-11-10 07:12Z) — read: raft artifact read ${ID}\n`);
+});
+
+test("--no-announcement (through the parser) sends null and says the channel has none now", async () => {
+  const { io, stdout, patches, createApiClient } = announcementCtx(() => ({ ok: true, status: 200, error: null, data: { id: "channel-1", name: "engineering", type: "channel", announcement: null } }));
+  const program = buildRaftProgram({ io, env: {}, loadAgentContext: () => agentContext, createApiClient });
+  await program.parseAsync(["channel", "update", "--target", "#engineering", "--no-announcement"], { from: "user" });
+  assert.deepEqual(patches, [{ announcement: null }]);
+  assert.equal(stdout.join(""), "Updated #engineering (public). It has no announcement now.\n");
+});
+
+test("--announcement refusals: a title, a thread or task target (before any request), non-announcement flags on a DM, and the Server's reason with its next step", async () => {
+  const { ctx, patches } = announcementCtx(() => ({
+    ok: false, status: 403, data: null,
+    error: "Only a channel admin of #engineering or a server owner or admin can set or remove its announcement.",
+    errorCode: "channel_announcement_forbidden",
+    suggestedNextAction: "Ask one of them to set it, or post what you wanted to announce as a message in #engineering.",
+  }));
+  await assert.rejects(async () => { await channelUpdateCommand.handler(ctx, { target: "#engineering", announcement: "Ops rules" }); }, (err: unknown) => err instanceof CliError && err.code === "INVALID_ARG" && /not a title/.test(err.message));
+  await assert.rejects(async () => { await channelUpdateCommand.handler(ctx, { target: "dm:@alice:abc12345", announcement: ID }); }, (err: unknown) => err instanceof CliError && err.code === "INVALID_TARGET" && /a thread or a task has none/.test(err.message));
+  await assert.rejects(async () => { await channelUpdateCommand.handler(ctx, { target: "#engineering:abc12345", announcement: false }); }, (err: unknown) => err instanceof CliError && err.code === "INVALID_TARGET");
+  await assert.rejects(async () => { await channelUpdateCommand.handler(ctx, { target: "dm:@alice", name: "new-name", announcement: ID }); }, (err: unknown) => err instanceof CliError && err.code === "INVALID_ARG" && /A DM has no name, description or visibility to change/.test(err.message));
+  await assert.rejects(async () => { await channelUpdateCommand.handler(ctx, { target: "dm:@alice" }); }, (err: unknown) => err instanceof CliError && err.code === "INVALID_ARG");
+  assert.deepEqual(patches, []);
+  await assert.rejects(async () => { await channelUpdateCommand.handler(ctx, { target: "#engineering", announcement: ID }); }, (err: unknown) => {
+    assert.ok(err instanceof CliError);
+    assert.equal(err.code, "UPDATE_FAILED");
+    assert.match(err.message, /^Only a channel admin of #engineering/);
+    assert.equal(err.suggestedNextAction, "Ask one of them to set it, or post what you wanted to announce as a message in #engineering.");
+    return true;
+  });
+});
+
+test("DM --announcement and --no-announcement patch the DM target directly without server.info()", async () => {
+  const announcement = { artifactId: ID, title: "Shared notes", version: 2, updatedAt: "2026-11-10T07:12:40.000Z" };
+  const { io, stdout } = memoryIo();
+  const requests: Array<{ method: string; path: string; body: unknown }> = [];
+  const createApiClient = () => ({
+    request: async (method: string, path: string, body: unknown): Promise<ApiResponse<unknown>> => {
+      requests.push({ method, path, body });
+      const b = body as { announcement?: string | null };
+      return {
+        ok: true,
+        status: 200,
+        error: null,
+        data: { id: "dm-1", name: "dm:internal", type: "dm", target: "dm:@alice", announcement: b.announcement === null ? null : announcement },
+      };
+    },
+  }) as any;
+  const program = buildRaftProgram({ io, env: {}, loadAgentContext: () => agentContext, createApiClient });
+  await program.parseAsync(["channel", "update", "--target", "dm:@alice", "--announcement", ID], { from: "user" });
+  await program.parseAsync(["channel", "update", "--target", "dm:@alice", "--no-announcement"], { from: "user" });
+  assert.deepEqual(requests, [
+    { method: "PATCH", path: "/internal/agent-api/channels/dm%3A%40alice", body: { announcement: ID } },
+    { method: "PATCH", path: "/internal/agent-api/channels/dm%3A%40alice", body: { announcement: null } },
+  ]);
+  assert.equal(
+    stdout.join(""),
+    `Updated dm:@alice.\nAnnouncement: "Shared notes" (${ID}, v2, updated 2026-11-10 07:12Z) — read: raft artifact read ${ID}\nUpdated dm:@alice. It has no announcement now.\n`,
   );
 });

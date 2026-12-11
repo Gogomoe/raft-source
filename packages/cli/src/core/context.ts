@@ -4,13 +4,24 @@ import {
   loadAgentContext,
   type AgentContext,
 } from "../auth/env";
+import type { CliContinuationOptions } from "../commands/continuation/_runtime";
 import type { CliIo } from "./io";
 import { defaultCliIo } from "./io";
-import { CliError, type CliErrorCode } from "./errors";
+import { CliError, listedCliErrorCode } from "./errors";
 
 export interface CommandContext {
   io: CliIo;
   env: NodeJS.ProcessEnv;
+  /** The runtime's continuation options (tests): what a command that can pause runs with. */
+  continuations?: CliContinuationOptions;
+  /** The clock of local records that expire (a held artifact push), when a test sets one; else Date.now. */
+  now?: () => number;
+  /**
+   * Set before the handler when the command's guidance was just printed and
+   * it asks whether to run (CommandSpec.guidanceAsk): the handler asks before
+   * it sends anything.
+   */
+  guidanceAsk?: boolean;
   loadAgentContext(): AgentContext;
   createApiClient(agentContext: AgentContext): ApiClient;
 }
@@ -20,6 +31,10 @@ export interface CommandRuntimeOptions {
   env?: NodeJS.ProcessEnv;
   loadAgentContext?: (env?: NodeJS.ProcessEnv) => AgentContext;
   createApiClient?: (agentContext: AgentContext) => ApiClient;
+  /** Commands that pause for an answer, and `cont` (commands/continuation): the table, store and clock (tests). */
+  continuations?: CliContinuationOptions;
+  /** The clock of local records that expire (a held artifact push): tests. */
+  now?: () => number;
 }
 
 function bootstrapSuggestedNextAction(code: string): string | undefined {
@@ -51,13 +66,15 @@ export function createCommandContext(options: CommandRuntimeOptions = {}): Comma
   return {
     io,
     env,
+    ...(options.continuations ? { continuations: options.continuations } : {}),
+    ...(options.now ? { now: options.now } : {}),
     loadAgentContext() {
       try {
         return loadContext(env);
       } catch (err) {
         if (err instanceof AgentBootstrapError) {
           throw new CliError({
-            code: err.code as CliErrorCode,
+            code: listedCliErrorCode(err.code),
             message: err.message,
             cause: err,
             suggestedNextAction: bootstrapSuggestedNextAction(err.code),

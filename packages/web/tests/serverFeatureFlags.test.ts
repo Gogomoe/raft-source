@@ -2,16 +2,16 @@ import assert from "node:assert/strict";
 import "./helpers/domSetup";
 
 import {
-  CHANNEL_MANAGER_ROLE_ACTIONS_FEATURE_FLAG_KEY,
-  PROVIDER_CONNECTIONS_FEATURE_FLAG_KEY,
+  CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY,
   SLACK_BRIDGE_FEATURE_FLAG_KEYS,
+  WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY,
+  CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY,
 } from "@botiverse/raft-shared";
 import api from "../src/api/client";
 import { connectSocket, getSocket, resetSocket } from "../src/api/socket";
 import { useAuthStore } from "../src/store/authStore";
 import { useServerStore } from "../src/store/serverStore";
 import {
-  ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY,
   REGISTERED_SERVER_FEATURE_FLAG_KEYS,
   getServerFeatureFlagSnapshot,
   prefetchServerFeatureFlags,
@@ -22,23 +22,29 @@ import {
   resetServerFeatureFlagsForTests,
   setServerFeatureFlagForTests,
   setServerFeatureFlagRetryBackoffForTests,
-  ACTIVITY_OVERVIEW_WEB_FLAG_KEY,
-  THREAD_UNREAD_BADGE_FLAG_KEY,
-  ACTIVITY_CONVERSATION_LIST_FLAG_KEY,
+  INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY,
+  CHAT_OBJECT_WINDOW_FLAG_KEY,
+  INBOX_READ_INPLACE_FLAG_KEY,
+  INBOX_MESSAGE_INPLACE_FLAG_KEY,
+  INBOX_ROW_POSITION_FLAG_KEY,
+  HUMAN_AVATAR_BUILDER_FEATURE_FLAG_KEY,
+  REFERRAL_SOURCE_PROMPT_FEATURE_FLAG_KEY,
+  MOBILE_PHONE_HEADER_ACTION_FLAG_KEY,
 } from "../src/store/serverFeatureFlags";
 
 const originalPost = api.post.bind(api);
 const originalAuthState = useAuthStore.getState();
 const originalServerState = useServerStore.getState();
 
-test("provider connections are registered and fail closed before server evaluation", () => {
-  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(PROVIDER_CONNECTIONS_FEATURE_FLAG_KEY));
-  assert.equal(readServerFeatureFlag("server-a", PROVIDER_CONNECTIONS_FEATURE_FLAG_KEY), false);
+test("provider connections are no longer a web flag", () => {
+  // Retired with the feature (#raft-feature-flag:#11): the web neither
+  // evaluates nor reads provider_connections_v0.
+  assert.ok(!(REGISTERED_SERVER_FEATURE_FLAG_KEYS as readonly string[]).includes("provider_connections_v0"));
 });
 
 test("flag state distinguishes loading from a resolved disabled result", async () => {
   assert.equal(
-    readServerFeatureFlagState("server-a", ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY),
+    readServerFeatureFlagState("server-a", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY),
     "loading",
   );
   api.post = (async () => ({ data: { evaluations: [] } })) as typeof api.post;
@@ -46,14 +52,9 @@ test("flag state distinguishes loading from a resolved disabled result", async (
   await prefetchServerFeatureFlags("server-a");
 
   assert.equal(
-    readServerFeatureFlagState("server-a", ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY),
+    readServerFeatureFlagState("server-a", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY),
     "disabled",
   );
-});
-
-test("channel-manager role actions are registered and fail closed before server evaluation", () => {
-  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(CHANNEL_MANAGER_ROLE_ACTIONS_FEATURE_FLAG_KEY));
-  assert.equal(readServerFeatureFlag("server-a", CHANNEL_MANAGER_ROLE_ACTIONS_FEATURE_FLAG_KEY), false);
 });
 
 test("Slack Bridge master gate is registered and fail-closed before server evaluation", () => {
@@ -61,19 +62,83 @@ test("Slack Bridge master gate is registered and fail-closed before server evalu
   assert.equal(readServerFeatureFlag("server-a", SLACK_BRIDGE_FEATURE_FLAG_KEYS.master), false);
 });
 
-test("Activity overview is registered and fail closed before server evaluation", () => {
-  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(ACTIVITY_OVERVIEW_WEB_FLAG_KEY));
-  assert.equal(readServerFeatureFlag("server-a", ACTIVITY_OVERVIEW_WEB_FLAG_KEY), false);
+test("retired flags are not registered: the web never asks for them (#raft-architecture:#32)", () => {
+  for (const key of ["activity_overview_web_v0", "app_bot_ui_v0", "bulk_change_model_web_v0", "thread_unread_badge_v0", "sidebar_mark_all_read_v0", "computers_rack_overview_v0", "agent_upgrade_card", "server_guest_v0", "external_channels_v1", "artifact_mini_window_v0", "deep_links_v1", "web_preview_v0", "desktop_web_preview_view_v0", "agent_usage_v0", "drafts_section_v0"]) {
+    assert.equal((REGISTERED_SERVER_FEATURE_FLAG_KEYS as readonly string[]).includes(key), false, key);
+  }
 });
 
-test("thread-unread badge is registered and fail closed before server evaluation", () => {
-  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(THREAD_UNREAD_BADGE_FLAG_KEY));
-  assert.equal(readServerFeatureFlag("server-a", THREAD_UNREAD_BADGE_FLAG_KEY), false);
+test("interactive link cards are registered under the server's key and fail closed before server evaluation", () => {
+  assert.equal(INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY, "interactive_link_cards");
+  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY));
+  assert.equal(readServerFeatureFlag("server-a", INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY), false);
 });
 
-test("activity conversation list is registered and fail closed before server evaluation", () => {
-  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(ACTIVITY_CONVERSATION_LIST_FLAG_KEY));
-  assert.equal(readServerFeatureFlag("server-a", ACTIVITY_CONVERSATION_LIST_FLAG_KEY), false);
+test("action_card_spec is not registered: the web renders every card from its spec and never asks for the flag", () => {
+  assert.equal((REGISTERED_SERVER_FEATURE_FLAG_KEYS as readonly string[]).includes("action_card_spec"), false);
+});
+
+test("workspace artifacts is registered and fail closed before server evaluation", () => {
+  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY));
+  assert.equal(readServerFeatureFlag("server-a", WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY), false);
+});
+
+test("auth_second_factor_v1 is retired: the web no longer registers or reads it", () => {
+  assert.ok(!REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes("auth_second_factor_v1"));
+});
+
+test("account deletion is not a web flag any more: account_deletion_v0 was retired (#raft-architecture:#32)", () => {
+  assert.equal(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes("account_deletion_v0" as never), false);
+});
+
+test("agent read progress is removed: the web no longer registers agent_read_progress_v0 (#raft-feature-flag:#9)", () => {
+  assert.equal(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes("agent_read_progress_v0" as never), false);
+});
+
+test("Chat object windows are registered under the migration's key and fail closed before server evaluation", () => {
+  assert.equal(CHAT_OBJECT_WINDOW_FLAG_KEY, "chat_object_window_v0");
+  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(CHAT_OBJECT_WINDOW_FLAG_KEY));
+  assert.equal(readServerFeatureFlag("server-a", CHAT_OBJECT_WINDOW_FLAG_KEY), false);
+});
+
+test("desktop browser Raft sign-in is no longer read: the web does not register desktop_browser_raft_sign_in_v0 (#raft-feature-flag:#22)", () => {
+  assert.equal(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes("desktop_browser_raft_sign_in_v0" as never), false);
+});
+
+test("inbox read in place is registered under the migration's key and fail closed before server evaluation", () => {
+  assert.equal(INBOX_READ_INPLACE_FLAG_KEY, "inbox_read_inplace_v1");
+  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(INBOX_READ_INPLACE_FLAG_KEY));
+  assert.equal(readServerFeatureFlag("server-a", INBOX_READ_INPLACE_FLAG_KEY), false);
+});
+
+test("inbox message in place is registered under the migration's key and fail closed before server evaluation", () => {
+  assert.equal(INBOX_MESSAGE_INPLACE_FLAG_KEY, "inbox_message_inplace_v1");
+  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(INBOX_MESSAGE_INPLACE_FLAG_KEY));
+  assert.equal(readServerFeatureFlag("server-a", INBOX_MESSAGE_INPLACE_FLAG_KEY), false);
+});
+
+test("inbox row position is registered under the migration's key and fail closed before server evaluation", () => {
+  assert.equal(INBOX_ROW_POSITION_FLAG_KEY, "inbox_row_position_v1");
+  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(INBOX_ROW_POSITION_FLAG_KEY));
+  assert.equal(readServerFeatureFlag("server-a", INBOX_ROW_POSITION_FLAG_KEY), false);
+});
+
+test("Claude limit resets are registered under the shared key and fail closed before server evaluation", () => {
+  assert.equal(CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY, "claude_limit_reset_v2");
+  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY));
+  assert.equal(readServerFeatureFlag("server-a", CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY), false);
+});
+
+test("the referral source prompt is registered under the shared key and fail closed before server evaluation", () => {
+  assert.equal(REFERRAL_SOURCE_PROMPT_FEATURE_FLAG_KEY, "referral_source_prompt_v0");
+  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(REFERRAL_SOURCE_PROMPT_FEATURE_FLAG_KEY));
+  assert.equal(readServerFeatureFlag("server-a", REFERRAL_SOURCE_PROMPT_FEATURE_FLAG_KEY), false);
+});
+
+test("the human avatar builder is registered under the shared key and fail closed before server evaluation", () => {
+  assert.equal(HUMAN_AVATAR_BUILDER_FEATURE_FLAG_KEY, "human_avatar_builder_v0");
+  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(HUMAN_AVATAR_BUILDER_FEATURE_FLAG_KEY));
+  assert.equal(readServerFeatureFlag("server-a", HUMAN_AVATAR_BUILDER_FEATURE_FLAG_KEY), false);
 });
 
 afterEach(() => {
@@ -99,7 +164,7 @@ test("registered server flags evaluate once as one batch and repeated consumers 
       data: {
         evaluations: REGISTERED_SERVER_FEATURE_FLAG_KEYS.map((key) => ({
           key,
-          enabled: key === ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY,
+          enabled: key === CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY,
         })),
       },
     };
@@ -107,7 +172,7 @@ test("registered server flags evaluate once as one batch and repeated consumers 
 
   for (let index = 0; index < 100; index += 1) {
     assert.equal(
-      readServerFeatureFlag("server-a", ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY),
+      readServerFeatureFlag("server-a", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY),
       false,
       "message consumers stay fail-closed while the one batch is pending",
     );
@@ -124,23 +189,41 @@ test("registered server flags evaluate once as one batch and repeated consumers 
   assert.equal(second, third);
   assert.equal(postCalls, 1);
   assert.equal(first.resolved, true);
-  assert.equal(first.values[ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY], true);
+  assert.equal(first.values[CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY], true);
   assert.equal(
-    readServerFeatureFlagState("server-a", ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY),
+    readServerFeatureFlagState("server-a", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY),
     "enabled",
   );
   assert.equal(
-    getServerFeatureFlagSnapshot("server-a").values[ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY],
+    getServerFeatureFlagSnapshot("server-a").values[CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY],
     true,
   );
   for (let index = 0; index < 100; index += 1) {
     assert.equal(
-      readServerFeatureFlag("server-a", ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY),
+      readServerFeatureFlag("server-a", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY),
       true,
       "new message consumers read the resolved cache without another request",
     );
   }
   assert.equal(postCalls, 1);
+});
+
+test("the phone head's action flag is the App's key, and a flag on keeps its variant (trimmed); one off has none", async () => {
+  assert.equal(MOBILE_PHONE_HEADER_ACTION_FLAG_KEY, "mobile_phone_header_action_v0");
+  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(MOBILE_PHONE_HEADER_ACTION_FLAG_KEY));
+  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.length <= 50, "one evaluate takes at most 50 keys");
+  api.post = (async () => ({
+    data: {
+      evaluations: [
+        { key: MOBILE_PHONE_HEADER_ACTION_FLAG_KEY, enabled: true, variant: " tasks,details " },
+        { key: CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, enabled: false, variant: "tasks" },
+      ],
+    },
+  })) as typeof api.post;
+  const snapshot = await prefetchServerFeatureFlags("server-a");
+  assert.equal(snapshot.values[MOBILE_PHONE_HEADER_ACTION_FLAG_KEY], true);
+  assert.deepEqual(snapshot.variants, { [MOBILE_PHONE_HEADER_ACTION_FLAG_KEY]: "tasks,details" });
+  assert.deepEqual(getServerFeatureFlagSnapshot("server-b").variants, {}, "nothing before an answer");
 });
 
 test("transient batch evaluate failures retry once before resolving the server cache", async () => {
@@ -157,7 +240,7 @@ test("transient batch evaluate failures retry once before resolving the server c
     if (postCalls === 1) throw new Error("transient feature flag failure");
     return {
       data: {
-        evaluations: [{ key: ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY, enabled: true }],
+        evaluations: [{ key: CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, enabled: true }],
       },
     };
   }) as typeof api.post;
@@ -172,9 +255,9 @@ test("transient batch evaluate failures retry once before resolving the server c
   assert.equal(second, third);
   assert.equal(postCalls, 2);
   assert.equal(first.resolved, true);
-  assert.equal(first.values[ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY], true);
+  assert.equal(first.values[CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY], true);
   assert.equal(
-    readServerFeatureFlag("server-a", ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY),
+    readServerFeatureFlag("server-a", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY),
     true,
     "one transient failure must not pin registered flags false for the session",
   );
@@ -214,7 +297,7 @@ test("server flag cache is scoped per server and repeated request failures resol
     if (serverId === "server-b") throw new Error("feature flag service unavailable");
     return {
       data: {
-        evaluations: [{ key: ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY, enabled: true }],
+        evaluations: [{ key: CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, enabled: true }],
       },
     };
   }) as typeof api.post;
@@ -225,16 +308,16 @@ test("server flag cache is scoped per server and repeated request failures resol
   await prefetchServerFeatureFlags("server-b");
 
   assert.deepEqual(requestedServers, ["server-a", "server-b", "server-b"]);
-  assert.equal(serverA.values[ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY], true);
+  assert.equal(serverA.values[CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY], true);
   assert.equal(serverB.resolved, true);
   assert.equal(serverB.resolution, "undetermined");
   assert.equal(
-    readServerFeatureFlagState("server-b", ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY),
+    readServerFeatureFlagState("server-b", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY),
     "undetermined",
     "a terminal evaluation failure must not masquerade as a disabled flag",
   );
   assert.equal(
-    readServerFeatureFlag("server-b", ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY),
+    readServerFeatureFlag("server-b", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY),
     false,
     "undetermined flags remain fail-closed for existing boolean consumers",
   );
@@ -259,7 +342,7 @@ test("Lab readback stays determinate when the batch evaluator is undetermined", 
     serverLabVersion: 1,
     masterEnabled: true,
     labs: [{
-      key: ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY,
+      key: CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY,
       name: "Attachment comments",
       description: "Attachment comments.",
       state: "open",
@@ -269,11 +352,11 @@ test("Lab readback stays determinate when the batch evaluator is undetermined", 
   });
 
   assert.equal(
-    readServerFeatureFlagState("server-a", ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY),
+    readServerFeatureFlagState("server-a", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY),
     "enabled",
   );
   assert.equal(
-    readServerFeatureFlagState("server-a", PROVIDER_CONNECTIONS_FEATURE_FLAG_KEY),
+    readServerFeatureFlagState("server-a", WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY),
     "undetermined",
   );
 });
@@ -284,7 +367,7 @@ test("Lab readback stays determinate while the batch evaluator is still loading"
     serverLabVersion: 1,
     masterEnabled: true,
     labs: [{
-      key: ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY,
+      key: CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY,
       name: "Attachment comments",
       description: "Attachment comments.",
       state: "open",
@@ -297,7 +380,7 @@ test("Lab readback stays determinate while the batch evaluator is still loading"
     serverLabVersion: 1,
     masterEnabled: true,
     labs: [{
-      key: ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY,
+      key: CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY,
       name: "Attachment comments",
       description: "Attachment comments.",
       state: "open",
@@ -307,15 +390,15 @@ test("Lab readback stays determinate while the batch evaluator is still loading"
   });
 
   assert.equal(
-    readServerFeatureFlagState("server-enabled", ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY),
+    readServerFeatureFlagState("server-enabled", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY),
     "enabled",
   );
   assert.equal(
-    readServerFeatureFlagState("server-disabled", ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY),
+    readServerFeatureFlagState("server-disabled", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY),
     "disabled",
   );
   assert.equal(
-    readServerFeatureFlagState("server-enabled", PROVIDER_CONNECTIONS_FEATURE_FLAG_KEY),
+    readServerFeatureFlagState("server-enabled", WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY),
     "loading",
   );
 });
@@ -343,7 +426,7 @@ test("Lab readback-derived flag values win over slower evaluator responses", asy
     serverLabVersion: 3,
     masterEnabled: true,
     labs: [{
-      key: ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY,
+      key: CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY,
       name: "Attachment comments",
       description: "Attachment comments.",
       state: "open",
@@ -352,18 +435,18 @@ test("Lab readback-derived flag values win over slower evaluator responses", asy
     }],
   });
 
-  assert.equal(readServerFeatureFlag("server-a", ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY), true);
+  assert.equal(readServerFeatureFlag("server-a", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY), true);
 
   await refreshServerFeatureFlags("server-a");
 
   assert.equal(postCalls, 2);
   assert.equal(
-    readServerFeatureFlag("server-a", ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY),
+    readServerFeatureFlag("server-a", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY),
     true,
     "a delayed evaluator refresh must not resurrect the older Lab gate result",
   );
   assert.equal(
-    readServerFeatureFlagState("server-a", ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY),
+    readServerFeatureFlagState("server-a", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY),
     "enabled",
     "the Lab-derived state stays authoritative after batch evaluation resolves",
   );
@@ -417,12 +500,12 @@ test("socket lifecycle prefetches the registered server flags", async () => {
 test("logout invalidates the resolved server feature-flag session cache", () => {
   setServerFeatureFlagForTests(
     "server-before-logout",
-    ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY,
+    CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY,
     true,
   );
   assert.equal(getServerFeatureFlagSnapshot("server-before-logout").resolved, true);
   assert.equal(
-    readServerFeatureFlag("server-before-logout", ATTACHMENT_COMMENTS_FEATURE_FLAG_KEY),
+    readServerFeatureFlag("server-before-logout", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY),
     true,
   );
   useAuthStore.setState({

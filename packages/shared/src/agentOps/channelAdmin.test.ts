@@ -6,11 +6,16 @@ import {
   addChannelMember,
   archiveChannel,
   createChannel,
+  formatHint,
+  RAFT_HINTS,
   removeChannelMember,
+  restyleDefaultNextAction,
+  setChannelMemberRole,
   unarchiveChannel,
   updateChannel,
   updateServer,
 } from "./index";
+import { opError } from "./outcome";
 
 type Call = { method: string; path: string; body: unknown };
 
@@ -136,6 +141,28 @@ test("members: exactly one of user and agent, handles sent without '@', CLI text
   assert.deepEqual(calls.at(-1), { method: "DELETE", path: `/internal/agent-api/channels/${DESIGN_ID}/members`, body: { agent: "Kirby" } });
 });
 
+test("remove-member: a private channel's last member is refused with the deleting call as the next step; deleteIfLast sends it and says the channel went", async () => {
+  const calls: Call[] = [];
+  const api = client((path) => {
+    if (path.startsWith("/internal/agent-api/server")) return Response.json(serverInfoBody);
+    if ((calls.at(-1)?.body as { deleteIfLast?: boolean }).deleteIfLast !== true) {
+      return Response.json({ error: "…", code: "last_member_deletes_channel", suggestedNextAction: "(the Server's CLI form)" }, { status: 409 });
+    }
+    return Response.json({ ok: true, wasMember: true, channelId: DESIGN_ID, member: { type: "human", id: "user-1", name: "tygg" }, channelDeleted: true });
+  }, calls);
+
+  const refused = await removeChannelMember(api, { target: "#design", user: "@tygg" }, { hints: "tool" });
+  assert.ok(!refused.ok);
+  assert.equal(refused.error.message, "@tygg is the last member of #design, a private channel: removing them would delete the channel and all its messages, and that can't be undone. Nothing changed.");
+  assert.equal(refused.error.nextAction, `Only if the channel and all its messages should go: channels_remove_member({ target: "#design", user: "@tygg", deleteIfLast: true }). Otherwise leave them in it.`);
+  assert.deepEqual(calls.at(-1)?.body, { user: "tygg" });
+
+  const removed = await removeChannelMember(api, { target: "#design", user: "@tygg", deleteIfLast: true });
+  assert.ok(removed.ok);
+  assert.deepEqual(calls.at(-1)?.body, { user: "tygg", deleteIfLast: true });
+  assert.equal(removed.text, "@tygg was the last member of #design, a private channel, so it and all its messages were deleted. That can't be undone.");
+});
+
 test("server update sends the trimmed name and refuses an empty change locally", async () => {
   const calls: Call[] = [];
   const api = client(() => Response.json({ id: "server-1", name: "Raft HQ", hideHumansFromMembers: false, avatarUrl: null }), calls);
@@ -149,7 +176,7 @@ test("server update sends the trimmed name and refuses an empty change locally",
 });
 
 test("a 403 with no next action from the Server still says it is a permission problem", async () => {
-  const api = client(() => Response.json({ error: "Agent requires createChannels capability to create channels" }, { status: 403 }));
+  const api = client(() => Response.json({ error: "Agent requires createPublicChannels capability to create channels" }, { status: 403 }));
   const refused = await createChannel(api, { name: "design" });
   assert.equal(refused.ok, false);
   if (refused.ok) return;
@@ -161,19 +188,92 @@ test("a 403 with no next action from the Server still says it is a permission pr
   assert.notEqual(conflict.ok ? null : conflict.error.nextAction, ADMIN_PERMISSION_NEXT_ACTION);
 });
 
-test("known non-role 403 codes get their own next action, not the role sentence", async () => {
+test("a coded 403 keeps the Server's sentence and step; only a codeless 403 gets the role step", async () => {
   const serverInfo = { runtimeContext: { agentId: "agent-1", serverId: "server-1" }, channels: [{ id: DESIGN_ID, name: "design", joined: false, type: "channel" }, { id: "44444444-4444-4444-8444-444444444444", name: "all", joined: true, type: "channel" }], agents: [], humans: [] };
-  const refusal = (code: string) => client((path) => path.startsWith("/internal/agent-api/server")
+  const refusal = (code: string, error: string) => client((path) => path.startsWith("/internal/agent-api/server")
     ? Response.json(serverInfo)
-    : Response.json({ error: "refused", code }, { status: 403 }));
+    : Response.json({ error, code }, { status: 403 }));
 
-  const outside = await updateChannel(refusal("channel_membership_required"), { target: "#design", visibility: "private" }, { hints: "tool" });
-  assert.equal(outside.ok ? null : outside.error.nextAction, "Join the channel first (`channels_join`), then retry.");
+  const outside = await updateChannel(refusal("channel_membership_required", "You must be a member of this channel to change its visibility"), { target: "#design", visibility: "private" }, { hints: "tool" });
+  assert.equal(outside.ok ? null : outside.error.message, "You must be a member of this channel to change its visibility");
+  assert.notEqual(outside.ok ? null : outside.error.nextAction, ADMIN_PERMISSION_NEXT_ACTION);
 
-  const all = await updateChannel(refusal("all_channel_visibility_managed_separately"), { target: "#all", visibility: "private" });
-  assert.equal(all.ok ? null : all.error.nextAction, "Only a human can change #all's visibility, from channel settings or server settings.");
+  const allSentence = "The #all channel cannot be hidden or restored by changing channel visibility. Only a human can do it, from channel settings or server settings.";
+  const all = await updateChannel(refusal("all_channel_visibility_managed_separately", allSentence), { target: "#all", visibility: "private" });
+  assert.equal(all.ok ? null : all.error.message, allSentence);
+  assert.equal(all.ok ? null : all.error.nextAction, opError("HTTP_ERROR").nextAction);
+});
 
-  // An unknown code is left as the Server sent it.
-  const other = await updateChannel(refusal("something_else"), { target: "#design", name: "x" });
-  assert.notEqual(other.ok ? null : other.error.nextAction, ADMIN_PERMISSION_NEXT_ACTION);
+test("set-role: one request by handle, the CLI's text for changed and unchanged, and nothing sent for bad input", async () => {
+  const calls: Call[] = [];
+  let changed = true;
+  const api = client(() => Response.json({ ok: true, changed, channelId: DESIGN_ID, member: { type: "agent", id: "agent-2", name: "Kirby" }, channelRole: "admin" }), calls);
+
+  const made = await setChannelMemberRole(api, { target: "#design", agent: "@Kirby", role: "admin" });
+  assert.ok(made.ok);
+  assert.equal(made.state, "changed");
+  assert.equal(made.text, "Made @Kirby a channel admin of #design.");
+  assert.deepEqual(calls, [{ method: "POST", path: "/internal/agent-api/channels/member-role", body: { target: "#design", agent: "Kirby", role: "admin" } }]);
+
+  changed = false;
+  const again = await setChannelMemberRole(api, { target: "#design", agent: "Kirby", role: "admin" });
+  assert.ok(again.ok);
+  assert.equal(again.state, "unchanged");
+  assert.equal(again.text, "@Kirby is already a channel admin of #design.");
+
+  for (const bad of [
+    { target: "dm:@tygg", user: "@tygg", role: "admin" },
+    { target: "#design", role: "admin" },
+    { target: "#design", user: "@tygg", agent: "@Kirby", role: "admin" },
+    { target: "#design", user: "@tygg", role: "owner" },
+  ]) {
+    const refused = await setChannelMemberRole(api, bad as never);
+    assert.equal(refused.ok ? null : refused.error.code, "INVALID_REQUEST");
+  }
+  assert.equal(calls.length, 2, "nothing sent for bad input");
+});
+
+// The same Server refusals the CLI's set-role test feeds `raft channel set-role`
+// (packages/cli/src/commands/channel/set-role.test.ts): the Server's sentence and
+// step as sent (their codes are not listed), the step restyled for tools.
+test("set-role refusals are the Server's code, sentence and step as sent, in either hint style", async () => {
+  const capability = client(() => Response.json({
+    error: "You do not have permission to change channel member roles",
+    code: "channel_capability_required",
+    suggestedNextAction: "Ask a channel admin of #engineering, or a server owner or admin, to change it.",
+  }, { status: 403 }));
+  const cli = await setChannelMemberRole(capability, { target: "#engineering", agent: "@bot", role: "member" });
+  assert.ok(!cli.ok);
+  assert.equal(cli.error.serverCode, "channel_capability_required");
+  assert.equal(cli.error.message, "You do not have permission to change channel member roles");
+  assert.equal(cli.error.nextAction, "Ask a channel admin of #engineering, or a server owner or admin, to change it.");
+
+  const members = RAFT_HINTS.channelMembers("#engineering");
+  const notMember = client(() => Response.json({
+    error: "Target must already be a channel member",
+    code: "channel_member_required",
+    next: members,
+    suggestedNextAction: formatHint(members),
+  }, { status: 409 }));
+  const user = await setChannelMemberRole(notMember, { target: "#engineering", user: "@scout", role: "admin" });
+  assert.ok(!user.ok);
+  assert.equal(user.error.serverCode, "channel_member_required");
+  assert.equal(user.error.message, "Target must already be a channel member");
+  assert.equal(user.error.nextAction, 'raft channel members "#engineering"');
+  assert.equal(user.next?.operation?.name, "channels.members");
+  const agent = restyleDefaultNextAction(await setChannelMemberRole(notMember, { target: "#engineering", agent: "@ada", role: "admin" }, { hints: "tool" }), "tool");
+  assert.ok(!agent.ok);
+  assert.equal(agent.error.message, "Target must already be a channel member");
+  assert.equal(agent.error.nextAction, 'channels_members({ target: "#engineering" })');
+  assert.doesNotMatch(agent.text, /raft |--[a-z]/);
+
+  // Any other refusal is the Server's, untouched.
+  const archived = await setChannelMemberRole(client(() => Response.json({
+    error: "This channel is archived",
+    code: "channel_archived",
+    suggestedNextAction: "Unarchive #engineering first, then change the role.",
+  }, { status: 409 })), { target: "#engineering", user: "@scout", role: "admin" });
+  assert.ok(!archived.ok);
+  assert.equal(archived.error.message, "This channel is archived");
+  assert.equal(archived.error.nextAction, "Unarchive #engineering first, then change the role.");
 });

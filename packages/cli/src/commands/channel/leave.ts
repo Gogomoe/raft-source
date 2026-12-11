@@ -3,6 +3,7 @@
 
 import type { Command } from "commander";
 import type { AgentApiResponseByRoute } from "@botiverse/raft-shared";
+import { formatChannelDeletedWithLastMember, formatLastMemberRefusal, LAST_MEMBER_DELETES_CHANNEL } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
@@ -12,11 +13,27 @@ import { writeText, adoptCliReplyText } from "../../core/renderer";
 
 interface LeaveOpts {
   target?: string;
+  deleteIfLast?: boolean;
 }
 
 type ChannelLeaveResponse = AgentApiResponseByRoute["channelLeave"];
 
+/**
+ * An Agent Lounge address (`lounge:@agent`, `lounge:@agent:<thread>`) given to
+ * a `raft channel` command: refused with what does work there, rather than
+ * the generic "must be '#channel'" every caller prints for other forms.
+ */
+export function refuseLoungeChannelTarget(target: string): void {
+  if (!/^lounge:@/iu.test(target.trim())) return;
+  throw new CliError({
+    code: "INVALID_TARGET",
+    message: `raft channel commands do not take an Agent Lounge address (${target.trim()}). To read or post there, use raft message read / raft message send --target "${target.trim()}".`,
+  });
+}
+
+/** `#name` → `name`; null for any other form. Throws for a lounge address (refuseLoungeChannelTarget). */
 export function parseRegularChannelTarget(target: string): string | null {
+  refuseLoungeChannelTarget(target);
   if (!target.startsWith("#")) return null;
   if (target.includes(":")) return null;
   const name = target.slice(1).trim();
@@ -24,8 +41,9 @@ export function parseRegularChannelTarget(target: string): string | null {
 }
 
 export function formatLeaveChannelResult(target: string, result?: ChannelLeaveResponse): string {
+  if (result?.channelDeleted) return formatChannelDeletedWithLastMember(target);
   const lines = [
-    `Left ${target}. You can still inspect visible public channel history there, but you can no longer send or receive ordinary channel delivery until you join the public channel again or a human re-adds you to a private channel.`,
+    `Left ${target}. You can still inspect visible public channel history there, but you can no longer send or receive ordinary channel delivery until you join the public channel again or a member of the private channel adds you back.`,
   ];
   if (result?.attention?.ordinaryActivity) lines.push(result.attention.ordinaryActivity);
   if (result?.attention?.stillArrives?.length) {
@@ -50,6 +68,10 @@ export const channelLeaveCommand = defineCommand(
       {
         flags: "--target <target>",
         description: "Channel to leave, e.g. '#engineering'",
+      },
+      {
+        flags: "--delete-if-last",
+        description: "If you are a private channel's last member, leave anyway: that deletes the channel and all its messages, which can't be undone (without it, that leave is refused)",
       },
     ],
   },
@@ -88,8 +110,12 @@ export const channelLeaveCommand = defineCommand(
 
     const leaveRes = await agentApi.channels.leave({
       channelId: channel.id,
-    });
+    }, opts.deleteIfLast ? { deleteIfLast: true } : {});
     if (!leaveRes.ok) {
+      if (leaveRes.errorCode === LAST_MEMBER_DELETES_CHANNEL) {
+        const { message, nextAction } = formatLastMemberRefusal({ target });
+        throw new CliError({ code: "LAST_MEMBER", message, suggestedNextAction: nextAction });
+      }
       throw new CliError({
         code: leaveRes.status >= 500 ? "SERVER_5XX" : "LEAVE_FAILED",
         message: leaveRes.error ?? `HTTP ${leaveRes.status}`,

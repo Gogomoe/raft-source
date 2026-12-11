@@ -1,4 +1,5 @@
 import { io } from "socket.io-client";
+import { AGENT_ACTIVITY_SUBSCRIPTIONS_CAPABILITY } from "@botiverse/raft-shared";
 import type { Socket } from "socket.io-client";
 import { useServerStore } from "../store/serverStore";
 import { useAuthStore } from "../store/authStore";
@@ -14,12 +15,31 @@ import {
   parseAccessTokenExp,
 } from "../utils/socketReconnectAuthRefresh";
 import { prefetchServerFeatureFlags } from "../store/serverFeatureFlags";
-import { assertValidDesktopRuntimeEnvironment, RUNTIME_SOCKET_ORIGIN } from "../desktopRuntimeEnvironment";
+import { RUNTIME_SOCKET_ORIGIN } from "../runtimeEndpoints";
 import { isElectronDesktopShell } from "../utils/desktopShell";
 
 let socket: Socket | null = null;
 let listenersAttached = false;
 let refreshingForSocket = false;
+/**
+ * The server the auth named when `connect()` was last called
+ * (connectWithAuth; connectedSocketServerId). Not `socket.auth`'s own:
+ * updateSocketAuthFromStorage and the token refreshes rewrite that from the
+ * current server while the socket stays connected to the one it connected
+ * for. Noted where connect is called, never by a `connect` listener.
+ */
+let connectServerId: string | null = null;
+
+function authServerId(auth: Socket["auth"]): string | null {
+  const serverId = typeof auth === "object" ? (auth as { serverId?: unknown }).serverId : undefined;
+  return typeof serverId === "string" ? serverId : null;
+}
+
+/** `s.connect()` with its auth as it is now, noting the server it names. */
+function connectWithAuth(s: Socket): void {
+  connectServerId = authServerId(s.auth);
+  s.connect();
+}
 
 function freshAuth() {
   return {
@@ -28,6 +48,9 @@ function freshAuth() {
     // Raft Desktop runs this same web code. Identifying it lets the server
     // tell "using the desktop app" apart from a browser tab (task #725).
     clientKind: isElectronDesktopShell() ? "desktop" : "web",
+    // Detailed agent activity only for the agents a surface on screen
+    // subscribes to; the coarse state for the rest (store/agentActivitySubscriptions.ts).
+    capabilities: [AGENT_ACTIVITY_SUBSCRIPTIONS_CAPABILITY],
   };
 }
 
@@ -36,10 +59,22 @@ export function updateSocketAuthFromStorage() {
   socket.auth = freshAuth();
 }
 
+const socketCreatedListeners = new Set<(created: Socket) => void>();
+
+/**
+ * Calls `listener` each time a new socket instance replaces the old one
+ * (`reconnectSocket()` / `resetSocket()` drop every listener on the old one),
+ * so a module-level subscriber can attach to the new instance.
+ */
+export function onSocketCreated(listener: (created: Socket) => void): () => void {
+  socketCreatedListeners.add(listener);
+  return () => {
+    socketCreatedListeners.delete(listener);
+  };
+}
+
 export function getSocket(): Socket {
   if (!socket) {
-    assertValidDesktopRuntimeEnvironment();
-
     socket = io(RUNTIME_SOCKET_ORIGIN, {
       autoConnect: false,
       forceNew: true,
@@ -50,6 +85,8 @@ export function getSocket(): Socket {
       // Auth is refreshed by setting socket.auth before each connect() call.
       auth: freshAuth(),
     });
+    const created = socket;
+    for (const listener of [...socketCreatedListeners]) listener(created);
   }
   return socket;
 }
@@ -73,6 +110,8 @@ export function connectSocket() {
       });
 
       if (recoveryResult === "retried-with-latest-token") {
+        // It set the fresh auth and called connect() just now.
+        connectServerId = authServerId(s.auth);
         return;
       }
 
@@ -82,7 +121,7 @@ export function connectSocket() {
         try {
           let ok = false;
           try {
-            ok = await useAuthStore.getState().refreshAccessToken();
+            ok = await useAuthStore.getState().refreshAccessToken("socket_connect_error");
           } catch (refreshErr) {
             // Transient refresh failures should not force logout.
             console.warn("[Socket.io] Refresh failed transiently:", refreshErr);
@@ -94,7 +133,7 @@ export function connectSocket() {
           });
           if (outcome === "retry") {
             s.auth = freshAuth();
-            s.connect();
+            connectWithAuth(s);
           } else if (outcome === "keep-session") {
             // Keep session and let subsequent attempts retry naturally.
             console.warn("[Socket.io] Refresh not completed; keeping session for retry");
@@ -109,6 +148,9 @@ export function connectSocket() {
     });
     s.on("connect", () => {
       console.log("[Socket.io] Connected, id:", s.id);
+      // socket.io's own reconnects don't go through connectWithAuth: their
+      // handshake carried the auth as it was then, so note it again here.
+      connectServerId = authServerId(s.auth);
       // Stryker disable next-line all: lifecycle wiring is pinned by a source contract; batching behavior is covered in serverFeatureFlags.test.ts.
       void prefetchServerFeatureFlags(useServerStore.getState().current?.id);
     });
@@ -147,7 +189,7 @@ export function connectSocket() {
     s.auth = freshAuth();
     // Stryker disable next-line all: lifecycle wiring is pinned by a source contract; batching behavior is covered in serverFeatureFlags.test.ts.
     void prefetchServerFeatureFlags(useServerStore.getState().current?.id);
-    s.connect();
+    connectWithAuth(s);
   }
 }
 
@@ -186,7 +228,7 @@ async function runReconnectAuthRefresh(s: Socket): Promise<void> {
   refreshingForSocket = true;
   try {
     try {
-      await useAuthStore.getState().refreshAccessToken();
+      await useAuthStore.getState().refreshAccessToken("socket_reconnect");
     } catch (err) {
       console.warn("[Socket.io] Reconnect token refresh failed:", err);
     }
@@ -206,7 +248,7 @@ function scheduleServerDisconnectReconnect(s: Socket): void {
     serverDisconnectReconnectTimer = null;
     if (socket !== s || s.connected || !localStorage.getItem("slock_access_token")) return;
     s.auth = freshAuth();
-    s.connect();
+    connectWithAuth(s);
   }, delayMs);
 }
 
@@ -254,7 +296,7 @@ export function ensureSocketConnected() {
       s.auth = freshAuth();
       // Stryker disable next-line all: lifecycle wiring is pinned by a source contract; batching behavior is covered in serverFeatureFlags.test.ts.
       void prefetchServerFeatureFlags(useServerStore.getState().current?.id);
-      s.connect();
+      connectWithAuth(s);
     } else {
       connectSocket();
     }
@@ -263,4 +305,31 @@ export function ensureSocketConnected() {
 
 export function isSocketConnected() {
   return !!socket?.connected;
+}
+
+/**
+ * The server the connected socket connected for: the one its auth named when
+ * `connect()` was called (null: none), not what `socket.auth` names now (a
+ * token refresh after a server switch rewrites that to the new server while
+ * the socket is still on the old one). Undefined while no socket is connected.
+ */
+export function connectedSocketServerId(): string | null | undefined {
+  if (!socket?.connected) return undefined;
+  return connectServerId;
+}
+
+/**
+ * Outside the main layout (whose bridge owns the socket), a page that needs
+ * the socket for `serverId` (the current server): connected for another
+ * server, it is made again for this one; not connected, it connects (with
+ * the current server's auth). Never call it under the main layout: its
+ * bridge reconnects on a server switch itself.
+ */
+export function ensureSocketForServer(serverId: string | null) {
+  const current = connectedSocketServerId();
+  if (current !== undefined && current !== serverId) {
+    reconnectSocket();
+    return;
+  }
+  ensureSocketConnected();
 }

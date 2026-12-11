@@ -1,4 +1,4 @@
-import { fixturePasswordHash } from "../test/integration/credentials";
+import { accessTokenForTest, fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
 
@@ -6,10 +6,9 @@ import { openTestApp } from "../test/integration/app";
 import { getDb } from "../db/index";
 import { users } from "../db/schema";
 import { createServer } from "../services/serverService";
-import { signAccessToken } from "../middleware/auth";
 import { verifyScopeAttestation } from "../lib/scopeAttestation";
 
-const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
 async function seedOwner() {
   const db = getDb();
@@ -28,11 +27,12 @@ async function seedOwner() {
 test("POST /api/servers/:id/scope-attestation signs web trace batch capability for server members", async () => {
   const previousSecret = process.env.SCOPE_ATTESTATION_SECRET;
   process.env.SCOPE_ATTESTATION_SECRET = "web-trace-scope-test-secret";
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   try {
     const { owner, server } = await seedOwner();
-    const token = signAccessToken(owner.id);
+    const token = await accessTokenForTest(owner.id);
 
+    const beforeMs = Date.now();
     const res = await fetch(`${app.baseUrl}/api/servers/${server.id}/scope-attestation`, {
       method: "POST",
       headers: {
@@ -42,6 +42,7 @@ test("POST /api/servers/:id/scope-attestation signs web trace batch capability f
       },
       body: JSON.stringify({ scope: "web-trace-batch:create" }),
     });
+    const afterMs = Date.now();
 
     assert.equal(res.status, 200);
     const body = await res.json() as {
@@ -50,11 +51,18 @@ test("POST /api/servers/:id/scope-attestation signs web trace batch capability f
       audience: string;
       resource: string;
       expiresAt: string;
+      serverTime: string;
     };
     assert.equal(body.scope, "web-trace-batch:create");
     assert.equal(body.audience, "trace-ingest-worker");
     assert.equal(body.resource, `servers/${server.id}/web-traces`);
-    assert.ok(Date.parse(body.expiresAt) > Date.now());
+    const serverTimeMs = Date.parse(body.serverTime);
+    const expiresAtMs = Date.parse(body.expiresAt);
+    assert.ok(Number.isFinite(serverTimeMs));
+    assert.equal(new Date(serverTimeMs).toISOString(), body.serverTime);
+    assert.ok(serverTimeMs >= beforeMs && serverTimeMs <= afterMs);
+    assert.equal(expiresAtMs - serverTimeMs, 10 * 60 * 1000);
+    assert.ok(expiresAtMs > Date.now());
 
     const claims = verifyScopeAttestation(body.attestation);
     assert.ok(claims);
@@ -74,11 +82,12 @@ test("POST /api/servers/:id/scope-attestation signs web trace batch capability f
 test("POST /api/servers/:id/scope-attestation signs feedback report capability for server owners", async () => {
   const previousSecret = process.env.SCOPE_ATTESTATION_SECRET;
   process.env.SCOPE_ATTESTATION_SECRET = "feedback-scope-test-secret";
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   try {
     const { owner, server } = await seedOwner();
-    const token = signAccessToken(owner.id);
+    const token = await accessTokenForTest(owner.id);
 
+    const beforeMs = Date.now();
     const res = await fetch(`${app.baseUrl}/api/servers/${server.id}/scope-attestation`, {
       method: "POST",
       headers: {
@@ -88,6 +97,7 @@ test("POST /api/servers/:id/scope-attestation signs feedback report capability f
       },
       body: JSON.stringify({ scope: "feedback-report:create" }),
     });
+    const afterMs = Date.now();
 
     assert.equal(res.status, 200);
     const body = await res.json() as {
@@ -96,11 +106,18 @@ test("POST /api/servers/:id/scope-attestation signs feedback report capability f
       audience: string;
       resource: string;
       expiresAt: string;
+      serverTime: string;
     };
     assert.equal(body.scope, "feedback-report:create");
     assert.equal(body.audience, "feedback-worker");
     assert.equal(body.resource, `servers/${server.id}/feedback-reports`);
-    assert.ok(Date.parse(body.expiresAt) > Date.now());
+    const serverTimeMs = Date.parse(body.serverTime);
+    const expiresAtMs = Date.parse(body.expiresAt);
+    assert.ok(Number.isFinite(serverTimeMs));
+    assert.equal(new Date(serverTimeMs).toISOString(), body.serverTime);
+    assert.ok(serverTimeMs >= beforeMs && serverTimeMs <= afterMs);
+    assert.equal(expiresAtMs - serverTimeMs, 10 * 60 * 1000);
+    assert.ok(expiresAtMs > Date.now());
 
     const claims = verifyScopeAttestation(body.attestation);
     assert.ok(claims);

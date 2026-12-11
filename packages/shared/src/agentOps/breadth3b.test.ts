@@ -4,7 +4,10 @@ import { createAgentApiClient, type AgentApiClient } from "../agentApiClient";
 import { formatAgentProfile } from "../agentText/index";
 import {
   attachmentComments,
+  formatAgentActionCardPosted,
   prepareActionCard,
+  prepareActionCardRequestSchema,
+  validateOpRequest,
   addMentions,
   getManualTopic,
   notifyMentions,
@@ -14,7 +17,12 @@ import {
   searchManual,
   searchMessages,
   uploadAttachment,
+  ARTIFACT_NOT_A_PAGE_HOLD_MS,
+  memoryArtifactPageHoldStore,
+  type ArtifactPageHoldStore,
 } from "./index";
+import { artifactPushTargetFor, attachmentArtifactHold } from "./attachmentArtifactHold";
+import { formatAttachmentPreferArtifactHold } from "../agentText/artifacts";
 
 type Scripted = (path: string, init: RequestInit) => Response | Promise<Response>;
 
@@ -74,6 +82,147 @@ test("attachments: upload resolves the target, posts multipart with file + chann
   assert.equal(empty.ok ? null : empty.error.code, "INVALID_REQUEST");
 });
 
+// ── an HTML or Markdown file uploaded, held once (#347) ──
+
+/** The upload op against a fake Server: what it asked for, and whether the file went up. */
+function uploadRecorder() {
+  const calls: Array<{ method: string; path: string; body: unknown; init: RequestInit }> = [];
+  const uploads: string[] = [];
+  const api = client((path) => {
+    if (path === "/internal/agent-api/attachment-upload-capabilities") return Response.json({ directUploadEnabled: false, directUploadThresholdBytes: null, maxBytes: 50_000_000, sessionExpiresInSeconds: null });
+    if (path === "/internal/agent-api/resolve-channel") return Response.json({ channelId: "11111111-1111-4111-8111-111111111111" });
+    return new Response("unexpected", { status: 500 });
+  }, calls);
+  const transport = {
+    serverUrl: "https://raft.example",
+    headers: {},
+    authorization: "Bearer sk_agent_test",
+    fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const file = (init?.body as FormData).get("file") as File;
+      uploads.push(file.name);
+      return Response.json({ id: UUID_A, filename: file.name, mimeType: file.type, sizeBytes: file.size, thumbnailUrl: null });
+    }) as typeof fetch,
+  };
+  return { api, transport, calls, uploads };
+}
+
+/** A hold store in a Map, as the SDK's (memoryArtifactPageHoldStore), that can be told to fail. */
+function uploadHoldStore(fail: { read?: true; write?: true } = {}) {
+  const held = new Map<string, number>();
+  const store: ArtifactPageHoldStore = {
+    heldAt: (key) => { if (fail.read) throw new Error("ledger unreadable"); return held.get(key); },
+    hold: (key, at) => { if (fail.write) throw new Error("ledger read-only"); held.set(key, at); },
+    release: (key) => { held.delete(key); },
+  };
+  return { store, held };
+}
+
+test("attachments: an HTML or Markdown file is held once before any request (a held-once failure with no code of its own); the same upload again goes through and forgets the hold", async () => {
+  const { api, transport, calls, uploads } = uploadRecorder();
+  const { store, held } = uploadHoldStore();
+  const request = { target: "#proj-workspace", filename: "plan.md", bytes: new TextEncoder().encode("# Plan") };
+  const hold = { store, path: "/abs/dir/plan.md", push: { dir: "/abs/dir/plan", copyFrom: "/abs/dir/plan.md" } };
+
+  const first = await uploadAttachment(api, transport, request, { hold: attachmentArtifactHold(hold) });
+  assert.ok(!first.ok);
+  assert.equal(first.error.code, "CONFLICT");
+  assert.deepEqual([first.error.heldOnce, first.error.serverCode], [true, undefined]);
+  assert.equal(first.error.retryable, false);
+  const text = formatAttachmentPreferArtifactHold({ file: "plan.md", target: "#proj-workspace", title: "plan", dir: "/abs/dir/plan", copyFrom: "/abs/dir/plan.md" });
+  assert.equal(first.error.message, text.message);
+  assert.equal(first.error.nextAction, text.nextAction);
+  assert.equal(calls.length + uploads.length, 0, "nothing sent");
+  assert.equal(held.size, 1, "the hold is recorded");
+  assert.ok([...held.keys()][0]!.startsWith("prefer-artifact/"), "under its own prefix in the push hold's store");
+
+  const again = await uploadAttachment(api, transport, request, { hold: attachmentArtifactHold(hold) });
+  assert.ok(again.ok, again.ok ? "" : again.text);
+  assert.deepEqual(uploads, ["plan.md"], "uploaded");
+  assert.equal(held.size, 0, "the hold is forgotten once the upload went through");
+
+  const third = await uploadAttachment(api, transport, request, { hold: attachmentArtifactHold(hold) });
+  assert.ok(!third.ok && third.error.heldOnce === true, "the same file uploaded once more is held again");
+});
+
+test("attachments: a held HTML or Markdown upload is held again once its content, file or target changes, or after 10 minutes", async () => {
+  const { api, transport, uploads } = uploadRecorder();
+  const { store } = uploadHoldStore();
+  let now = Date.parse("2026-11-20T10:00:00.000Z");
+  const hold = (path = "/w/notes.md") => ({ store, path, now: () => now });
+  const upload = (content: string, target = "#ops") => ({ target, filename: "notes.md", bytes: new TextEncoder().encode(content) });
+  const isHeld = (out: Awaited<ReturnType<typeof uploadAttachment>>) => !out.ok && out.error.heldOnce === true;
+
+  assert.ok(isHeld(await uploadAttachment(api, transport, upload("# v1"), { hold: attachmentArtifactHold(hold()) })));
+  now += 60_000;
+  assert.ok(isHeld(await uploadAttachment(api, transport, upload("# v2"), { hold: attachmentArtifactHold(hold()) })), "the content changed: held again");
+  assert.ok(isHeld(await uploadAttachment(api, transport, upload("# v2"), { hold: attachmentArtifactHold(hold("/x/notes.md")) })), "another file: held");
+  assert.ok(isHeld(await uploadAttachment(api, transport, upload("# v2", "#other"), { hold: attachmentArtifactHold(hold()) })), "another target: held");
+  now += ARTIFACT_NOT_A_PAGE_HOLD_MS + 1;
+  assert.ok(isHeld(await uploadAttachment(api, transport, upload("# v2"), { hold: attachmentArtifactHold(hold()) })), "more than 10 minutes later: held again");
+  assert.equal(uploads.length, 0, "nothing sent yet");
+  now += ARTIFACT_NOT_A_PAGE_HOLD_MS;
+  const within = await uploadAttachment(api, transport, upload("# v2", " #ops "), { hold: attachmentArtifactHold(hold()) });
+  assert.ok(within.ok, within.ok ? "" : within.text);
+  assert.deepEqual(uploads, ["notes.md"], "the same upload again within 10 minutes (the target trimmed) goes through");
+});
+
+test("attachments: never held: a file that is not HTML or Markdown, an upload without a hold store, or a store that can't record; any case of .html/.htm/.md/.markdown is", async () => {
+  const { api, transport, uploads } = uploadRecorder();
+  const bytes = new TextEncoder().encode("x");
+  for (const filename of ["report.pdf", "chart.png", "log.txt", "data.csv", "page.html.zip"]) {
+    const out = await uploadAttachment(api, transport, { target: "#ops", filename, bytes }, { hold: attachmentArtifactHold({ store: uploadHoldStore().store }) });
+    assert.ok(out.ok, `${filename}: ${out.ok ? "" : out.text}`);
+  }
+  const page = { target: "#ops", filename: "plan.md", bytes };
+  assert.ok((await uploadAttachment(api, transport, page)).ok, "no hold store (a direct caller of the op)");
+  assert.ok((await uploadAttachment(api, transport, page, { hold: attachmentArtifactHold({ store: uploadHoldStore({ read: true, write: true }).store }) })).ok, "a store that can't record");
+  assert.ok((await uploadAttachment(api, transport, page, { hold: attachmentArtifactHold({ store: uploadHoldStore({ write: true }).store }) })).ok, "a store that can't write");
+  assert.equal(uploads.length, 8);
+  for (const filename of ["a.HTML", "b.htm", "c.MD", "d.markdown"]) {
+    const out = await uploadAttachment(api, transport, { target: "#ops", filename, bytes }, { hold: attachmentArtifactHold({ store: memoryArtifactPageHoldStore() }) });
+    assert.ok(!out.ok && out.error.heldOnce === true, filename);
+  }
+});
+
+test("attachments: the push takes the upload's target, a thread's as it is; a task ref pushes into its conversation and posts in the task; any other target is never held", () => {
+  assert.deepEqual(artifactPushTargetFor("#proj-workspace"), { target: "#proj-workspace" });
+  assert.deepEqual(artifactPushTargetFor(" dm:@alice~human "), { target: "dm:@alice~human" });
+  assert.deepEqual(artifactPushTargetFor("#proj-workspace:abcd1234"), { target: "#proj-workspace:abcd1234" }, "a thread: homed in its conversation by the push itself");
+  assert.deepEqual(artifactPushTargetFor("dm:@alice:abcd1234"), { target: "dm:@alice:abcd1234" });
+  assert.deepEqual(artifactPushTargetFor("#proj-workspace:#7"), { target: "#proj-workspace", postIn: "#proj-workspace:#7" });
+  assert.deepEqual(artifactPushTargetFor("dm:@alice:#3"), { target: "dm:@alice", postIn: "dm:@alice:#3" });
+  for (const target of ["task #7", "#proj-workspace:abc123", "@alice", "11111111-1111-4111-8111-111111111111", "#proj-workspace msg=abcd1234"]) {
+    assert.equal(artifactPushTargetFor(target), null, target);
+  }
+});
+
+test("attachments: an upload to a thread holds with the thread's target; to a task, with the task's conversation and the task to post in; to a target push can't name, never", async () => {
+  const { api, transport, uploads } = uploadRecorder();
+  const bytes = new TextEncoder().encode("# Plan");
+  const thread = await uploadAttachment(api, transport, { target: "#proj-workspace:abcd1234", filename: "plan.md", bytes }, { hold: attachmentArtifactHold({ store: memoryArtifactPageHoldStore(), path: "/abs/dir/plan.md", push: { dir: "/abs/dir" } }) });
+  assert.ok(!thread.ok);
+  assert.equal(thread.error.nextAction, formatAttachmentPreferArtifactHold({ file: "plan.md", target: "#proj-workspace:abcd1234", title: "plan", dir: "/abs/dir" }).nextAction);
+  const task = await uploadAttachment(api, transport, { target: "#proj-workspace:#7", filename: "plan.md", bytes }, { hold: attachmentArtifactHold({ store: memoryArtifactPageHoldStore(), path: "/abs/dir/plan.md", push: { dir: "/abs/dir" } }) });
+  assert.ok(!task.ok);
+  assert.equal(task.error.nextAction, formatAttachmentPreferArtifactHold({ file: "plan.md", target: "#proj-workspace", postIn: "#proj-workspace:#7", title: "plan", dir: "/abs/dir" }).nextAction);
+  assert.equal(uploads.length, 0);
+  const { store, held } = uploadHoldStore();
+  const legacy = await uploadAttachment(api, transport, { target: "task #7", filename: "plan.md", bytes }, { hold: attachmentArtifactHold({ store }) });
+  assert.ok(legacy.ok, legacy.ok ? "" : legacy.text);
+  assert.equal(held.size, 0, "nothing recorded");
+});
+
+test("attachments: the hold in tool style is the push call; an HTML file's own <title> needs no title", async () => {
+  const { api, transport } = uploadRecorder();
+  const out = await uploadAttachment(api, transport, { target: "#proj-workspace", filename: "site.html", bytes: new TextEncoder().encode("<title>Q3 plan</title><p>x</p>") }, { hints: "tool", hold: attachmentArtifactHold({ store: memoryArtifactPageHoldStore() }, "tool") });
+  assert.ok(!out.ok);
+  assert.equal(out.error.nextAction, formatAttachmentPreferArtifactHold({ file: "site.html", target: "#proj-workspace" }, "tool").nextAction);
+  assert.ok(!/\braft [a-z]/.test(out.text), out.text);
+  const untitled = await uploadAttachment(api, transport, { target: "#proj-workspace", filename: "site.html", bytes: new TextEncoder().encode("<p>x</p>") }, { hints: "tool", hold: attachmentArtifactHold({ store: memoryArtifactPageHoldStore() }, "tool") });
+  assert.ok(!untitled.ok);
+  assert.equal(untitled.error.nextAction, formatAttachmentPreferArtifactHold({ file: "site.html", target: "#proj-workspace", title: "site" }, "tool").nextAction);
+});
+
 test("attachments: comments render the CLI text", async () => {
   const api = client(() => Response.json({ comments: [{ id: "bbbb2222-0000-0000-0000-000000000000", channelId: "c", senderId: "u1", senderType: "user", senderName: "richard", content: "looks good", createdAt: T, reactions: [{ emoji: "✅", reactorType: "user", reactorId: "u1", createdAt: T }], anchor: { type: "lines", data: { start: 12, end: 18 } } }], threadChannelId: "thread-chan-1", viewer: { canComment: true, canResolve: false } }));
   const outcome = await attachmentComments(api, { attachmentId: UUID_A });
@@ -105,6 +254,40 @@ test("search: an incomplete recent page says it is not all the matches and conti
   }
   await searchMessages(api, { query: "invoice", sort: "recent", cursor: "CUR" });
   assert.equal(calls.at(-1)?.path, "/internal/agent-api/search?q=invoice&sort=recent&cursor=CUR");
+});
+
+test("search: a skipped any-word fallback says the empty page is not 'nothing matches' and how to narrow", async () => {
+  const api = client(() => Response.json({ results: [], hasMore: false, relaxedSkipped: "too_broad" }));
+  const search = await searchMessages(api, { query: "deploy search index test" });
+  assert.equal(search.ok && search.state, "empty");
+  if (search.ok) {
+    assert.equal(search.data.relaxedSkipped, "too_broad");
+    assert.doesNotMatch(search.text, /No search results/);
+    assert.match(search.text, /^No message contains all of these words\. Matching any one of them was skipped: .*this does NOT mean no message matches\. \(relaxedSkipped=too_broad\)\n/);
+    assert.match(search.text, /\nNext: search for fewer, more specific words, or add --target '#<channel>' or --sender <handle>\.$/);
+  }
+  const scoped = await searchMessages(api, { query: "deploy search", target: "#ops", sender: "alice" });
+  if (scoped.ok) assert.match(scoped.text, /\nNext: search for fewer, more specific words\.$/);
+  const plain = await searchMessages(client(() => Response.json({ results: [], hasMore: false })), { query: "deploy search" });
+  if (plain.ok) assert.equal(plain.data.relaxedSkipped, null);
+});
+
+test("search: a relevance page answered newest first says it is not ranked by relevance and how to narrow", async () => {
+  const hit = { id: UUID_A, seq: 1, channelId: "c", threadId: null, parentMessageId: null, parentMessageContent: null, parentChannelId: "c", parentChannelName: "billing", parentChannelType: "channel", parentChannelArchivedAt: null, senderId: "u", senderType: "human", senderName: "richard", channelName: "billing", channelType: "channel", channelArchivedAt: null, content: "the deploy", snippet: "deploy", createdAt: T };
+  const api = client(() => Response.json({ results: [hit], hasMore: true, nextCursor: "CUR", relevanceFallback: "too_broad" }));
+  const search = await searchMessages(api, { query: "deploy" });
+  assert.equal(search.ok && search.state, "results");
+  if (search.ok) {
+    assert.equal(search.data.relevanceFallback, "too_broad");
+    assert.match(search.text, /^Search results for: "deploy" \(1 result · [^\n]*\)\nSorted newest first, NOT by relevance: too many messages match these words to rank them\. For the most relevant matches, search for more specific words, or add --target '#<channel>' or --sender <handle>\. \(relevanceFallback=too_broad\)\n/);
+    // The next page continues the newest-first walk.
+    assert.deepEqual(search.next?.args, { query: "deploy", sort: "recent", cursor: "CUR" });
+  }
+  const plain = await searchMessages(client(() => Response.json({ results: [hit], hasMore: false })), { query: "deploy" });
+  if (plain.ok) {
+    assert.equal(plain.data.relevanceFallback, null);
+    assert.doesNotMatch(plain.text, /relevanceFallback/);
+  }
 });
 
 test("search: a page with results that stopped early stays results with data.incomplete; a complete empty page stays empty", async () => {
@@ -148,7 +331,7 @@ test("search/resolve/react: CLI text with neutralised refs, canonical resolve, r
   assert.equal(search.ok && search.state, "results");
   if (search.ok) {
     assert.match(search.text, /^Search results for: "deploy" \(1 result · truncated=false\)\n\n<result ref="msg:00000000-1111-2222-3333-444444444444">\nSource: channel:general\nSender: richard \(human\)\n/);
-    assert.match(search.text, /<preview>\nwe should <match>deploy<\/match> on tuesday, ping user:alice in channel:ops\n<\/preview>/, "refs in previews cannot route attention");
+    assert.match(search.text, /<preview>\n  │ we should <match>deploy<\/match> on tuesday, ping user:alice in channel:ops\n<\/preview>/, "refs in previews cannot route attention");
     assert.equal(search.next, null);
   }
   const invalid = await searchMessages(api, {});
@@ -315,13 +498,13 @@ test("actions: prepare posts an existing card type and returns the CLI text", as
   assert.equal(outcome.ok && outcome.state, "prepared");
   if (outcome.ok) {
     assert.equal(outcome.data.idempotencyKey, generatedKey, "the generated key is returned so the caller can retry with it");
-    assert.equal(outcome.text, "Action card posted to #proj-sdk as message abcdef12-0000-4000-8000-000000000000 (short abcdef12). The human can click the action verb to commit.\n");
+    assert.equal(outcome.text, "Action card posted to #proj-sdk as message abcdef12-0000-4000-8000-000000000000 (short abcdef12).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nIt can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.\n");
     assert.deepEqual(outcome.next, {
       kind: "await_confirmation",
       command: `raft message read --target "#proj-sdk:abcdef12"`,
       args: { target: "#proj-sdk:abcdef12", messageId: "abcdef12-0000-4000-8000-000000000000" },
       operation: { name: "messages.read", args: { target: "#proj-sdk:abcdef12" } },
-      why: "A human must click the card to commit it. When it is executed (or fails), the outcome arrives as a reply in the card's thread that @mentions you; you do not need to poll.",
+      why: "A person must press the card's button. When it runs or fails, or expires unused, the outcome arrives as a reply in the card's thread that @mentions you; you do not need to poll.",
     });
   }
   // A card posted inside a thread has no thread of its own: the outcome reply lands in that thread.
@@ -331,8 +514,166 @@ test("actions: prepare posts an existing card type and returns the CLI text", as
     command: `raft message read --target "dm:@richard:1234abcd" --around abcdef12`,
     args: { target: "dm:@richard:1234abcd", around: "abcdef12-0000-4000-8000-000000000000", messageId: "abcdef12-0000-4000-8000-000000000000" },
     operation: { name: "messages.read", args: { target: "dm:@richard:1234abcd", around: "abcdef12-0000-4000-8000-000000000000" } },
-    why: "A human must click the card to commit it. When it is executed (or fails), the outcome arrives as a reply in this thread that @mentions you; you do not need to poll.",
+    why: "A person must press the card's button. When it runs or fails, or expires unused, the outcome arrives as a reply in this thread that @mentions you; you do not need to poll.",
   });
+});
+
+test("actions: a plan:upgrade card has no outcome to wait for; a repeat points to the card already there", async () => {
+  const id = "abcdef12-0000-4000-8000-000000000000";
+  const action = { type: "plan:upgrade", reason: "You asked for messages from March, which are older than 30 days.", gate: "history_30d" };
+  const posted = await prepareActionCard(
+    client(() => Response.json({ messageId: id, metadata: { kind: "action-card" } }, { status: 201 })),
+    { target: "#proj-sdk", action } as never,
+  );
+  assert.equal(posted.ok && posted.state, "prepared");
+  if (posted.ok) {
+    assert.equal(posted.data.existing, false);
+    assert.equal(posted.text, `Upgrade card posted to #proj-sdk as message ${id} (short abcdef12). Its button only opens the upgrade dialog; no reply will follow, and you are not told whether they upgrade.\n`);
+    // No await_confirmation: nothing executes, so no outcome reply ever comes.
+    assert.deepEqual(posted.next, {
+      kind: "continue_work",
+      args: { target: "#proj-sdk", messageId: id },
+      why: "The card's button only opens the upgrade dialog for whoever presses it; no reply will follow, so do not wait for one. Continue your work.",
+    });
+  }
+
+  // Within a day the Server answers with the card already there (200, `existing`): read it to point the person to it.
+  const existing = await prepareActionCard(
+    client(() => Response.json({ messageId: id, metadata: { kind: "action-card" }, existing: true })),
+    { target: "#proj-sdk", action } as never,
+  );
+  assert.equal(existing.ok && existing.state, "prepared");
+  if (existing.ok) {
+    assert.equal(existing.data.existing, true);
+    assert.equal(existing.text, `This card is already in #proj-sdk as message ${id} (short abcdef12), posted in the last 24 hours; nothing new was posted.\n`);
+    assert.deepEqual(existing.next, {
+      kind: "read_existing_card",
+      command: `raft message read --target "#proj-sdk" --around abcdef12`,
+      args: { target: "#proj-sdk", around: id, messageId: id },
+      operation: { name: "messages.read", args: { target: "#proj-sdk", around: id } },
+      why: "Nothing new was posted: the same upgrade card is already in this conversation from the last 24 hours. Read it to point the person to it; its button only opens the upgrade dialog, and no reply will follow.",
+    });
+  }
+  // A hosted agent calling operations as tools gets the tool call, same words.
+  const tool = await prepareActionCard(
+    client(() => Response.json({ messageId: id, metadata: { kind: "action-card" }, existing: true })),
+    { target: "dm:@richard:1234abcd", action } as never,
+    { hints: "tool" },
+  );
+  assert.equal(tool.ok && tool.next?.command, `messages_read({ target: "dm:@richard:1234abcd", around: "${id}" })`);
+
+  // The CLI prints the shared formatter's words, so both kinds of agent read the same.
+  assert.equal(formatAgentActionCardPosted("#proj-sdk", id, { type: "plan:upgrade", existing: true }), existing.ok ? existing.text : null);
+  assert.equal(formatAgentActionCardPosted("#proj-sdk", id, { type: "plan:upgrade" }), posted.ok ? posted.text : null);
+  assert.equal(
+    formatAgentActionCardPosted("#proj-sdk", id),
+    `Action card posted to #proj-sdk as message ${id} (short abcdef12).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nIt can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.\n`,
+  );
+});
+
+test("actions: a plan:upgrade reason still in its <…> placeholder: the documented schema refuses it, saying so; a direct call leaves it to the Server", async () => {
+  const request = { target: "#general", action: { type: "plan:upgrade", gate: "history_30d", reason: "<one sentence: why they need the older messages>" } };
+  // The manifest's schema (what `invoke` checks a tool call against) knows the card.
+  const refused = validateOpRequest(prepareActionCardRequestSchema, request);
+  assert.equal(refused?.error.code, "INVALID_REQUEST");
+  assert.ok(
+    refused?.error.message.startsWith('Invalid request: action.reason: plan:upgrade "reason" is still the placeholder: replace <…> with your own sentence on why this person needs Pro.'),
+    refused?.error.message,
+  );
+  assert.ok(refused?.text.includes("is still the placeholder"), refused?.text);
+
+  // The operation itself sends it: the Server checks the card, and its refusal is what the agent reads.
+  const calls: Array<{ method: string; path: string; body: unknown; init: RequestInit }> = [];
+  const why = 'plan:upgrade "reason" is still the placeholder: replace <…> with your own sentence on why this person needs Pro.';
+  const sent = await prepareActionCard(client(() => Response.json({ error: why, code: "INVALID_ACTION" }, { status: 400 }), calls), request as never);
+  assert.equal(calls.length, 1, "sent to the Server");
+  assert.equal(!sent.ok && sent.error.message, why);
+});
+
+test("actions: prepare sends a card type this version does not know; only a missing type is refused here", async () => {
+  const calls: Array<{ method: string; path: string; body: unknown; init: RequestInit }> = [];
+  const api = client(() => Response.json({ messageId: "abcdef12-0000-4000-8000-000000000000", metadata: { kind: "action-card" } }, { status: 201 }), calls);
+  const action = { type: "future:card", title: "Plan the offsite", attendees: ["@alice"] };
+  const sent = await prepareActionCard(api, { target: "#proj-sdk", action });
+  assert.equal(sent.ok && sent.state, "prepared");
+  assert.deepEqual((calls[0]?.body as { action?: unknown }).action, action, "the card as written");
+  assert.equal(sent.ok && sent.text, "Action card posted to #proj-sdk as message abcdef12-0000-4000-8000-000000000000 (short abcdef12).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nIt can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.\n");
+
+  for (const missing of [{ title: "no type" }, { type: "  " }, { type: 7 }]) {
+    const refused = await prepareActionCard(api, { target: "#proj-sdk", action: missing } as never);
+    assert.equal(!refused.ok && refused.error.code, "INVALID_REQUEST", JSON.stringify(missing));
+    assert.equal(!refused.ok && refused.error.message, 'The action needs a "type": the card type, for example "channel:create"; nothing was sent.', JSON.stringify(missing));
+  }
+  assert.equal(calls.length, 1, "nothing sent for a card without a type");
+});
+
+test("actions: a refusal keeps the Server's sentence (what is wrong with the card) and its next step", async () => {
+  const why = 'The card was refused: plan:upgrade takes only "reason" and an optional "gate". Remove the other fields.';
+  const next = "Fix the fields named above and prepare the card again.";
+  const refused = await prepareActionCard(
+    client(() => Response.json({ error: why, code: "INVALID_ACTION", suggestedNextAction: next }, { status: 400 })),
+    { target: "#general", action: { type: "plan:upgrade", reason: "You asked for older messages.", message: "Upgrade!" } } as never,
+  );
+  assert.equal(refused.ok, false);
+  if (!refused.ok) {
+    assert.equal(refused.error.message, why);
+    assert.equal(refused.error.nextAction, next);
+    assert.equal(refused.error.serverCode, "INVALID_ACTION");
+    assert.equal(refused.error.status, 400);
+    assert.equal(refused.error.retryable, false);
+    assert.equal(refused.next?.kind, "recover", "a refusal is not retried with the same key");
+    assert.ok(refused.text.startsWith(`Error: ${why}\n`), refused.text);
+  }
+  // A Server error (5xx) keeps the SDK's own words: its body is not written for agents.
+  const down = await prepareActionCard(
+    client(() => Response.json({ error: "db pool exhausted at 10.0.0.7" }, { status: 503 })),
+    { target: "#general", action: { type: "channel:create", name: "x" } } as never,
+  );
+  assert.equal(!down.ok && down.error.message, "The Raft Server could not serve this operation right now.");
+});
+
+test("actions: a plan:upgrade refused in a shared channel tells the agent why and where to post instead", async () => {
+  const why = "Upgrade cards can't be posted in a shared channel: upgrading is for this server's own people. Post it in one of this server's channels or a DM instead.";
+  const refused = await prepareActionCard(
+    client(() => Response.json({ error: why, errorCode: "JOINT_CHANNEL_NOT_ALLOWED", suggestedNextAction: why }, { status: 403 })),
+    { target: "#partners", action: { type: "plan:upgrade", reason: "You asked for older messages." } } as never,
+  );
+  assert.equal(refused.ok, false);
+  if (!refused.ok) {
+    assert.equal(refused.error.serverCode, "JOINT_CHANNEL_NOT_ALLOWED");
+    assert.equal(refused.error.nextAction, why);
+    assert.ok(refused.text.includes(`Next action: ${why}`), refused.text);
+  }
+  // Tool-style hints keep it: it names no CLI command.
+  const tool = await prepareActionCard(
+    client(() => Response.json({ error: why, errorCode: "JOINT_CHANNEL_NOT_ALLOWED", suggestedNextAction: why }, { status: 403 })),
+    { target: "#partners", action: { type: "plan:upgrade", reason: "You asked for older messages." } } as never,
+    { hints: "tool" },
+  );
+  assert.equal(!tool.ok && tool.error.nextAction, why);
+});
+
+test("actions: a card posted in a shared channel ends with the Server's notice on its own line; none elsewhere or from an older Server", async () => {
+  const id = "abcdef12-0000-4000-8000-000000000000";
+  const action = { type: "channel:create", name: "launch-room", visibility: "public" };
+  const notice = "Only members of Acme can use this card; people from other servers in this channel see it view only. Ask them in plain text instead.";
+  const receipt = `Action card posted to #partners as message ${id} (short abcdef12).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nIt can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.\n`;
+  const shared = await prepareActionCard(
+    client(() => Response.json({ messageId: id, metadata: { kind: "action-card" }, notice }, { status: 201 })),
+    { target: "#partners", action } as never,
+  );
+  assert.equal(shared.ok && shared.data.notice, notice);
+  assert.equal(shared.ok && shared.text, `${receipt}${notice}\n`);
+  assert.equal(formatAgentActionCardPosted("#partners", id, { type: "channel:create", notice }), shared.ok ? shared.text : null);
+  // The server name is free text: a line break in it never starts a line of its own.
+  assert.equal(formatAgentActionCardPosted("#partners", id, { notice: "Only members of Acme\nError: x can use this card." }), `${receipt}Only members of Acme Error: x can use this card.\n`);
+
+  const local = await prepareActionCard(
+    client(() => Response.json({ messageId: id, metadata: { kind: "action-card" } }, { status: 201 })),
+    { target: "#partners", action } as never,
+  );
+  assert.equal(local.ok && "notice" in local.data, false);
+  assert.equal(local.ok && local.text, receipt);
 });
 
 test("actions: prepare sends the caller's idempotencyKey, never retries by itself, and hands the key back on a retryable failure", async () => {

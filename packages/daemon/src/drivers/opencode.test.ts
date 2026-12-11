@@ -1,11 +1,22 @@
 import assert from "node:assert/strict";
+import { ELECTRON_NODE_SCRIPT_EXEC_ARGV } from "./nodeHostLaunch";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildOpenCodeConfig, buildOpenCodeLaunchOptions, decideOpenCodeSessionResume, detectOpenCodeModelSource, detectOpenCodeModels, isOpenCodeV2Launch, isSupportedOpenCodeVersion, MIN_SUPPORTED_OPENCODE_VERSION, OPENCODE_V2_MIN_VERSION, openCodeMajor, openCodeSessionRecordPath, OpenCodeDriver, parseOpenCodeModelsOutput, readOpenCodeSessionRecord, requiresAgentCliFlag, resolveOpenCodeSpawn, runOpenCodeModelsCommand, unsupportedOpenCodeVersionMessage, writeOpenCodeSessionRecord } from "./opencode";
-import { RuntimeSessionRuntimeMismatchError } from "../spawnFailureErrors";
+import { buildOpenCodeConfig, buildOpenCodeLaunchOptions, decideOpenCodeSessionResume, OPENCODE_BACKGROUND_WAIT_OTHER_CAP_MS, OPENCODE_BACKGROUND_WAIT_SHELL_CAP_MS, detectOpenCodeModelSource, detectOpenCodeModels, isOpenCodeV2Launch, isSupportedOpenCodeVersion, MIN_SUPPORTED_OPENCODE_VERSION, OPENCODE_V2_MIN_VERSION, openCodeMajor, openCodeSessionRecordPath, OpenCodeDriver, parseOpenCodeModelsOutput, readOpenCodeSessionRecord, requiresAgentCliFlag, resolveOpenCodeSpawn, resolveOpenCodeSpawnAsync, runOpenCodeModelsCommand, unsupportedOpenCodeVersionMessage, writeOpenCodeSessionRecord } from "./opencode";
+import { RuntimeExecutableNotFoundError, RuntimeSessionRuntimeMismatchError } from "../spawnFailureErrors";
+import { classifySpawnFailure } from "../spawnFailureClassification";
+import { NON_RETRYABLE_SPAWN_FAILURE_REASONS } from "@botiverse/raft-shared";
+import { readCommandVersionAsync, readCommandVersionDetailedAsync } from "./probe";
+import { ProbeChildError } from "./probeChild";
 import { readFileSync, existsSync, readdirSync } from "node:fs";
-import type { ParsedEvent, SpawnContext } from "./types";
+import type { ParsedEvent, SpawnContext, SpawnResult } from "./types";
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { ChildProcessRuntimeSession } from "./runtimeSession";
+import type { ProcessTreeOps } from "./processTree";
+import { runtimeDiagnosticTraceAttrs } from "../runtimeEventTrace";
+import { runtimeDiagnosticTrajectoryEntry } from "../runtimeDiagnosticEntry";
 
 function withTempDir(cb: (dir: string) => void) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "slock-opencode-"));
@@ -162,9 +173,21 @@ test("resolveOpenCodeSpawn rejects a missing non-Windows binary", () => {
       execFileSyncFn: (() => {
         throw new Error("not found");
       }) as any,
+      env: { HOME: "/nonexistent-home" },
+      existsSyncFn: () => false,
     }),
     /Cannot resolve OpenCode CLI on PATH/,
   );
+});
+
+test("resolveOpenCodeSpawn finds the install script's ~/.opencode/bin/opencode off PATH on macOS and Linux (Install on the web)", async () => {
+  const notOnPath = (() => { throw Object.assign(new Error("not found"), { status: 1 }); }) as any;
+  const installed = "/home/bot/.opencode/bin/opencode";
+  for (const platform of ["linux", "darwin"] as const) {
+    const deps = { platform, env: { HOME: "/home/bot", PATH: "/usr/bin" }, execFileSyncFn: notOnPath, runProbeChildFn: (async () => { throw Object.assign(new Error("not found"), { status: 1 }); }) as any, existsSyncFn: (candidate: string) => candidate === installed };
+    assert.deepEqual(resolveOpenCodeSpawn(["acp"], deps), { command: installed, args: ["acp"], shell: false }, platform);
+    assert.deepEqual(await resolveOpenCodeSpawnAsync(["acp"], deps), { command: installed, args: ["acp"], shell: false }, `${platform} async`);
+  }
 });
 
 test("probe marks a missing non-Windows binary unavailable as not_installed", () => {
@@ -214,6 +237,34 @@ test("resolveOpenCodeSpawn bypasses Windows npm cmd shim and launches package ex
   });
 });
 
+test("resolveOpenCodeSpawn finds OpenCode 2.x's npm package (@opencode/cli) beside a .ps1 or .cmd shim, npm itself not on PATH (#proj-runtime:#71)", () => {
+  const npmBin = "C:\\Users\\bot\\AppData\\Roaming\\npm";
+  const packageExe = `${npmBin}\\node_modules\\@opencode\\cli\\bin\\opencode.exe`;
+  for (const shim of ["opencode.ps1", "opencode.cmd"]) {
+    const spec = resolveOpenCodeSpawn(["--version"], {
+      platform: "win32",
+      execFileSyncFn: ((command: string) => {
+        if (command === "powershell.exe") return Buffer.from(`${npmBin}\\${shim}\r\n`);
+        throw new Error(`unexpected command ${command}`);
+      }) as any,
+      // npm writes opencode.cmd and opencode.ps1 together.
+      existsSyncFn: (candidate) => candidate === packageExe || candidate === `${npmBin}\\opencode.cmd` || candidate === `${npmBin}\\opencode.ps1`,
+    });
+    assert.deepEqual(spec, { command: packageExe, args: ["--version"], shell: false }, shim);
+  }
+});
+
+test("resolveOpenCodeSpawn on Windows finds the install script's ~/.opencode/bin/opencode.exe off PATH, as OAR's detection does", () => {
+  const exe = "C:\\Users\\bot\\.opencode\\bin\\opencode.exe";
+  const spec = resolveOpenCodeSpawn(["--version"], {
+    platform: "win32",
+    env: { USERPROFILE: "C:\\Users\\bot", PATH: "" },
+    execFileSyncFn: (() => Buffer.from("")) as never,
+    existsSyncFn: (candidate) => candidate === exe,
+  });
+  assert.deepEqual(spec, { command: exe, args: ["--version"], shell: false });
+});
+
 test("resolveOpenCodeSpawn enables Node mode for a packaged Electron JS entry", () => {
   const electronExecutable = String.raw`C:\Program Files\Raft\Raft.exe`;
   const npmBin = String.raw`C:\Users\bot\AppData\Roaming\npm`;
@@ -234,7 +285,7 @@ test("resolveOpenCodeSpawn enables Node mode for a packaged Electron JS entry", 
   });
 
   assert.equal(spec.command, electronExecutable);
-  assert.deepEqual(spec.args, [packageJs, "run", "--", "hello"]);
+  assert.deepEqual(spec.args, [...ELECTRON_NODE_SCRIPT_EXEC_ARGV, packageJs, "run", "--", "hello"]);
   assert.equal(spec.shell, false);
   assert.equal(spec.env?.BASE_ENV, "present");
   assert.equal(spec.env?.ELECTRON_RUN_AS_NODE, "1");
@@ -780,13 +831,47 @@ test("parseLine: tool_use event emits completed tool_call", () => {
       },
     },
   }));
-  assert.equal(events.length, 2);
-  assert.deepEqual(events[0], { kind: "session_init", sessionId: "ses_tool" });
-  assert.deepEqual(events[1], {
-    kind: "tool_call",
-    name: "glob",
-    input: { pattern: "*", path: "." },
-  });
+  // task #26: OpenCode prints a call only once it has finished, so the one
+  // event is both its start and its end; it used to leave the call open.
+  assert.deepEqual(events, [
+    { kind: "session_init", sessionId: "ses_tool" },
+    { kind: "tool_call", name: "glob", input: { pattern: "*", path: "." }, callId: "call_1" },
+    { kind: "tool_output", name: "glob", callId: "call_1", ok: true },
+  ]);
+});
+
+test("parseLine: tool_use carries the exit code and duration, 1.x and 2.x shapes, once per call", () => {
+  const driver = new OpenCodeDriver();
+  const v1 = {
+    type: "tool_use",
+    part: {
+      type: "tool", tool: "bash", callID: "call_1",
+      state: { status: "completed", input: { command: "false" }, metadata: { exit: 1 }, time: { start: 1000, end: 1250 } },
+    },
+  };
+  assert.deepEqual(driver.parseLine(JSON.stringify(v1)), [
+    { kind: "tool_call", name: "bash", input: { command: "false" }, callId: "call_1" },
+    { kind: "tool_output", name: "bash", callId: "call_1", ok: true, exitCode: 1, durationMs: 250 },
+  ]);
+  assert.deepEqual(driver.parseLine(JSON.stringify(v1)), [], "the same call printed twice is reported once");
+
+  // 2.x: the call id is `part.id` and the exit code sits one level deeper.
+  assert.deepEqual(driver.parseLine(JSON.stringify({
+    type: "tool_use",
+    part: {
+      type: "tool", tool: "bash", id: "call_2", partID: "prt_2",
+      state: { status: "completed", input: { command: "true" }, metadata: { metadata: { exit: 0 } }, time: { start: 5, end: 9 } },
+    },
+  })), [
+    { kind: "tool_call", name: "bash", input: { command: "true" }, callId: "call_2" },
+    { kind: "tool_output", name: "bash", callId: "call_2", ok: true, exitCode: 0, durationMs: 4 },
+  ]);
+
+  // An aborted or rejected call is printed with status "error".
+  assert.deepEqual(driver.parseLine(JSON.stringify({
+    type: "tool_use",
+    part: { type: "tool", tool: "edit", callID: "call_3", state: { status: "error", input: {}, error: "Tool execution aborted" } },
+  })).at(-1), { kind: "tool_output", name: "edit", callId: "call_3", ok: false });
 });
 
 test("parseLine: tool-calls step_finish is an internal boundary, final stop ends the turn", () => {
@@ -804,6 +889,68 @@ test("parseLine: tool-calls step_finish is an internal boundary, final stop ends
     sessionID: "ses_turn",
     part: { type: "step-finish", reason: "stop" },
   })), [{ kind: "turn_end", sessionId: "ses_turn" }]);
+});
+
+test("2.x: a finished reply ends the turn only at the end of stdout, after background sub-agents (2.3.0)", () => {
+  const driver = new OpenCodeDriver();
+  driver.launchedCliVersion = "2.3.0";
+  // The event order of a real 2.3.0 `opencode run` that started one sub-agent.
+  const lines = [
+    { type: "step_start", sessionID: "ses_bg", part: { type: "step-start" } },
+    { type: "tool_use", sessionID: "ses_bg", part: { type: "tool", tool: "subagent", id: "call_1", state: { status: "completed", input: { agent: "general" } } } },
+    { type: "step_finish", sessionID: "ses_bg", part: { type: "step-finish", reason: "tool-calls" } },
+    { type: "step_start", sessionID: "ses_bg", part: { type: "step-start" } },
+    { type: "text", sessionID: "ses_bg", part: { type: "text", text: "Sub-agent launched." } },
+    { type: "step_finish", sessionID: "ses_bg", part: { type: "step-finish", reason: "stop" } },
+    { type: "background_wait", sessionID: "ses_bg", jobs: [{ id: "ses_child", kind: "subagent", title: "t" }] },
+    { type: "step_start", sessionID: "ses_bg", part: { type: "step-start" } },
+    { type: "text", sessionID: "ses_bg", part: { type: "text", text: "FINISHED" } },
+    { type: "step_finish", sessionID: "ses_bg", part: { type: "step-finish", reason: "stop" } },
+  ];
+  const events = lines.flatMap((line) => driver.parseLine(JSON.stringify(line)));
+  // No turn_end mid-run: it would make the daemon terminate the process and the sub-agent with it.
+  assert.equal(events.some((event) => event.kind === "turn_end"), false, JSON.stringify(events));
+  assert.deepEqual(events.filter((event) => event.kind === "text").map((event) => (event as { text: string }).text), ["Sub-agent launched.", "FINISHED"]);
+  assert.deepEqual(driver.parseStdoutEnd(), [{ kind: "turn_end", sessionId: "ses_bg" }]);
+  assert.deepEqual(driver.parseStdoutEnd(), [], "once");
+});
+
+test("2.x: output that ends while sub-agents run, mid-step, or after an error gets no extra turn_end", () => {
+  const run = (lines: Array<Record<string, unknown>>) => {
+    const driver = new OpenCodeDriver();
+    driver.launchedCliVersion = "2.3.0";
+    const parsed = lines.flatMap((line) => driver.parseLine(JSON.stringify({ sessionID: "ses_x", ...line })));
+    return { parsed, end: driver.parseStdoutEnd() };
+  };
+  const reply = [{ type: "step_start", part: { type: "step-start" } }, { type: "step_finish", part: { type: "step-finish", reason: "stop" } }];
+  assert.deepEqual(run([...reply, { type: "background_wait", jobs: [] }]).end, []);
+  assert.deepEqual(run([...reply, { type: "step_start", part: { type: "step-start" } }]).end, []);
+  const errored = run([...reply, { type: "error", error: { name: "X", data: { message: "boom" } } }]);
+  assert.deepEqual(errored.parsed.filter((event) => event.kind === "turn_end").length, 1);
+  assert.deepEqual(errored.end, []);
+});
+
+test("2.0.27: a plain reply (text, no final step_finish) ends at the end of stdout; text followed by a tool call does not", () => {
+  const run = (lines: Array<Record<string, unknown>>) => {
+    const driver = new OpenCodeDriver();
+    driver.launchedCliVersion = "2.0.27";
+    for (const line of lines) driver.parseLine(JSON.stringify({ sessionID: "ses_p", ...line }));
+    return driver.parseStdoutEnd();
+  };
+  const start = { type: "step_start", part: { type: "step-start" } };
+  const text = { type: "text", part: { type: "text", text: "hi" } };
+  assert.deepEqual(run([start, text]), [{ kind: "turn_end", sessionId: "ses_p" }]);
+  assert.deepEqual(run([start, text, { type: "tool_use", part: { type: "tool", tool: "bash", id: "c1", state: { status: "completed", input: {} } } }]), []);
+});
+
+test("1.x: the final step_finish ends the turn as before and the end of stdout adds nothing", () => {
+  const driver = new OpenCodeDriver();
+  driver.launchedCliVersion = "1.19.5";
+  assert.deepEqual(driver.parseLine(JSON.stringify({ type: "step_finish", sessionID: "ses_1", part: { type: "step-finish", reason: "stop" } })), [
+    { kind: "session_init", sessionId: "ses_1" },
+    { kind: "turn_end", sessionId: "ses_1" },
+  ]);
+  assert.deepEqual(driver.parseStdoutEnd(), []);
 });
 
 test("parseLine: error event has no part wrapper", () => {
@@ -897,6 +1044,8 @@ test("task #1258: buildOpenCodeLaunchOptions on 2.x uses the standalone contract
       assert.equal(launch.args.includes(removed), false, `${removed} does not exist on 2.x`);
     }
     assert.equal(launch.env.OPENCODE_DISABLE_PROJECT_CONFIG, "1");
+    // 2.x works in $PWD, not the process cwd: it must name the workspace, not the daemon's directory.
+    assert.equal(launch.env.PWD, ctx.workingDirectory);
     const emptyDir = String(launch.env.OPENCODE_CONFIG_DIR);
     assert.equal(emptyDir, path.join(process.env.SLOCK_HOME!, "opencode-config-empty"));
     assert.deepEqual(readdirSync(emptyDir), [], "the config directory handed to 2.x exists and is empty");
@@ -933,7 +1082,11 @@ test("task #1258: decideOpenCodeSessionResume never carries a session across maj
   assert.deepEqual(decideOpenCodeSessionResume("", rec("", 1), "2.0.27"), { kind: "fresh" });
   // No record: a 1.x CLI resumes as it always did; a 2.x CLI refuses rather than assume.
   assert.deepEqual(decideOpenCodeSessionResume("ses_a", missing, "1.19.0"), { kind: "resume" });
-  assert.deepEqual(decideOpenCodeSessionResume("ses_a", missing, null), { kind: "resume" }, "unreadable version follows the 1.x launch path");
+  // task #1365: an unknown installed version decides nothing (it used to be read as 1.x).
+  assert.deepEqual(decideOpenCodeSessionResume("ses_a", missing, null), { kind: "version_unknown" });
+  assert.deepEqual(decideOpenCodeSessionResume("ses_a", missing, "garbage"), { kind: "version_unknown" });
+  assert.deepEqual(decideOpenCodeSessionResume("ses_a", rec("ses_a", 2), null), { kind: "version_unknown" }, "a recorded 2.x session is not a major mismatch when the version is unknown");
+  assert.deepEqual(decideOpenCodeSessionResume("ses_a", rec("ses_a", 1), null), { kind: "version_unknown" });
   assert.deepEqual(decideOpenCodeSessionResume("ses_a", missing, "2.0.27"), { kind: "refuse", reason: "unrecorded", recordedMajor: null });
   // A record for another session id is no evidence for this one.
   assert.deepEqual(decideOpenCodeSessionResume("ses_a", rec("ses_b", 2), "2.0.27"), { kind: "refuse", reason: "unrecorded", recordedMajor: null });
@@ -1129,8 +1282,9 @@ test("task #1258: a permitted resume with a matching record needs no write and k
       writeFileSync(path.dirname(recordPath), "now a file", "utf8");
       const events = driver.parseLine(JSON.stringify({ type: "step_start", sessionID: "ses_kept", part: { type: "step-start" } }));
       assert.deepEqual(events[0], { kind: "session_init", sessionId: "ses_kept" });
+      // 2.x: step_finish(stop) is not the turn's end (process exit is), so it carries nothing.
       const end = driver.parseLine(JSON.stringify({ type: "step_finish", sessionID: "ses_kept", part: { type: "step-finish", reason: "stop" } }));
-      assert.deepEqual(end, [{ kind: "turn_end", sessionId: "ses_kept" }]);
+      assert.deepEqual(end, []);
       rmSync(path.dirname(recordPath), { force: true });
       mkdirSync(path.dirname(recordPath), { recursive: true });
       writeFileSync(recordPath, before, "utf8");
@@ -1159,7 +1313,7 @@ test("task #1258: a CLI that reports a different session id than the one resumed
       const events = driver.parseLine(JSON.stringify({ type: "step_start", sessionID: "ses_other", part: { type: "step-start" } }));
       assert.deepEqual(events[0], { kind: "session_init", sessionId: "ses_other" });
       assert.equal(recordAt(recordPath)?.sessionId, "ses_other");
-      assert.deepEqual(driver.parseLine(JSON.stringify({ type: "step_finish", sessionID: "ses_other", part: { type: "step-finish", reason: "stop" } })), [{ kind: "turn_end", sessionId: "ses_other" }]);
+      assert.deepEqual(driver.parseLine(JSON.stringify({ type: "error", sessionID: "ses_other", error: { name: "X", data: { message: "boom" } } })), [{ kind: "error", message: "boom" }, { kind: "turn_end", sessionId: "ses_other" }]);
 
       // Unwritable: the switched-to id is a persistence failure like any other; neither id is announced for it.
       writeOpenCodeSessionRecord(recordPath, { version: 1, sessionId: "ses_kept", opencodeMajor: 2, opencodeVersion: "2.0.27", recordedAt: "" });
@@ -1179,7 +1333,7 @@ test("task #1258: a CLI that reports a different session id than the one resumed
       } finally {
         console.warn = originalWarn;
       }
-      assert.deepEqual(all.map((event) => event.kind), ["error", "turn_end", "thinking", "turn_end"]);
+      assert.deepEqual(all.map((event) => event.kind), ["error", "turn_end", "thinking"]);
       assert.equal(JSON.stringify(all).includes("ses_other"), false);
       assert.equal(all.some((event) => event.kind === "session_init"), false);
     } finally {
@@ -1376,5 +1530,483 @@ test("task #1277 (launch): an opencode launch cancelled while the lookup runs cr
     } finally {
       fake.restore();
     }
+  });
+});
+
+
+// ── task #1365: an unknown OpenCode version is not a major mismatch ──
+
+/** A fake `opencode` whose `--version` runs `versionScript`; any other call records its argv (the session process). */
+function installScriptedOpenCode(root: string, versionScript: string, argvFile: string): { setVersionScript: (script: string) => void; restore: () => void } {
+  const binDir = path.join(root, "bin");
+  mkdirSync(binDir, { recursive: true });
+  const bin = path.join(binDir, "opencode");
+  const write = (script: string) => {
+    writeFileSync(bin, `#!/bin/sh\nif [ "$1" = "--version" ]; then\n${script}\nfi\nprintf '%s\\n' "$@" > '${argvFile}'\nexit 0\n`, "utf8");
+    chmodSync(bin, 0o755);
+  };
+  write(versionScript);
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${binDir}${path.delimiter}${oldPath ?? ""}`;
+  return {
+    setVersionScript: write,
+    restore: () => {
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+    },
+  };
+}
+
+function assertVersionUnknownStartFailure(error: unknown, reason: string, cause: RegExp): true {
+  assert.ok(error instanceof RuntimeExecutableNotFoundError, `expected the retryable version-unknown failure, got ${String(error)}`);
+  assert.ok(!(error instanceof RuntimeSessionRuntimeMismatchError));
+  assert.equal(error.reason, reason);
+  assert.match(error.message, /could not confirm the installed OpenCode version/);
+  assert.match(error.message, /cannot yet tell whether this agent's session can be resumed/);
+  assert.match(error.message, cause);
+  const classification = classifySpawnFailure(error);
+  assert.equal(classification.reason, "runtime_not_found");
+  assert.ok(!NON_RETRYABLE_SPAWN_FAILURE_REASONS.includes(classification.reason), "not a reason that stops automatic restarts");
+  assert.equal(classification.userMessage, error.message);
+  return true;
+}
+
+test("task #1365: a failed version read does not refuse a recorded 2.x session as a major mismatch; the next read resumes it", async () => {
+  if (process.platform === "win32") return;
+  await withTempDirAsync(async (root) => {
+    const argvFile = path.join(root, "session-argv.txt");
+    const fake = installScriptedOpenCode(root, "echo 'boom' >&2; exit 1", argvFile);
+    try {
+      const slockHome = process.env.SLOCK_HOME!;
+      const recordPath = openCodeSessionRecordPath(slockHome, "agent-1");
+      writeOpenCodeSessionRecord(recordPath, { version: 1, sessionId: "ses_x", opencodeMajor: 2, opencodeVersion: "2.1.3", recordedAt: "2026-11-01T00:00:00.000Z" });
+      const before = readFileSync(recordPath, "utf8");
+      const ctx = makeSpawnContext(root, "ses_x");
+      ctx.slockHome = slockHome;
+
+      await assert.rejects(new OpenCodeDriver().spawn(ctx), (error: unknown) => {
+        assertVersionUnknownStartFailure(error, "probe_failed", /exit status 1/);
+        assert.doesNotMatch((error as Error).message, /boom/, "raw stderr is not carried into the message");
+        return true;
+      });
+      assert.equal(existsSync(argvFile), false, "no session process was started");
+      assert.equal(ctx.config.sessionId, "ses_x", "the server's session id is not touched");
+      assert.equal(readFileSync(recordPath, "utf8"), before, "the record is not touched");
+
+      // The version reads again on the next start: the original session resumes.
+      fake.setVersionScript("echo '2.1.3'; exit 0");
+      const { process: child } = await new OpenCodeDriver().spawn(ctx);
+      await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+      const argv = readFileSync(argvFile, "utf8").split("\n");
+      assert.equal(argv[argv.indexOf("--session") + 1], "ses_x", "resumed the original session");
+    } finally {
+      fake.restore();
+    }
+  });
+});
+
+test("task #1365: unparseable version output stops the start, with or without a session, and never launches with 1.x arguments", async () => {
+  if (process.platform === "win32") return;
+  await withTempDirAsync(async (root) => {
+    const argvFile = path.join(root, "session-argv.txt");
+    const fake = installScriptedOpenCode(root, "echo 'opencode: not a version'; exit 0", argvFile);
+    try {
+      const slockHome = process.env.SLOCK_HOME!;
+      mkdirSync(slockHome, { recursive: true });
+      for (const sessionId of ["ses_x", null]) {
+        const ctx = makeSpawnContext(root, sessionId);
+        ctx.slockHome = slockHome;
+        await assert.rejects(new OpenCodeDriver().spawn(ctx), (error: unknown) =>
+          assertVersionUnknownStartFailure(error, "probe_failed", /printed no recognisable version number/));
+        assert.equal(existsSync(argvFile), false, `no session process was started (session ${sessionId ?? "none"})`);
+      }
+      assert.equal(existsSync(openCodeSessionRecordPath(slockHome, "agent-1")), false, "no record is written");
+    } finally {
+      fake.restore();
+    }
+  });
+});
+
+test("task #1365: known versions keep every existing refusal (negative controls)", async () => {
+  if (process.platform === "win32") return;
+  await withTempDirAsync(async (root) => {
+    const argvFile = path.join(root, "session-argv.txt");
+    const fake = installScriptedOpenCode(root, "echo '2.1.3'; exit 0", argvFile);
+    try {
+      const slockHome = process.env.SLOCK_HOME!;
+      const recordPath = openCodeSessionRecordPath(slockHome, "agent-1");
+      const ctx = makeSpawnContext(root, "ses_x");
+      ctx.slockHome = slockHome;
+
+      writeOpenCodeSessionRecord(recordPath, { version: 1, sessionId: "ses_x", opencodeMajor: 1, opencodeVersion: "1.18.35", recordedAt: "2026-11-01T00:00:00.000Z" });
+      await assert.rejects(new OpenCodeDriver().spawn(ctx), (error: unknown) =>
+        error instanceof RuntimeSessionRuntimeMismatchError && error.reason === "major_mismatch" && error.recordedMajor === 1);
+
+      rmSync(recordPath);
+      await assert.rejects(new OpenCodeDriver().spawn(ctx), (error: unknown) =>
+        error instanceof RuntimeSessionRuntimeMismatchError && error.reason === "unrecorded");
+
+      writeFileSync(recordPath, "{not json", "utf8");
+      await assert.rejects(new OpenCodeDriver().spawn(ctx), (error: unknown) =>
+        error instanceof RuntimeSessionRuntimeMismatchError && error.reason === "record_unreadable");
+
+      // A corrupt record stays refused when the version is unknown too: the version gate does not open it.
+      fake.setVersionScript("exit 1");
+      await assert.rejects(new OpenCodeDriver().spawn(ctx), (error: unknown) => error instanceof RuntimeExecutableNotFoundError);
+      assert.equal(readFileSync(recordPath, "utf8"), "{not json");
+      assert.equal(existsSync(argvFile), false, "no session process was started by any refusal");
+    } finally {
+      fake.restore();
+    }
+  });
+});
+
+test("task #1365: the version read keeps its failure class and a structured cause; the generic read keeps its contract", async () => {
+  const failWith = (fields: ConstructorParameters<typeof ProbeChildError>[1]) => async () => {
+    throw new ProbeChildError("probe failed: /home/someone/secret path", fields);
+  };
+  const deps = (runProbeChildFn: unknown) => ({ runProbeChildFn: runProbeChildFn as any, platform: "linux" as const, env: {} });
+
+  assert.deepEqual(await readCommandVersionDetailedAsync("opencode", [], deps(failWith({ code: "ETIMEDOUT" }))),
+    { kind: "failed", reason: "probe_timeout", detail: "did not finish within 5000 ms" });
+  assert.deepEqual(await readCommandVersionDetailedAsync("opencode", [], deps(failWith({ code: "EACCES" }))),
+    { kind: "failed", reason: "permission_denied", detail: "error EACCES" });
+  assert.deepEqual(await readCommandVersionDetailedAsync("opencode", [], deps(failWith({ status: 2, stderr: "/home/someone: boom" }))),
+    { kind: "failed", reason: "probe_failed", detail: "exit status 2" });
+  assert.deepEqual(await readCommandVersionDetailedAsync("opencode", [], deps(failWith({ signal: "SIGKILL" }))),
+    { kind: "failed", reason: "probe_failed", detail: "signal SIGKILL" });
+  assert.deepEqual(await readCommandVersionDetailedAsync("opencode", [], deps(async () => ({ stdout: "\n", stderr: "" }))),
+    { kind: "failed", reason: "probe_failed", detail: "exited 0 without printing a version" });
+
+  // The generic wrapper still returns any first line (other runtimes decide what a version is) and null on failure.
+  assert.equal(await readCommandVersionAsync("x", [], deps(async () => ({ stdout: "not semver\n", stderr: "" }))), "not semver");
+  assert.equal(await readCommandVersionAsync("x", [], deps(failWith({ status: 1 }))), null);
+
+  // A cancel is still rethrown, never classified.
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    readCommandVersionDetailedAsync("opencode", [], { ...deps(failWith({ code: "ABORT_ERR" })), signal: controller.signal }),
+    (error: unknown) => error instanceof ProbeChildError && error.code === "ABORT_ERR",
+  );
+});
+
+// ── OpenCode 2.3.1 background_wait: bounded wait after the reply ──
+
+/** The 2.3.1 `opencode run --format json` lines of a turn that started `sleep 90 && echo SLEPT` past its tool timeout. */
+const BG_SESSION = "ses_bgwait";
+const bgLine = (line: Record<string, unknown>) => `${JSON.stringify({ sessionID: BG_SESSION, timestamp: 1, ...line })}\n`;
+const BG = {
+  stepStart: bgLine({ type: "step_start", part: { type: "step-start" } }),
+  bash: bgLine({ type: "tool_use", part: { type: "tool", tool: "bash", id: "call_sleep", state: { status: "completed", input: { command: "sleep 90 && echo SLEPT" } } } }),
+  toolsDone: bgLine({ type: "step_finish", part: { type: "step-finish", reason: "tool-calls" } }),
+  reply: bgLine({ type: "text", part: { type: "text", text: "Started it in the background." } }),
+  stop: bgLine({ type: "step_finish", part: { type: "step-finish", reason: "stop" } }),
+  waitShell: bgLine({ type: "background_wait", jobs: [{ id: "sh_1", kind: "shell", title: "sleep 90 && echo SLEPT" }] }),
+  waitSubagent: bgLine({ type: "background_wait", jobs: [{ id: "sh_1", kind: "shell", title: "sleep 90 && echo SLEPT" }, { id: "ses_child", kind: "subagent", title: "review the diff" }] }),
+  finalReply: bgLine({ type: "text", part: { type: "text", text: "SLEPT printed; done." } }),
+};
+
+/** A 2.3.1 `opencode run` stand-in: SIGTERM ends it with 143 (and, in the real CLI, its background jobs with it). */
+class FakeOpenCodeRun extends EventEmitter {
+  stdout = new EventEmitter();
+  stderr = new EventEmitter();
+  stdin = { write: (_chunk: string) => true, end: () => {} };
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  pid = 4242;
+  readonly signals: Array<NodeJS.Signals | undefined> = [];
+
+  print(...lines: string[]) {
+    for (const line of lines) this.stdout.emit("data", Buffer.from(line));
+  }
+
+  exit(code: number) {
+    this.exitCode = code;
+    this.stdout.emit("end");
+    this.emit("exit", code, null);
+    this.emit("close", code, null);
+  }
+
+  kill(signal?: NodeJS.Signals) {
+    this.signals.push(signal);
+    if (this.exitCode === null) queueMicrotask(() => this.exit(143));
+    return true;
+  }
+}
+
+class FakeSpawnOpenCodeDriver extends OpenCodeDriver {
+  readonly child = new FakeOpenCodeRun();
+  override async spawn(_ctx: SpawnContext): Promise<SpawnResult> {
+    this.launchedCliVersion = "2.3.1";
+    return { process: this.child as unknown as ChildProcess };
+  }
+}
+
+const quietProcessTree: ProcessTreeOps = {
+  snapshotDescendants: async () => [],
+  snapshotTree: async () => ({ descendants: [], rootLeadsGroup: true }),
+  forceKill: () => 1,
+  killEntries: () => 0,
+};
+
+const TEST_CAPS = { shell: 1_000, other: 5_000 };
+
+async function startBackgroundWaitSession(opts: { stopOnTurnEnd?: boolean } = {}) {
+  vi.useFakeTimers();
+  onTestFinished(() => { vi.useRealTimers(); });
+  const driver = new FakeSpawnOpenCodeDriver({ backgroundWaitCapMs: TEST_CAPS });
+  const session = new ChildProcessRuntimeSession(driver, makeSpawnContext(), quietProcessTree);
+  const events: ParsedEvent[] = [];
+  const exits: Array<{ code: number | null; reason?: string }> = [];
+  session.on("runtime_event", (event) => {
+    events.push(event);
+    // What agentProcessManager does for a terminate_on_turn_end runtime.
+    if (event.kind === "turn_end" && opts.stopOnTurnEnd) void session.stop({ reason: "turn_end" });
+  });
+  session.on("exit", (info) => exits.push({ code: info.code, reason: info.reason }));
+  await session.start({ text: "hello" });
+  return { driver, child: driver.child, session, events, exits };
+}
+
+const kinds = (events: ParsedEvent[]) => events.map((event) => event.kind);
+const diagnostics = (events: ParsedEvent[]) => events.filter((event): event is Extract<ParsedEvent, { kind: "runtime_diagnostic" }> => event.kind === "runtime_diagnostic");
+
+test("2.3.1 background_wait (a): reply, wait, the job ends, second reply and exit: one normal turn end, no kill", async () => {
+  const { child, events, exits } = await startBackgroundWaitSession({ stopOnTurnEnd: true });
+  child.print(BG.stepStart, BG.bash, BG.toolsDone, BG.stepStart, BG.reply, BG.stop, BG.waitShell);
+  assert.deepEqual(diagnostics(events).map((event) => event.message), ["Waiting for 1 background job(s): sleep 90 && echo SLEPT"]);
+  await vi.advanceTimersByTimeAsync(TEST_CAPS.shell - 100);
+  // The job finished: OpenCode starts a new step and replies again, then exits.
+  child.print(BG.stepStart, BG.finalReply, BG.stop);
+  child.exit(0);
+  await vi.advanceTimersByTimeAsync(TEST_CAPS.other * 2);
+  assert.deepEqual(child.signals, [], "nothing was killed");
+  assert.equal(kinds(events).filter((kind) => kind === "turn_end").length, 1);
+  assert.equal(events.at(-1)?.kind, "turn_end");
+  assert.equal(diagnostics(events).some((event) => event.itemType === "background_wait_stopped"), false);
+  assert.deepEqual(exits, [{ code: 0, reason: "runtime_exit" }]);
+});
+
+test("2.3.1 background_wait (b): reply, wait, nothing more: after the cap the turn ends as completed and the run is stopped through the turn end", async () => {
+  const { child, events, exits } = await startBackgroundWaitSession({ stopOnTurnEnd: true });
+  child.print(BG.stepStart, BG.bash, BG.toolsDone, BG.stepStart, BG.reply, BG.stop, BG.waitShell);
+  await vi.advanceTimersByTimeAsync(TEST_CAPS.shell - 1);
+  assert.deepEqual(child.signals, []);
+  assert.equal(kinds(events).includes("turn_end"), false);
+  await vi.advanceTimersByTimeAsync(1);
+  const stopped = diagnostics(events).find((event) => event.itemType === "background_wait_stopped");
+  assert.equal(stopped?.message, "Stopped background job(s) still running after 1 s: sleep 90 && echo SLEPT");
+  assert.deepEqual(kinds(events).slice(-2), ["runtime_diagnostic", "turn_end"]);
+  assert.deepEqual(events.at(-1), { kind: "turn_end", sessionId: BG_SESSION });
+  assert.equal(events.some((event) => event.kind === "error"), false, "not a runtime failure");
+  await vi.advanceTimersByTimeAsync(0);
+  assert.deepEqual(child.signals, ["SIGTERM"], "one SIGTERM, from the turn end's stop");
+  // Our own SIGTERM's 143: a requested exit, and no second turn_end from the end of stdout.
+  assert.deepEqual(exits, [{ code: 143, reason: "requested" }]);
+  assert.equal(kinds(events).filter((kind) => kind === "turn_end").length, 1);
+});
+
+test("2.3.1 background_wait (b'): with no host stopping on turn_end, the session stops the run itself", async () => {
+  const { child, events, exits } = await startBackgroundWaitSession();
+  child.print(BG.stepStart, BG.reply, BG.stop, BG.waitShell);
+  await vi.advanceTimersByTimeAsync(TEST_CAPS.shell);
+  assert.deepEqual(kinds(events).slice(-2), ["runtime_diagnostic", "turn_end"]);
+  await vi.advanceTimersByTimeAsync(0);
+  assert.deepEqual(child.signals, ["SIGTERM"]);
+  assert.deepEqual(exits, [{ code: 143, reason: "requested" }]);
+});
+
+test("2.3.1 background_wait (c): a job of another kind (a sub-agent) takes the long cap; defaults are 10 and 30 minutes", async () => {
+  const { child, events } = await startBackgroundWaitSession({ stopOnTurnEnd: true });
+  child.print(BG.stepStart, BG.reply, BG.stop, BG.waitSubagent);
+  await vi.advanceTimersByTimeAsync(TEST_CAPS.shell * 2);
+  assert.deepEqual(child.signals, [], "the shell cap does not apply when a sub-agent runs");
+  await vi.advanceTimersByTimeAsync(TEST_CAPS.other - TEST_CAPS.shell * 2);
+  assert.deepEqual(child.signals, ["SIGTERM"]);
+  assert.match(diagnostics(events).at(-1)?.message ?? "", /^Stopped background job\(s\) still running after 5 s: sleep 90 && echo SLEPT, review the diff$/);
+
+  const defaults = (wait: string) => {
+    const driver = new OpenCodeDriver();
+    driver.launchedCliVersion = "2.3.1";
+    for (const line of [BG.stepStart, BG.reply, BG.stop, wait]) driver.parseLine(line.trim());
+    const deadline = driver.quietOutputDeadline();
+    return deadline ? deadline.atMs - Date.now() : undefined;
+  };
+  assert.equal(OPENCODE_BACKGROUND_WAIT_SHELL_CAP_MS, 10 * 60_000);
+  assert.equal(OPENCODE_BACKGROUND_WAIT_OTHER_CAP_MS, 30 * 60_000);
+  assert.equal(defaults(BG.waitShell), OPENCODE_BACKGROUND_WAIT_SHELL_CAP_MS);
+  assert.equal(defaults(BG.waitSubagent), OPENCODE_BACKGROUND_WAIT_OTHER_CAP_MS);
+  assert.equal(defaults(bgLine({ type: "background_wait", jobs: [{ id: "x", title: "no kind" }] }).trim()), OPENCODE_BACKGROUND_WAIT_OTHER_CAP_MS, "an unknown kind is not a shell job");
+});
+
+test("2.3.1 background_wait (d): a wait before the reply (mid-step) starts no cap", async () => {
+  const { child, events } = await startBackgroundWaitSession({ stopOnTurnEnd: true });
+  child.print(BG.stepStart, BG.bash, BG.waitShell);
+  assert.equal(diagnostics(events).length, 1, "still shown in Activity");
+  await vi.advanceTimersByTimeAsync(TEST_CAPS.other * 10);
+  assert.deepEqual(child.signals, []);
+  assert.equal(kinds(events).includes("turn_end"), false);
+
+  // Text followed by a tool call is not a finished reply either.
+  const driver = new OpenCodeDriver();
+  driver.launchedCliVersion = "2.3.1";
+  for (const line of [BG.stepStart, BG.reply, BG.bash, BG.waitShell]) driver.parseLine(line.trim());
+  assert.equal(driver.quietOutputDeadline(), null);
+});
+
+test("2.3.1 background_wait: only new model work cancels the cap; a later reply and wait start a fresh one", async () => {
+  const { child, events } = await startBackgroundWaitSession({ stopOnTurnEnd: true });
+  child.print(BG.stepStart, BG.reply, BG.stop, BG.waitShell);
+  await vi.advanceTimersByTimeAsync(TEST_CAPS.shell - 10);
+  child.print(BG.stepStart);
+  await vi.advanceTimersByTimeAsync(TEST_CAPS.shell * 3);
+  assert.deepEqual(child.signals, [], "the new step cancelled it");
+  child.print(BG.finalReply, BG.stop, BG.waitShell);
+  await vi.advanceTimersByTimeAsync(TEST_CAPS.shell - 1);
+  assert.deepEqual(child.signals, []);
+  await vi.advanceTimersByTimeAsync(1);
+  assert.deepEqual(child.signals, ["SIGTERM"], "a fresh full cap from the second wait");
+  assert.equal(kinds(events).filter((kind) => kind === "turn_end").length, 1);
+});
+
+test("2.3.1 background_wait: a stray non-JSON line or an unknown event during the wait neither cancels nor restarts the cap", async () => {
+  const { child, events } = await startBackgroundWaitSession({ stopOnTurnEnd: true });
+  child.print(BG.stepStart, BG.reply, BG.stop, BG.waitShell);
+  await vi.advanceTimersByTimeAsync(TEST_CAPS.shell - 300);
+  child.print("not json at all\n", bgLine({ type: "some_future_event", detail: 1 }), bgLine({ type: "step_finish", part: { type: "step-finish", reason: "stop" } }));
+  await vi.advanceTimersByTimeAsync(299);
+  assert.deepEqual(child.signals, []);
+  await vi.advanceTimersByTimeAsync(1);
+  assert.deepEqual(child.signals, ["SIGTERM"], "fired at the original deadline");
+  assert.equal(diagnostics(events).at(-1)?.itemType, "background_wait_stopped");
+});
+
+test("2.3.1 background_wait: an error event during the wait keeps the deadline (the cap is still armed)", () => {
+  const driver = new OpenCodeDriver({ backgroundWaitCapMs: TEST_CAPS });
+  driver.launchedCliVersion = "2.3.1";
+  for (const line of [BG.stepStart, BG.reply, BG.stop, BG.waitShell]) driver.parseLine(line.trim());
+  const before = driver.quietOutputDeadline()?.atMs;
+  assert.ok(before !== undefined);
+  driver.parseLine("garbage");
+  const errored = driver.parseLine(bgLine({ type: "error", error: { name: "X", data: { message: "boom" } } }).trim());
+  assert.deepEqual(kinds(errored), ["error", "turn_end"]);
+  assert.equal(driver.quietOutputDeadline()?.atMs, before);
+});
+
+test("2.3.1 background_wait: a repeated identical wait keeps the original deadline and adds no Activity row", async () => {
+  const { child, events } = await startBackgroundWaitSession({ stopOnTurnEnd: true });
+  child.print(BG.stepStart, BG.reply, BG.stop, BG.waitShell);
+  for (let i = 0; i < 9; i += 1) {
+    await vi.advanceTimersByTimeAsync(TEST_CAPS.shell / 10);
+    child.print(BG.waitShell);
+  }
+  assert.equal(diagnostics(events).filter((event) => event.itemType === "background_wait").length, 1);
+  assert.deepEqual(child.signals, []);
+  await vi.advanceTimersByTimeAsync(TEST_CAPS.shell / 10);
+  assert.deepEqual(child.signals, ["SIGTERM"], "a CLI re-printing the wait is still bounded");
+});
+
+test("2.3.1 background_wait: a changed job set adds a row, keeps the start, and a non-shell job extends to start + long cap", async () => {
+  const { child, events } = await startBackgroundWaitSession({ stopOnTurnEnd: true });
+  child.print(BG.stepStart, BG.reply, BG.stop, BG.waitShell);
+  await vi.advanceTimersByTimeAsync(300);
+  // Another shell job: a new row, same deadline.
+  child.print(bgLine({ type: "background_wait", jobs: [{ id: "sh_1", kind: "shell", title: "sleep 90 && echo SLEPT" }, { id: "sh_2", kind: "shell", title: "npm run dev" }] }));
+  await vi.advanceTimersByTimeAsync(300);
+  // A sub-agent joins: a new row, deadline moves to start + long cap.
+  child.print(BG.waitSubagent);
+  child.print(BG.waitSubagent);
+  const rows = diagnostics(events).filter((event) => event.itemType === "background_wait").map((event) => event.message);
+  assert.deepEqual(rows, [
+    "Waiting for 1 background job(s): sleep 90 && echo SLEPT",
+    "Waiting for 2 background job(s): sleep 90 && echo SLEPT, npm run dev",
+    "Waiting for 2 background job(s): sleep 90 && echo SLEPT, review the diff",
+  ]);
+  await vi.advanceTimersByTimeAsync(TEST_CAPS.other - 600 - 1);
+  assert.deepEqual(child.signals, []);
+  await vi.advanceTimersByTimeAsync(1);
+  assert.deepEqual(child.signals, ["SIGTERM"], "start + long cap");
+
+  // Never shortened: back to shell jobs only after the long cap applies.
+  const driver = new OpenCodeDriver({ backgroundWaitCapMs: TEST_CAPS });
+  driver.launchedCliVersion = "2.3.1";
+  for (const line of [BG.stepStart, BG.reply, BG.stop, BG.waitSubagent]) driver.parseLine(line.trim());
+  const long = driver.quietOutputDeadline()?.atMs;
+  driver.parseLine(BG.waitShell.trim());
+  assert.equal(driver.quietOutputDeadline()?.atMs, long);
+});
+
+test("2.3.1 background_wait: an empty or missing job list is unknown: long cap and no count in the row", () => {
+  for (const wait of [{ type: "background_wait", jobs: [] }, { type: "background_wait" }]) {
+    vi.useFakeTimers();
+    try {
+      const driver = new OpenCodeDriver({ backgroundWaitCapMs: TEST_CAPS });
+      driver.launchedCliVersion = "2.3.1";
+      for (const line of [BG.stepStart, BG.reply, BG.stop]) driver.parseLine(line.trim());
+      const parsed = driver.parseLine(bgLine(wait).trim());
+      assert.deepEqual(diagnostics(parsed).map((event) => event.message), ["Waiting for background jobs"]);
+      assert.equal((driver.quietOutputDeadline()?.atMs ?? 0) - Date.now(), TEST_CAPS.other);
+      assert.match((diagnostics(driver.quietOutputDeadline()!.expire())[0]).message, /^Stopped background job\(s\) still running after 5 s$/);
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+});
+
+test("2.3.1 background_wait: the trace part carries count and kinds, never the titles (command lines)", () => {
+  const driver = new OpenCodeDriver({ backgroundWaitCapMs: { shell: 60_000, other: 120_000 } });
+  driver.launchedCliVersion = "2.3.1";
+  for (const line of [BG.stepStart, BG.reply, BG.stop]) driver.parseLine(line.trim());
+  const secret = "curl -H 'Authorization: Bearer sk-live-SECRET' https://x";
+  const waiting = driver.parseLine(bgLine({ type: "background_wait", jobs: [{ id: "a", kind: "shell", title: secret }, { id: "b", kind: "subagent", title: "t" }, { id: "c", kind: "bad kind!", title: "u" }] }).trim());
+  const deadline = driver.quietOutputDeadline();
+  assert.ok(deadline);
+  const stopped = deadline.expire();
+  assert.deepEqual(deadline.expire(), [], "once");
+  for (const event of [...waiting, ...stopped]) {
+    if (event.kind !== "runtime_diagnostic") continue;
+    const attrs = runtimeDiagnosticTraceAttrs(event);
+    assert.equal(JSON.stringify(attrs).includes("SECRET"), false, JSON.stringify(attrs));
+    assert.equal(attrs.background_job_count, 3);
+    assert.equal(attrs.background_job_kinds, "other,shell,subagent");
+    assert.deepEqual(runtimeDiagnosticTrajectoryEntry(event), { kind: "system", title: "OpenCode background jobs", text: event.message });
+  }
+  const stoppedDiagnostic = stopped.find((event) => event.kind === "runtime_diagnostic");
+  assert.equal(stoppedDiagnostic && runtimeDiagnosticTraceAttrs(stoppedDiagnostic).background_wait_cap_minutes, 2);
+  assert.match((stoppedDiagnostic as { message: string }).message, /^Stopped background job\(s\) still running after 2 min: /);
+  // 1.x never prints background_wait; were it to, no cap.
+  const v1 = new OpenCodeDriver();
+  v1.launchedCliVersion = "1.19.5";
+  for (const line of [BG.stepStart, BG.reply, BG.waitShell]) v1.parseLine(line.trim());
+  assert.equal(v1.quietOutputDeadline(), null);
+});
+
+test("2.x launch config turns background compaction off unless the user chose; 1.x is untouched (e)", async () => {
+  await withTempDirAsync(async (root) => {
+    const configOf = async (version: string, envVars: Record<string, string> = {}) => {
+      const ctx = makeSpawnContext(root, null, envVars);
+      ctx.slockHome = process.env.SLOCK_HOME!;
+      const launch = await buildOpenCodeLaunchOptions(ctx, root, version);
+      const config = JSON.parse(String(launch.env.OPENCODE_CONFIG_CONTENT));
+      assert.deepEqual(config, launch.config);
+      return config;
+    };
+    assert.deepEqual((await configOf("2.3.1")).compaction, { background: false });
+    assert.deepEqual(
+      (await configOf("2.3.1", { OPENCODE_CONFIG_CONTENT: JSON.stringify({ compaction: { auto: true } }) })).compaction,
+      { auto: true, background: false },
+      "merged into the user's compaction object",
+    );
+    assert.deepEqual(
+      (await configOf("2.3.1", { OPENCODE_CONFIG_CONTENT: JSON.stringify({ compaction: { background: true, auto: false } }) })).compaction,
+      { background: true, auto: false },
+      "an explicit choice is kept",
+    );
+    assert.equal((await configOf("1.19.5")).compaction, undefined, "1.x does not know the key");
+    assert.deepEqual(
+      (await configOf("1.19.5", { OPENCODE_CONFIG_CONTENT: JSON.stringify({ compaction: { auto: true } }) })).compaction,
+      { auto: true },
+    );
   });
 });

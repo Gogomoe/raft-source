@@ -1,13 +1,18 @@
 import { appendFileSync, closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, truncateSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createHmac, randomBytes } from "node:crypto";
 import path from "node:path";
-import { errorCodeOf } from "@botiverse/raft-shared";
+import { errorCodeOf, scrubRuntimeErrorText } from "@botiverse/raft-shared";
 import type { CompletedTraceSpan, TraceAttributes, TraceEvent, TraceLogEvent, TraceSink } from "@botiverse/raft-shared";
 
 const DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024;
 const DEFAULT_MAX_FILE_AGE_MS = 5 * 60 * 1000;
 const DEFAULT_MAX_FILES = 8;
-const DEFAULT_MAX_CLI_TRANSPORT_FILES = 8;
+// CLI span files (one per `raft` process that wrote a span: transport errors,
+// `cli.draft.resolved`) are ~0.5 KB each, and the uploader drains at most ~19
+// of them per 5-minute interval. Keeping only 8 dropped spans whenever more
+// than 8 waited at a rotation (they are counts the telemetry reads); 64 keeps
+// a few intervals of backlog for ~32 KB.
+const DEFAULT_MAX_CLI_TRANSPORT_FILES = 64;
 const DEFAULT_MAX_DIAG_FILES = 8;
 const DEFAULT_MAX_OTHER_FILES = 8;
 
@@ -212,7 +217,8 @@ const DEFAULT_FS_OPS: TraceSinkFsOps = { appendFileSync, writeFileSync, statSync
  * Families sharing the `daemon-trace-` prefix but NOT the rotation lifecycle.
  *
  * They are written by other producers entirely — `packages/cli/src/transportTrace.ts`
- * (one file per CLI process that hits a transport error) and the diagnostics push
+ * (one file per CLI process that writes a span: a transport error, or a held
+ * draft resolved as `cli.draft.resolved`) and the diagnostics push
  * path (one file per correlation id) — and neither producer prunes. Before this
  * split, `pruneOldFiles` matched them with the shared prefix and ordered every
  * candidate lexicographically, which is why they mattered:
@@ -246,11 +252,13 @@ const DEFAULT_FS_OPS: TraceSinkFsOps = { appendFileSync, writeFileSync, statSync
  *
  * It is NOT a design guarantee, and specifically these producers do not "write
  * once": `packages/cli/src/transportTrace.ts` memoises one path per process and
- * appends on every normalized transport error, so one long-lived or
- * error-looping process grows a single file without bound. The files are small
- * because CLI processes are short and usually fail once — a usage pattern, not
- * an invariant. A byte budget per family is the real fix whenever that pattern
- * stops holding.
+ * appends on every span it emits, so one long-lived or error-looping process
+ * grows a single file without bound. The files are small because CLI processes
+ * are short and usually write one span (fail once, or resolve one held draft) —
+ * a usage pattern, not an invariant. A byte budget per family is the real fix
+ * whenever that pattern stops holding. Held-draft spans also make the file
+ * COUNT follow held sends, not only transport errors: past the family budget,
+ * prune deletes files whether or not they were uploaded.
  *
  * Recorded here rather than only in review because the change that would break
  * it gets made in the producer, where this constraint is invisible.
@@ -338,6 +346,13 @@ const DIAGNOSTIC_ID_ATTRS = new Set([
   "source_id",
   "item_id",
   "app_correlation_id",
+  // 2026-10-21, ruled by @Tenny (#wg-ax:d98f2a2c, PR #10675): the RFC 072
+  // model context id on `daemon.runtime.turn` (glimpse layer 2). Daemon-minted
+  // randomUUID, replaced at spawn, compaction and session rebind; it names no
+  // user, channel or message and carries no content. Spelled `model_context_id`
+  // on purpose: the bare `context_id` on `daemon.agent.server_context.*`
+  // events holds a server-context message id and stays dropped.
+  "model_context_id",
 ]);
 
 /**
@@ -351,9 +366,7 @@ const DIAGNOSTIC_ID_ATTRS = new Set([
  * every assignment rather than at one declaration.
  *
  * `provider_id` — every route is closed and guarded: preset =>
- *   BuiltInRuntimeProviderId, gateway => BuiltInRuntimeGatewayProviderId,
- *   and the connection fallback => ProviderConnectionProviderId, guarded at
- *   runtime by `isProviderConnectionProviderId` (shared/providerConnections.ts).
+ *   BuiltInRuntimeProviderId, gateway => BuiltInRuntimeGatewayProviderId.
  * `model_id`   — written only when `model.kind === "preset"`, and builtin+preset
  *   additionally passes `isBuiltInProviderModel`.
  *
@@ -375,6 +388,8 @@ const DIAGNOSTIC_ERROR_ATTRS = new Set([
   "runtime_error_message_length_bucket",
   "runtime_error_message_truncated",
   "runtime_error_message_excerpt",
+  "stderr_excerpt",
+  "credential_invalid_source",
   "original_message",
 ]);
 
@@ -800,6 +815,27 @@ export class LocalRotatingTraceSink implements TraceSink {
     return this.currentFile;
   }
 
+  /**
+   * Close the current file now, so an uploader may take it before its age or
+   * size would have rotated it (a daemon flushing telemetry after a failed
+   * agent start, or on shutdown).
+   *
+   * Returns the closed file's path, or null when nothing was closed: no file
+   * is open, or the open one holds no records yet (closing it would only
+   * leave an empty file behind per call). The next write opens a fresh file
+   * through the normal rotation path (0o600, prune, unique sequence).
+   *
+   * Every write is synchronous and finishes inside one `writeLine`, so a call
+   * can never land between a record's append and its accounting: no record is
+   * split across files or lost.
+   */
+  rotateNow(): string | null {
+    const file = this.currentFile;
+    if (!file || this.currentSize <= 0) return null;
+    this.abandonCurrentFile();
+    return file;
+  }
+
   private ensureFile(nextBytes: number): void {
     mkdirSync(this.traceDir, { recursive: true, mode: 0o700 });
 
@@ -971,7 +1007,10 @@ function sanitizeAttrs(attrs: TraceAttributes | undefined, hooks?: SanitizeHooks
       continue;
     }
     if (isDiagnosticErrorAttr(key)) {
-      sanitized[key] = sanitizeDiagnosticErrorValue(key, value);
+      const sanitizedErrorValue = sanitizeDiagnosticErrorValue(key, value);
+      if (sanitizedErrorValue !== "") {
+        sanitized[key] = sanitizedErrorValue;
+      }
       continue;
     }
     if (SESSION_ID_KEYS.has(key)) {
@@ -1029,7 +1068,23 @@ function sanitizeValue(value: unknown): unknown {
   return String(value);
 }
 
+const MAX_TRACE_STDERR_EXCERPT_CHARS = 1024;
+const MAX_TRACE_STDERR_SCRUB_INPUT_CHARS = 4096;
+
+function boundStderrScrubInput(raw: string): string {
+  if (raw.length <= MAX_TRACE_STDERR_SCRUB_INPUT_CHARS) return raw;
+  let end = MAX_TRACE_STDERR_SCRUB_INPUT_CHARS;
+  while (end > 0 && !/\s/.test(raw[end - 1]!)) end -= 1;
+  return end > 0 ? raw.slice(0, end) : raw.slice(0, MAX_TRACE_STDERR_SCRUB_INPUT_CHARS);
+}
+
 function sanitizeDiagnosticErrorValue(key: string, value: unknown): unknown {
+  if (key === "stderr_excerpt" && typeof value === "string") {
+    const scrubbed = scrubRuntimeErrorText(boundStderrScrubInput(value)).trim();
+    return scrubbed.length > MAX_TRACE_STDERR_EXCERPT_CHARS
+      ? scrubbed.slice(0, MAX_TRACE_STDERR_EXCERPT_CHARS)
+      : scrubbed;
+  }
   if (key !== "original_message" || typeof value !== "string") return sanitizeValue(value);
   const normalized = value
     .replace(/sk_(?:agent|machine|computer)_[A-Za-z0-9_-]+/g, "sk_[redacted]")

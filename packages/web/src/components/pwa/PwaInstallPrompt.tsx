@@ -1,9 +1,9 @@
-import CloseButton from "../ui/CloseButton";
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import { useIntl } from "react-intl";
-import { Smartphone, X } from "lucide-react";
+import { Smartphone } from "lucide-react";
 import { Button, Card } from "@botiverse/raft-ui";
-import BottomSheet from "../ui/BottomSheet";
+import { isRaftNativeWebView } from "../../embed/nativeWebView";
+import { isElectronDesktopShell, shareableWebUrl } from "../../utils/desktopShell";
 import {
   PWA_INSTALL_OPEN_EVENT,
   PWA_INSTALL_SESSION_DISMISSED_KEY,
@@ -23,114 +23,35 @@ import type {
   PwaInstallSurface,
 } from "../../utils/pwaInstall";
 
+// Loaded only when the iOS install instructions sheet actually opens, keeping
+// raft-ui Drawer out of the startup bundle.
+const IosInstructionSheet = lazy(() => import("./IosInstructionSheet").then((mod) => ({ default: mod.IosInstructionSheet })));
+
 function isMobileViewportNow(): boolean {
   if (typeof window === "undefined") return false;
   return window.matchMedia("(max-width: 767px)").matches;
 }
 
-function IosInstructionSheet({
-  variant,
-  onClose,
-  onCopyLink,
-}: {
-  variant: "safari" | "other";
-  onClose: () => void;
-  onCopyLink: () => void;
-}) {
-  const { formatMessage } = useIntl();
-  const isSafari = variant === "safari";
-  // Raft Design System › Sheet (`rf-sheet`): the head row (17/22 title, a
-  // ghost close), a 14/20 ink-2 line under it, then full-width actions with
-  // one pink primary.
-  return (
-    <BottomSheet
-      role="dialog"
-      aria-modal="true"
-      aria-label={formatMessage({ id: "pwa.install.addToHomeScreen" })}
-      onClose={onClose}
-      className="md:hidden"
-      sheetClassName="px-4"
-    >
-      <div className="mb-3 flex items-start justify-between gap-2">
-        <div className="min-w-0 pt-2.5">
-          <div className="text-headline text-foreground">
-            {formatMessage({ id: "pwa.install.addToYourHomeScreen" })}
-          </div>
-          <div className="mt-1 text-callout text-foreground-muted">
-            {isSafari
-              ? formatMessage({ id: "pwa.install.safariSubtitle" })
-              : formatMessage({ id: "pwa.install.openInSafariSettingsHint" })}
-          </div>
-        </div>
-        <CloseButton
-          type="button"
-          size="icon-lg"
-          onClick={onClose}
-          className="-mr-2 shrink-0"
-          aria-label={formatMessage({ id: "pwa.install.closeInstructionsAria" })}
-        >
-          <X size={22} />
-        </CloseButton>
-      </div>
-
-      {isSafari ? (
-        <div className="rounded-container border border-line-hairline bg-fill-muted p-2">
-          <img
-            src="/pwa/ios-add-to-home-screen-3step.svg"
-            alt={formatMessage({ id: "pwa.install.threeStepsAlt" })}
-            className="block w-full"
-          />
-        </div>
-      ) : (
-        // DS Banner (info): the cyan-soft wash, ink text, a hairline. Hand-rolled
-        // because raft-ui's Banner announces itself as role="alert", and this
-        // static note never did.
-        <div className="rounded-container bg-info-soft px-3.5 py-3 text-callout text-foreground ring-1 ring-inset ring-line-hairline">
-          {formatMessage({ id: "pwa.install.iosSafariOnly" })}
-        </div>
-      )}
-
-      <div className="mt-4 flex flex-col gap-2">
-        {!isSafari && (
-          <Button type="button" onClick={onCopyLink} size="lg" variant="primary" className="w-full">
-            {formatMessage({ id: "pwa.install.copyLink" })}
-          </Button>
-        )}
-        <Button type="button" onClick={onClose} size="lg" variant={isSafari ? "primary" : "ghost"} className="w-full">
-          {isSafari
-            ? formatMessage({ id: "pwa.install.gotIt" })
-            : formatMessage({ id: "common.close" })}
-        </Button>
-      </div>
-    </BottomSheet>
-  );
-}
-
 export function PwaInstallSettingsCard() {
   const { formatMessage } = useIntl();
-  const [platform, setPlatform] = useState<PwaInstallPlatform>("other");
-  const [standalone, setStandalone] = useState(false);
-  const [isMobile, setIsMobile] = useState(false);
-  const [sessionCount, setSessionCount] = useState(1);
-  const [cooldownState, setCooldownState] = useState<PwaInstallCooldownState>("not_dismissed");
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    // oxlint-disable-next-line react-doctor/no-initialize-state -- YMNNE-family: pre-existing non-bug site grandfathered; rule now gates new code (see docs/frontend/render-cost-contract.md)
-    setPlatform(getPwaInstallPlatform(window.navigator.userAgent));
-    // oxlint-disable-next-line react-doctor/no-initialize-state -- YMNNE-family: pre-existing non-bug site grandfathered; rule now gates new code (see docs/frontend/render-cost-contract.md)
-    setStandalone(isPwaStandalone(window));
-    // oxlint-disable-next-line react-doctor/no-initialize-state -- YMNNE-family: pre-existing non-bug site grandfathered; rule now gates new code (see docs/frontend/render-cost-contract.md)
-    setIsMobile(isMobileViewportNow());
-    // oxlint-disable-next-line react-doctor/no-initialize-state -- YMNNE-family: pre-existing non-bug site grandfathered; rule now gates new code (see docs/frontend/render-cost-contract.md)
-    setSessionCount(readNumberStorage(window.localStorage, PWA_INSTALL_SESSION_COUNT_KEY) ?? 1);
-    // oxlint-disable-next-line react-doctor/no-initialize-state -- YMNNE-family: pre-existing non-bug site grandfathered; rule now gates new code (see docs/frontend/render-cost-contract.md)
-    setCooldownState(
-      window.sessionStorage.getItem(PWA_INSTALL_SESSION_DISMISSED_KEY) === "1"
-        ? "dismissed_active"
-        : getCooldownState(Date.now(), null),
-    );
-  }, []);
+  // Read before the first paint, not in an effect: the card renders nothing
+  // until it knows it is on a phone, so reading these a frame late made it pop
+  // in and push Settings down (task #157; Raft DS › Responsive layout, "The
+  // first frame is the settled one").
+  const [platform] = useState<PwaInstallPlatform>(() => (
+    typeof window === "undefined" ? "other" : getPwaInstallPlatform(window.navigator.userAgent)
+  ));
+  const [standalone] = useState(() => typeof window !== "undefined" && isPwaStandalone(window));
+  const [isMobile] = useState(() => typeof window !== "undefined" && isMobileViewportNow());
+  const [sessionCount] = useState(() => (
+    typeof window === "undefined" ? 1 : readNumberStorage(window.localStorage, PWA_INSTALL_SESSION_COUNT_KEY) ?? 1
+  ));
+  const [cooldownState] = useState<PwaInstallCooldownState>(() => {
+    if (typeof window === "undefined") return "not_dismissed";
+    return window.sessionStorage.getItem(PWA_INSTALL_SESSION_DISMISSED_KEY) === "1"
+      ? "dismissed_active"
+      : getCooldownState(Date.now(), null);
+  });
 
   // oxlint-disable-next-line react-doctor/no-effect-chain -- YMNNE-family: pre-existing non-bug site grandfathered; rule now gates new code (see docs/frontend/render-cost-contract.md)
   useEffect(() => {
@@ -180,7 +101,7 @@ export function PwaInstallSettingsCard() {
           </div>
           <Button
             type="button"
-            size="sm"
+            size="md"
             variant="outline"
             onClick={openInstallSheet}
             className="shrink-0"
@@ -194,6 +115,12 @@ export function PwaInstallSettingsCard() {
 }
 
 export default function PwaInstallPrompt() {
+  const [nativeShell] = useState(() => isRaftNativeWebView() || isElectronDesktopShell());
+  if (nativeShell) return null;
+  return <PwaInstallPromptGate />;
+}
+
+function PwaInstallPromptGate() {
   const [platform, setPlatform] = useState<PwaInstallPlatform>("other");
   const [sessionCount, setSessionCount] = useState(1);
   const [cooldownState, setCooldownState] = useState<PwaInstallCooldownState>("not_dismissed");
@@ -261,11 +188,15 @@ export default function PwaInstallPrompt() {
 
   const copyLink = useCallback(() => {
     if (typeof window === "undefined") return;
-    void navigator.clipboard?.writeText(window.location.href);
+    void navigator.clipboard?.writeText(shareableWebUrl());
     track("pwa_install_cta_clicked", "ios_instruction_sheet");
   }, [track]);
 
   if (standalone) return null;
 
-  return sheet ? <IosInstructionSheet variant={sheet} onClose={closeSheet} onCopyLink={copyLink} /> : null;
+  return sheet ? (
+    <Suspense fallback={null}>
+      <IosInstructionSheet variant={sheet} onClose={closeSheet} onCopyLink={copyLink} />
+    </Suspense>
+  ) : null;
 }

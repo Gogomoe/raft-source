@@ -1,6 +1,5 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -11,7 +10,7 @@ import {
   resetOnboardingEmailJourneyTestOverrides,
   setOnboardingEmailJourneyConfigForTest,
 } from "./onboardingEmailJourneyService";
-import { completeProfile, createSocialUser, verifyEmail } from "./userService";
+import { completeProfile, createSocialUser, verifyEmailToken } from "./userService";
 
 
 function hashToken(token: string): string {
@@ -20,7 +19,6 @@ function hashToken(token: string): string {
 
 afterEach(async () => {
   resetOnboardingEmailJourneyTestOverrides();
-  await closeTestDatabase().catch(() => {});
 });
 
 test("verified social signup enqueues onboarding welcome when journey is enabled", async ({ db }) => {
@@ -138,7 +136,7 @@ test("email verification enqueues onboarding welcome after marking the user veri
     expiresAt: new Date(Date.now() + 60_000),
   });
 
-  assert.equal(await verifyEmail(token), true);
+  assert.deepEqual(await verifyEmailToken(token), { userId: user.id, newlyVerified: true });
 
   const [verifiedUser] = await getDb().select()
     .from(users)

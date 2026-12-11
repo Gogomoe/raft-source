@@ -37,7 +37,7 @@ export type StatusDotPresence = Presence;
  *   colour. `presence` wins over `activity`, which wins over `tone`.
  * - `external` forces the external (cyan) light regardless of the rest
  *   (SHA-V0-014: no managed liveness for external agents).
- * - `size` is the physical-fit axis. `md` (default) = the 9px DS pixel
+ * - `size` is the physical-fit axis. `md` (default) = the 10px DS pixel
  *   (headers, sidebar, members, machine detail). `sm` = 8px for inline text
  *   (profile preview cards, activity log). `lg` = 11px for avatar overlays.
  * - No `pulse`: status dots mark AMBIENT states and never animate (task #136 —
@@ -50,13 +50,16 @@ export interface StatusDotProps extends Omit<SpanPassthroughProps, "children"> {
   presence?: StatusDotPresence;
   /** Agent activity state; mapped onto its presence light. */
   activity?: AgentActivity;
+  /** With `activity`: its Workers working (the display state's `runningWorkers`); online reads busy. */
+  runningWorkers?: number;
   /** Explicit Tailwind bg token for non-presence uses. Ignored when
    *  `presence` or `activity` is provided (or `external` is true). */
   tone?: string;
   /** When true, renders the external (cyan) presence light regardless of
    *  `activity`. For external agents (SHA-V0-014) — no managed liveness. */
   external?: boolean;
-  /** Size variant. `md` (default) = 9px DS pixel. `sm` = 8px for inline
+  /** Size variant. `md` (default) = 10px DS pixel (raft-ui
+   *  Status md, status.md#sizes: even, so it centres in even rows). `sm` = 8px for inline
    *  text. `lg` = 11px for avatar overlays. */
   size?: "sm" | "md" | "lg";
 }
@@ -64,6 +67,7 @@ export interface StatusDotProps extends Omit<SpanPassthroughProps, "children"> {
 export default function StatusDot({
   presence,
   activity,
+  runningWorkers,
   tone,
   external = false,
   size = "md",
@@ -73,7 +77,7 @@ export default function StatusDot({
 }: StatusDotProps) {
   const resolvedPresence: StatusDotPresence | undefined = external
     ? "external"
-    : presence ?? (activity ? activityPresence(activity) : undefined);
+    : presence ?? (activity ? activityPresence(activity, runningWorkers) : undefined);
   const dot = (
     <Status
       {...rest}

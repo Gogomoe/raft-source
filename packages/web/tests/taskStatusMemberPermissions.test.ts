@@ -42,9 +42,16 @@ test("a non-assignee member can edit status", () => {
   assert.equal(canEditTaskStatus(taskWith(), OTHER, false), true);
 });
 
-test("a Guest never receives a status editor", () => {
-  assert.equal(canEditTaskStatus(taskWith(), OTHER, false, "guest"), false);
-  assert.equal(canEditTaskStatus(taskWith(), ASSIGNEE, true, "guest"), false);
+test("a Guest moves its own channel's tasks like a member (guest matrix §1); the board only holds those", () => {
+  assert.equal(canEditTaskStatus(taskWith(), OTHER, false), true);
+  assert.equal(canEditTaskStatus(taskWith(), ASSIGNEE, true), true);
+  assert.equal(canEditTaskStatus(taskWith({ readOnlyReason: "historical_joint_task" }), OTHER, false), false);
+});
+
+test("status is a member's action: a reader of a public channel they have not joined cannot move its tasks (the server answers 403)", () => {
+  assert.equal(canEditTaskStatus(taskWith(), OTHER, false, false), false);
+  assert.equal(canEditTaskStatus(taskWith(), ASSIGNEE, true, false), false, "not the assignee or an admin either: the server gates every task write on channel write access");
+  assert.equal(canEditTaskStatus(taskWith(), OTHER, false, true), true);
 });
 
 test("a member can edit status on an unclaimed task", () => {
@@ -54,17 +61,16 @@ test("a member can edit status on an unclaimed task", () => {
   );
 });
 
-test("a non-assignee gets the real transitions, not a menu of one", () => {
+test("a non-assignee gets every status, not a menu of one", () => {
   // Previously a non-assignee outside `in_review` got `[current]` -- a dropdown
   // whose only entry was the status the task already had.
   const options = getTaskStatusOptions(taskWith({ status: "in_progress" }), OTHER, false).map((o) => o.id);
-  assert.deepEqual(options, ["in_progress", "in_review", "done", "closed"]);
+  assert.deepEqual(options, ["backlog", "todo", "in_progress", "done", "closed"]);
 });
 
-test("a non-assignee is not silently handed admin force-transitions", () => {
+test("there are no transition limits: todo can go straight to done (stdrc 2026-10-31)", () => {
   const options = getTaskStatusOptions(taskWith({ status: "todo" }), OTHER, false).map((o) => o.id);
-  assert.deepEqual(options, ["todo", "in_progress", "closed"]);
-  assert.equal(options.includes("done"), false, "todo -> done is not a legal member transition");
+  assert.deepEqual(options, ["backlog", "todo", "in_progress", "done", "closed"]);
 });
 
 test("assignee and non-assignee now see identical menus", () => {
@@ -87,6 +93,13 @@ test("closed work can be reopened by someone other than the original assignee", 
   assert.equal(canEditTaskStatus(closed, OTHER, false), true);
   assert.deepEqual(
     getTaskStatusOptions(closed, OTHER, false).map((o) => o.id),
-    ["closed", "todo", "in_progress"],
+    ["backlog", "todo", "in_progress", "done", "closed"],
   );
+});
+
+test("backlog is offered on every task v2 task, and a legacy task already in it keeps it as its current option", () => {
+  const options = (fields: Partial<Task>) => getTaskStatusOptions(taskWith(fields), OTHER, false).map((option) => option.id);
+  assert.equal(options({ status: "todo" }).includes("backlog"), true);
+  assert.equal(options({ status: "todo", isLegacy: true }).includes("backlog"), false);
+  assert.equal(options({ status: "backlog", isLegacy: true }).includes("backlog"), true);
 });

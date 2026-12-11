@@ -1,3 +1,4 @@
+import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
@@ -24,8 +25,9 @@ import { addHuman, createChannel } from "./channelService";
 import { withProjectedTaskFacts } from "./messageTaskProjection";
 import { createServer } from "./serverService";
 import * as taskService from "./taskService";
+import { seedPreV2Tasks } from "../test/integration/preV2Task";
 
-const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
 async function seedUser(label: string) {
   const [user] = await getDb().insert(users).values({
@@ -42,7 +44,7 @@ test("task amendment updates the queryable projection and appends an immutable b
   const server = await createServer("Task Amend", `task-amend-${randomUUID()}`, creator.id);
   const channel = await createChannel(server.id, "task-amend");
   await addHuman(channel.id, creator.id);
-  const { tasks: [created], hostMessages: [hostMessage] } = await taskService.createTasks(
+  const { tasks: [created], hostMessages: [hostMessage] } = await seedPreV2Tasks(
     channel.id,
     "user",
     creator.id,
@@ -181,6 +183,7 @@ test("joint task amendments authorize members through live local projections whi
       joinedByUserId: peer.id,
     },
   ]);
+  await fillJointMembersFromChannelHumans();
   const { tasks: [created] } = await taskService.createTasks(
     canonical.id,
     "user",

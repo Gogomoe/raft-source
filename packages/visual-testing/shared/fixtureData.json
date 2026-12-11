@@ -20,7 +20,6 @@
   "humans": {
     "owner": {
       "id": "visual-user",
-      "memberId": "visual-human-1",
       "name": "artin",
       "displayName": "artin",
       "handle": "@artin",
@@ -266,7 +265,7 @@
       "displayName": "Daemon Only Probe",
       "avatar": "pixel:robot",
       "avatarLabel": "DO",
-      "description": "Bound to a bare daemon (not a managed Computer): web shows Connected · daemon vX, never a computer version.",
+      "description": "Bound to a bare daemon (not a managed Computer): web shows Connected · legacy vX, never a computer version.",
       "status": "active",
       "serverRole": "member",
       "activity": "working",
@@ -422,5 +421,139 @@
     "image": { "filename": "composer-preview.png", "mimeType": "image/png", "sizeBytes": 131072 },
     "pdf": { "filename": "release-notes.pdf", "mimeType": "application/pdf", "sizeBytes": 438272 },
     "zip": { "filename": "android-smoke-log.zip", "mimeType": "application/zip", "sizeBytes": 1887436 }
+  },
+  "homeChannelList": {
+    "comment": "Phone Home rows for screens.home.channel-list and screens.home.channel-list.dark (same rows, light and dark). The one source for both providers: the React host (VisualTestingCases.tsx primeHomeChannelListStores, the playwright stubs) reads it here; Android reads the generated VisualFixtureData.HomeChannelList (CHANNELS / DIRECT_MESSAGES row lists) in HomeChannelListVisualHost.kt. Server id/slug are fixtureData.server. Every row carries every field so both sides map rows uniformly. mention (the @ sticker) and followedThreadsWithNewReplies (the [thread] N count) are drawn on both; the Android app does not load them from the server yet, only this fixture sets them. No row is selected: a phone Home root never shows one.",
+    "serverName": "Raft Design",
+    "savedTotal": 5,
+    "activityUnreadCount": 0,
+    "pinnedChannelIds": ["channel-announcements"],
+    "channels": [
+      { "id": "channel-announcements", "name": "announcements", "type": "channel", "unread": 3, "mention": false, "followedThreadsWithNewReplies": 0, "muted": false, "draft": false },
+      { "id": "channel-partners-sync", "name": "partners-sync", "type": "joint", "unread": 2, "mention": false, "followedThreadsWithNewReplies": 0, "muted": false, "draft": false },
+      { "id": "channel-release", "name": "release", "type": "channel", "unread": 5, "mention": true, "followedThreadsWithNewReplies": 0, "muted": false, "draft": false },
+      { "id": "channel-mobile", "name": "mobile", "type": "channel", "unread": 0, "mention": false, "followedThreadsWithNewReplies": 2, "muted": false, "draft": false },
+      { "id": "channel-ops-alerts", "name": "ops-alerts", "type": "channel", "unread": 12, "mention": false, "followedThreadsWithNewReplies": 0, "muted": true, "draft": false },
+      { "id": "channel-roadmap", "name": "roadmap", "type": "private", "unread": 0, "mention": false, "followedThreadsWithNewReplies": 0, "muted": false, "draft": true },
+      { "id": "channel-long-name", "name": "visual-parity-and-release-readiness-for-every-phone", "type": "channel", "unread": 0, "mention": false, "followedThreadsWithNewReplies": 0, "muted": false, "draft": false }
+    ],
+    "directMessages": [
+      { "id": "dm-agent-cindy", "peerType": "agent", "peerId": "agent-cindy", "name": "Cindy", "avatarLabel": "CI", "unread": 0, "runtime": "codex", "activity": "working", "activityDetail": "Capturing visual testing baselines" },
+      { "id": "dm-agent-builder", "peerType": "agent", "peerId": "agent-builder", "name": "Builder", "avatarLabel": "BU", "unread": 4, "runtime": "claude", "activity": "online", "activityDetail": null },
+      { "id": "dm-agent-product-ux", "peerType": "agent", "peerId": "agent-product-ux", "name": "Product UX", "avatarLabel": "PR", "unread": 0, "runtime": "claude", "activity": "online", "activityDetail": null },
+      { "id": "dm-human-jiacheng", "peerType": "user", "peerId": "visual-human-jiacheng", "name": "Jiacheng from the infrastructure reliability team", "avatarLabel": "JI", "unread": 1, "runtime": null, "activity": null, "activityDetail": null }
+    ]
+  },
+  "wideShell": {
+    "comment": "The conversations of the wide-layout cases (screens.wide.channel, channel-thread, activity-task, tasks-task). The one source for both providers: the React host (WideShellCases.tsx) and the playwright stubs (wideShell.ts) read it here; Android reads the generated VisualFixtureData.WideShell in WideShellVisualFixtures.kt. The server name, the sidebar rows and the Saved count are homeChannelList's; the open channel is its channelId row. timeLabel is createdAtIso as locale (Asia/Shanghai, 24h) prints it. The open task is taskId's row of tasksFixture.json, with taskMessages as its conversation. authorDescription is what the web's author row prints from its member and agent stores.",
+    "channelId": "channel-announcements",
+    "channelDescription": "Release train for the tablet layout",
+    "messages": [
+      {
+        "id": "wide-msg-1",
+        "seq": 1,
+        "authorKind": "user",
+        "authorId": "visual-human-designer",
+        "authorName": "Designer",
+        "authorDescription": "Product design",
+        "own": false,
+        "body": "Morning. The tablet build is on the internal track; please give the split view a spin.",
+        "createdAtIso": "2026-06-19T12:11:00.000Z",
+        "timeLabel": "20:11"
+      },
+      {
+        "id": "wide-msg-2",
+        "seq": 2,
+        "authorKind": "agent",
+        "authorId": "agent-cindy",
+        "authorName": "Cindy",
+        "authorDescription": "GPT-5 Codex",
+        "own": false,
+        "body": "Checked on the Pixel Tablet: the sidebar and the conversation sit side by side, rows read well.",
+        "createdAtIso": "2026-06-19T12:12:00.000Z",
+        "timeLabel": "20:12"
+      },
+      {
+        "id": "wide-msg-3",
+        "seq": 3,
+        "authorKind": "user",
+        "authorId": "visual-user",
+        "authorName": "artin",
+        "authorDescription": "Owner",
+        "own": true,
+        "body": "Thanks. Next up is matching the heads to the web on wide windows.",
+        "createdAtIso": "2026-06-19T12:13:00.000Z",
+        "timeLabel": "20:13"
+      },
+      {
+        "id": "wide-msg-4",
+        "seq": 4,
+        "authorKind": "user",
+        "authorId": "visual-human-designer",
+        "authorName": "Designer",
+        "authorDescription": "Product design",
+        "own": false,
+        "body": "Works for me. Touch keeps the 44dp targets; the mouse gets the tighter controls.",
+        "createdAtIso": "2026-06-19T12:14:00.000Z",
+        "timeLabel": "20:14"
+      }
+    ],
+    "threadRootId": "wide-msg-2",
+    "threadChannelId": "wide-thread-2",
+    "threadMessages": [
+      {
+        "id": "wide-reply-1",
+        "seq": 1,
+        "authorKind": "user",
+        "authorId": "visual-human-designer",
+        "authorName": "Designer",
+        "authorDescription": "Product design",
+        "own": false,
+        "body": "From 768 a head is one line, by touch too.",
+        "createdAtIso": "2026-06-19T12:15:00.000Z",
+        "timeLabel": "20:15"
+      },
+      {
+        "id": "wide-reply-2",
+        "seq": 2,
+        "authorKind": "user",
+        "authorId": "visual-user",
+        "authorName": "artin",
+        "authorDescription": "Owner",
+        "own": true,
+        "body": "Noted, the Activity head goes first.",
+        "createdAtIso": "2026-06-19T12:16:00.000Z",
+        "timeLabel": "20:16"
+      }
+    ],
+    "taskId": "msg-task-visual-212",
+    "taskNumber": 212,
+    "taskConversationId": "wide-task-212",
+    "taskMessages": [
+      {
+        "id": "wide-task-msg-1",
+        "seq": 1,
+        "authorKind": "user",
+        "authorId": "visual-human-designer",
+        "authorName": "Designer",
+        "authorDescription": "Product design",
+        "own": false,
+        "body": "The fixture gaps left are the wide cases.",
+        "createdAtIso": "2026-06-19T12:17:00.000Z",
+        "timeLabel": "20:17"
+      },
+      {
+        "id": "wide-task-msg-2",
+        "seq": 2,
+        "authorKind": "agent",
+        "authorId": "agent-cindy",
+        "authorName": "Cindy",
+        "authorDescription": "GPT-5 Codex",
+        "own": false,
+        "body": "On it; the channel and its thread are paired now.",
+        "createdAtIso": "2026-06-19T12:18:00.000Z",
+        "timeLabel": "20:18"
+      }
+    ]
   }
 }

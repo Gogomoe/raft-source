@@ -1,16 +1,28 @@
+import { refuse, type RefusalInput } from "../lib/refusal";
 import { respondToTaskWriteError } from "../lib/taskWriteErrorResponse";
 import { Router, type Request, type Response, type Router as RouterType } from "express";
 import * as taskService from "../services/taskService";
 import * as channelService from "../services/channelService";
 import * as messageService from "../services/messageService";
+import { getServerHistoryWindowForRead, humanHistoryLimitedError, isBehindHistoryWindow } from "../services/historyWindow";
 import * as userService from "../services/userService";
-import * as agentService from "../services/agentService";
 import type { Server as SocketServer } from "socket.io";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
-import { authorizeTaskAction, isTaskStatus, type ServerId, type TaskAction, type TaskStatus } from "@botiverse/raft-shared";
+import { authorizeTaskAction, checkTaskAssignReason, TASK_ASSIGN_REASON_UNCHANGED, checkTaskCreateStatus, TASK_CREATE_STATUSES, checkTaskStatusReason, isSubConversationType, isTaskCreateStatus, isTaskStatus, TASK_DESCRIPTION_MAX_LENGTH, TASK_STATUSES, TASK_TITLE_MAX_LENGTH, type ServerId, type TaskAction, type TaskAssignmentNoticeMetadata, type TaskStatus } from "@botiverse/raft-shared";
 import { UUID_RE } from "../lib/messageId";
 import { guardUuidPathParams } from "../lib/uuidPathParams";
-import { emitTaskCreated, emitTaskDeleted, emitTaskMessageNew, emitTaskUpdated } from "../services/taskRealtimeEvents";
+import { emitTaskCreated, emitTaskDeleted, emitTaskUpdated } from "../services/taskRealtimeEvents";
+import { announceTaskClaim, announceTasksCreatedFromSourceMessages, buildLegacyTaskAssignmentLine, buildTaskAmendNotice, buildTaskAssignmentNotice, buildTaskReleaseNoticeMetadata, buildTaskStatusNotice, postTaskConversationNotice, taskPreviousAssignee } from "../services/taskConversationNotice";
+import { ensureTaskConversationAndBroadcast, withTaskConversationEnsured } from "../services/taskMutationBroadcast";
+import { taskV2WebConvertRefusal } from "../services/taskV2UseCreate";
+import { creatorSourceMessageContent, postTaskCreatorSourceMessage, TASK_SOURCE_MESSAGE_TOO_LONG_REFUSAL, taskCreatorSourceSendRefusal } from "../services/taskCreatorSourceMessage";
+import { checkHumanPostAdmission, HUMAN_POST_REFUSALS } from "../services/humanPostAdmission";
+import { channelBillingReadOnlyBody } from "../services/planService";
+import { MAX_MESSAGE_LENGTH } from "./messages";
+import { serviceMessageRefusal, TOO_MANY_TASKS_REFUSAL } from "./agentRouteRefusals";
+import { taskStatusRejectionCode } from "./agentApiErrorTrace";
+import { notePaywallHit } from "./paywallHit";
+import { getUserTaskConversationFollowStates, listTaskConversationsByParentChannel, resolveReadOnlyLocalTaskConversation } from "../services/taskConversationService";
 import { actorHasServerCapabilityInServer, getActorServerRoleInServer } from "../lib/actorPermissions";
 import {
   getTaskRealtimeSurfaceTargets,
@@ -27,10 +39,148 @@ export const taskRouter: RouterType = Router();
 // `taskNumber` is deliberately excluded (it is an integer, not a UUID).
 guardUuidPathParams(taskRouter, { channelId: "Channel", taskId: "Task" });
 
+/**
+ * A channel whose tasks this person can't reach: missing, deleted, another
+ * server's or a task's own conversation (task create refuses that one as a
+ * thread), and on the routes that check read access first (the list, a task
+ * by number, the metrics, convert) one they can't read. The agent API's task
+ * routes answer the same code
+ * (TASK_CHANNEL_NOT_FOUND_REFUSAL, in their own words). A non-UUID channelId
+ * still gets the param guard's codeless "Channel not found".
+ */
+const TASK_CHANNEL_NOT_FOUND_HUMAN_REFUSAL: RefusalInput = { code: "task_channel_not_found", error: "Channel not found" };
+/**
+ * A task this person can't see: no task with that id or number, one on another
+ * server, or one in a channel they can't read, one body for every reason. A
+ * non-UUID taskId still gets the param guard's codeless "Task not found".
+ */
+const TASK_NOT_FOUND_HUMAN_REFUSAL: RefusalInput = { code: "task_not_found", error: "Task not found" };
+/** The task metrics reads take the server's owners and admins only. */
+const TASK_METRICS_ADMIN_REQUIRED_REFUSAL: RefusalInput = { code: "server_admin_required", error: "Server administrator required" };
+/** A cursor GET /server can't continue (not one it gave, without a page size, or for another walk). */
+const SERVER_TASKS_CURSOR_INVALID_REFUSAL: RefusalInput = { code: "INVALID_CURSOR", error: "Invalid cursor" };
+const SERVER_TASKS_LIMIT_INVALID_REFUSAL: RefusalInput = { code: "limit_invalid", error: "Invalid limit value" };
+/** A create, claim or convert aimed at a thread or a task's own conversation, which hold no tasks (the agent API's `thread_target`). */
+const TASK_CREATE_IN_THREAD_HUMAN_REFUSAL: RefusalInput = { code: "thread_target", error: "Thread messages cannot become tasks" };
+const TASK_CLAIM_IN_THREAD_HUMAN_REFUSAL: RefusalInput = { code: "thread_target", error: "Thread messages cannot be claimed as tasks" };
+/** A task write by someone who can't post in its channel (the agent API's `channel_membership_required`). */
+const TASK_WRITE_MEMBERSHIP_REQUIRED_REFUSAL: RefusalInput = { code: "channel_membership_required", error: "You must join this channel to modify tasks" };
+/** Opening a task's conversation by someone who can't post in its channel (`channel_membership_required`, as a task write). */
+const TASK_REPLY_MEMBERSHIP_REQUIRED_REFUSAL: RefusalInput = { code: "channel_membership_required", error: "You must join this channel to reply in this task" };
+/**
+ * A convert whose message this person can't reach: no message with that id,
+ * or one whose channel isn't on this server (the agent API's and the people's
+ * message routes' `message_not_found`). A message in a channel of this server
+ * they can't read answers "Channel not found" instead (rejectIfNoTaskReadAccess).
+ */
+const CONVERT_MESSAGE_NOT_FOUND_HUMAN_REFUSAL: RefusalInput = { code: "message_not_found", error: "Message not found" };
+/** An `expectedRevision` (the assign's and the edit's OCC token) that isn't an integer. */
+const EXPECTED_REVISION_INVALID_REFUSAL: RefusalInput = { code: "expected_revision_invalid", error: "expectedRevision must be an integer" };
+
+/** An unclaim the task service refused (409), in its words, classified as the agent API's unclaim route does (taskService.unclaimTask's reasons). */
+function taskUnclaimHumanRefusal(reason: string): RefusalInput {
+  const code = reason === "task not found" ? "task_not_found"
+    : reason === "task is done" ? "task_done"
+    : reason === "task is not assigned" ? "task_not_assigned"
+    : reason === "task state changed concurrently" ? "task_state_conflict"
+    : "task_unclaim_rejected";
+  return { code, error: reason };
+}
+
+/** An assignment the task service refused (409), in its words, classified as the agent API's assign route does (taskService.assignTask's reasons; a lost revision race is answered with its currentRevision before this). */
+function taskAssignHumanRefusal(reason: string): RefusalInput {
+  const code = reason === "task not found" ? "task_not_found"
+    : reason === "task is done" ? "task_done"
+    : reason === "task state changed concurrently" ? "task_state_conflict"
+    : reason === "task channel is unavailable" ? "task_channel_unavailable"
+    : reason === "assignee not found" ? "assignee_not_found"
+    : reason === "assignee is not a member of this channel" ? "assignee_not_member"
+    : reason === taskService.TASK_ASSIGN_REASON_UNCHANGED_ERROR ? TASK_ASSIGN_REASON_UNCHANGED
+    : "task_assign_rejected";
+  return { code, error: reason };
+}
+
+/** An edit the task service refused (409) for a reason the route doesn't answer on its own, in its words (taskService.amendTask's reasons). */
+function taskAmendHumanRefusal(reason: string): RefusalInput {
+  return { code: reason.startsWith("legacy task cards") ? "task_legacy_card" : "task_amend_rejected", error: reason };
+}
+
+/** A status change the task service refused (409), in its words, its code the agent API's (taskStatusRejectionCode). */
+function taskStatusHumanRefusal(reason: string): RefusalInput {
+  return { code: taskStatusRejectionCode(reason), error: reason };
+}
+/** A task from before its channel was shared, written from a participant workspace (as humanPostAdmission's). */
+const HISTORICAL_JOINT_TASK_READ_ONLY_REFUSAL: RefusalInput = { code: "joint_task_read_only", error: "Historical tasks are read-only from a participant workspace" };
+/** The create status check's sentence quotes the requested status; this one stands in when that value breaks the sentence rules. */
+const TASK_CREATE_STATUS_FALLBACK = `A task can't be created in that status: choose ${TASK_CREATE_STATUSES.slice(0, -1).join(", ")} or ${TASK_CREATE_STATUSES[TASK_CREATE_STATUSES.length - 1]}. A task reaches in_review, done or closed through its work.`;
+
+/** A task history read the task service refused (409), its reason classified as the agent API's history route does. */
+function taskHistoryRefusal(reason: string): RefusalInput {
+  const code = reason === "task not found"
+    ? "task_not_found"
+    : reason.startsWith("legacy task cards") ? "task_legacy_card" : "task_history_rejected";
+  return { code, error: reason };
+}
+
+/** A claim the task service refused (409), in its words (taskService.claimTask's reasons). */
+function taskClaimRefusal(reason: string): RefusalInput {
+  const code = reason === "task not found" ? "task_not_found" : reason === "task is done" ? "task_done" : "task_claim_rejected";
+  return { code, error: reason };
+}
+
+/**
+ * Task v2: `conversationFollowed` on the web task DTO — whether the requesting
+ * person follows the task's conversation as seen through this surface (joint:
+ * their server's local projection). On every task.
+ */
+async function withConversationFollowed<T extends { id: string }>(
+  req: Request,
+  localChannelId: string,
+  tasks: T[],
+): Promise<Array<T & { conversationFollowed?: boolean }>> {
+  return withConversationFollowedFor({ userId: req.userId!, serverId: req.serverId! }, localChannelId, tasks);
+}
+
+async function withConversationFollowedFor<T extends { id: string }>(
+  viewer: TaskListViewer,
+  localChannelId: string,
+  tasks: T[],
+): Promise<Array<T & { conversationFollowed?: boolean }>> {
+  if (tasks.length === 0) return tasks;
+  const followed = await getUserTaskConversationFollowStates(viewer.userId, localChannelId, tasks.map((task) => task.id));
+  return tasks.map((task) => (followed.has(task.id) ? { ...task, conversationFollowed: followed.get(task.id) ?? false } : task));
+}
+
+/** A human reading task lists in a server. */
+export type TaskListViewer = { userId: string; serverId: ServerId };
+
+/** The task surface of `channelId` when this viewer may read its tasks; null answers 404 (no such channel, or no access). */
+export async function resolveReadableTaskSurface(viewer: TaskListViewer, channelId: string) {
+  const surface = await resolveTaskChannelSurface(viewer.serverId, channelId);
+  if (!surface) return null;
+  if (!await channelService.canUserAccessChannel(surface.localChannel.id, viewer.userId, viewer.serverId)) return null;
+  return surface;
+}
+
+/**
+ * The rows of GET /api/tasks/channel/:id for this viewer, narrowed to
+ * `taskIds` when given. GET /api/sync/changes rebuilds a changed task with it,
+ * so a synced task is the list's row.
+ */
+export async function listChannelTaskRows(
+  viewer: TaskListViewer,
+  surface: NonNullable<Awaited<ReturnType<typeof resolveReadableTaskSurface>>>,
+  opts: { status?: TaskStatus; taskIds?: readonly string[] } = {},
+) {
+  const tasks = await taskService.listTasks(surface.storageChannelId, opts.status, { ...(opts.taskIds && { taskIds: opts.taskIds }) });
+  const projected = taskService.projectTasksToChannel(tasks, surface.localChannel);
+  return withConversationFollowedFor(viewer, surface.localChannel.id, projected);
+}
+
 async function rejectIfNoTaskReadAccess(channelId: string, userId: string, serverId: ServerId, res: Response): Promise<boolean> {
   const canAccess = await channelService.canUserAccessChannel(channelId, userId, serverId);
   if (!canAccess) {
-    res.status(404).json({ error: "Channel not found" });
+    refuse(res, 404, TASK_CHANNEL_NOT_FOUND_HUMAN_REFUSAL);
     return true;
   }
   return false;
@@ -39,12 +189,12 @@ async function rejectIfNoTaskReadAccess(channelId: string, userId: string, serve
 // List tasks for a channel
 taskRouter.get("/channel/:channelId", async (req, res) => {
   try {
-    const surface = await resolveTaskChannelSurface(req.serverId!, req.params.channelId);
+    const viewer = { userId: req.userId!, serverId: req.serverId! };
+    const surface = await resolveReadableTaskSurface(viewer, req.params.channelId);
     if (!surface) {
-      res.status(404).json({ error: "Channel not found" });
+      refuse(res, 404, TASK_CHANNEL_NOT_FOUND_HUMAN_REFUSAL);
       return;
     }
-    if (await rejectIfNoTaskReadAccess(surface.localChannel.id, req.userId!, req.serverId!, res)) return;
     // Validate + narrow the optional ?status filter (was an `as TaskStatus` cast).
     // A present value must be a known TaskStatus string, else 400 (fail closed —
     // covers repeated/array params); absent = no filter.
@@ -52,13 +202,12 @@ taskRouter.get("/channel/:channelId", async (req, res) => {
     let statusFilter: TaskStatus | undefined;
     if (statusParam !== undefined) {
       if (typeof statusParam !== "string" || !isTaskStatus(statusParam)) {
-        res.status(400).json({ error: "Invalid status value" });
+        refuse(res, 400, { code: "invalid_status", error: "Invalid status value" });
         return;
       }
       statusFilter = statusParam;
     }
-    const tasks = await taskService.listTasks(surface.storageChannelId, statusFilter);
-    res.json({ tasks: taskService.projectTasksToChannel(tasks, surface.localChannel) });
+    res.json({ tasks: await listChannelTaskRows(viewer, surface, { ...(statusFilter && { status: statusFilter }) }) });
   } catch {
     res.status(500).json({ error: "Failed to list tasks" });
   }
@@ -69,24 +218,25 @@ taskRouter.get("/channel/:channelId/number/:taskNumber", async (req, res) => {
   try {
     const surface = await resolveTaskChannelSurface(req.serverId!, req.params.channelId);
     if (!surface) {
-      res.status(404).json({ error: "Channel not found" });
+      refuse(res, 404, TASK_CHANNEL_NOT_FOUND_HUMAN_REFUSAL);
       return;
     }
     if (await rejectIfNoTaskReadAccess(surface.localChannel.id, req.userId!, req.serverId!, res)) return;
 
     const taskNumber = Number(req.params.taskNumber);
     if (!Number.isInteger(taskNumber) || taskNumber <= 0) {
-      res.status(400).json({ error: "Invalid task number" });
+      refuse(res, 400, { code: "task_number_invalid", error: "Invalid task number" });
       return;
     }
 
     const owner = await taskService.resolveTaskByNumber(surface.storageChannelId, taskNumber);
     if (!owner) {
-      res.status(404).json({ error: "Task not found" });
+      refuse(res, 404, TASK_NOT_FOUND_HUMAN_REFUSAL);
       return;
     }
     const enriched = await taskService.enrichSingleLegacyTask(owner.row);
-    res.json({ task: taskService.projectTaskToChannel(enriched, surface.localChannel) });
+    const [task] = await withConversationFollowed(req, surface.localChannel.id, [taskService.projectTaskToChannel(enriched, surface.localChannel)]);
+    res.json({ task });
   } catch {
     res.status(500).json({ error: "Failed to resolve task" });
   }
@@ -106,15 +256,37 @@ export const TASKS_SERVER_RESPONSE_WARN_BYTES = 8 * 1024 * 1024;
 
 const SERVER_TASKS_MAX_LIMIT = 500;
 
-/** Opaque cursor codec: base64url(JSON { c: channelId, n: taskNumber }). */
-function encodeServerTasksCursor(cursor: { channelId: string; taskNumber: number }): string {
-  return Buffer.from(JSON.stringify({ c: cursor.channelId, n: cursor.taskNumber }), "utf8").toString("base64url");
+/**
+ * Opaque cursor codec, base64url(JSON):
+ *   the (channel, number) walk: { c: channelId, n: taskNumber };
+ *   a sorted walk (?sort=):     { s: sort, k: key, i: taskId, c: channelId }
+ *   (taskService.ServerTasksSortedCursor).
+ */
+function encodeServerTasksCursor(cursor: taskService.ServerTasksPageCursor | taskService.ServerTasksSortedCursor): string {
+  const payload = taskService.isServerTasksSortedCursor(cursor)
+    ? { s: cursor.sort, k: cursor.key, i: cursor.taskId, c: cursor.channelId }
+    : { c: cursor.channelId, n: cursor.taskNumber };
+  return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 }
 
-function decodeServerTasksCursor(raw: string): { channelId: string; taskNumber: number } | null {
+// A sorted cursor's instant: as the walk writes it, UTC with microseconds.
+const SORTED_CURSOR_INSTANT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+
+function decodeServerTasksCursor(raw: string): taskService.ServerTasksPageCursor | taskService.ServerTasksSortedCursor | null {
   try {
-    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as { c?: unknown; n?: unknown };
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as { c?: unknown; n?: unknown; s?: unknown; k?: unknown; i?: unknown };
     if (typeof parsed?.c !== "string" || !UUID_RE.test(parsed.c)) return null;
+    if (parsed.s !== undefined) {
+      const sort = parsed.s;
+      if (typeof sort !== "string" || !(taskService.SERVER_TASK_SORTS as readonly string[]).includes(sort)) return null;
+      if (typeof parsed.i !== "string" || !UUID_RE.test(parsed.i)) return null;
+      const key = parsed.k;
+      const validKey = sort === "number"
+        ? typeof key === "number" && Number.isInteger(key) && key >= 1
+        : typeof key === "string" && SORTED_CURSOR_INSTANT_RE.test(key) && Number.isFinite(Date.parse(key));
+      if (!validKey) return null;
+      return { sort: sort as taskService.ServerTaskSort, key: key as string | number, taskId: parsed.i.toLowerCase(), channelId: parsed.c.toLowerCase() };
+    }
     if (typeof parsed?.n !== "number" || !Number.isInteger(parsed.n) || parsed.n < 1) return null;
     return { channelId: parsed.c, taskNumber: parsed.n };
   } catch {
@@ -126,10 +298,10 @@ function decodeServerTasksCursor(raw: string): { channelId: string; taskNumber: 
 taskRouter.get("/server/snapshot-metrics", async (req, res) => {
   try {
     const role = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
-    if (role !== "owner" && role !== "admin") { res.status(403).json({ error: "Server administrator required" }); return; }
+    if (role !== "owner" && role !== "admin") { refuse(res, 403, TASK_METRICS_ADMIN_REQUIRED_REFUSAL); return; }
     const { channelId } = req.query;
     if (channelId !== undefined && (typeof channelId !== "string" || !UUID_RE.test(channelId))) {
-      res.status(400).json({ error: "A valid channel is required" }); return;
+      refuse(res, 400, { code: "task_metrics_channel_invalid", error: "A valid channel is required" }); return;
     }
     if (typeof channelId === "string" && await rejectIfNoTaskReadAccess(channelId, req.userId!, req.serverId!, res)) return;
     res.json(await taskService.getServerTaskSnapshot(req.serverId!, req.userId!, channelId as string | undefined));
@@ -140,14 +312,14 @@ taskRouter.get("/server/snapshot-metrics", async (req, res) => {
 taskRouter.get("/server/period-metrics", async (req, res) => {
   try {
     const role = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
-    if (role !== "owner" && role !== "admin") { res.status(403).json({ error: "Server administrator required" }); return; }
+    if (role !== "owner" && role !== "admin") { refuse(res, 403, TASK_METRICS_ADMIN_REQUIRED_REFUSAL); return; }
     const { from, midpoint, to, channelId } = req.query;
     const validDate = (value: unknown): value is string => typeof value === "string" && Number.isFinite(Date.parse(value));
     if (!validDate(from) || !validDate(midpoint) || !validDate(to) ||
       Date.parse(midpoint) - Date.parse(from) !== Date.parse(to) - Date.parse(midpoint) ||
       Date.parse(from) >= Date.parse(midpoint) || Date.parse(to) - Date.parse(from) > 180 * 86_400_000 ||
       (channelId !== undefined && (typeof channelId !== "string" || !UUID_RE.test(channelId)))) {
-      res.status(400).json({ error: "Two equal positive periods and a valid channel are required" }); return;
+      refuse(res, 400, { code: "task_metrics_periods_invalid", error: "Two equal positive periods and a valid channel are required" }); return;
     }
     if (typeof channelId === "string" && await rejectIfNoTaskReadAccess(channelId, req.userId!, req.serverId!, res)) return;
     const metrics = await taskService.getServerTaskPeriodMetrics(req.serverId!, req.userId!, new Date(from), new Date(midpoint), new Date(to), channelId as string | undefined);
@@ -155,19 +327,179 @@ taskRouter.get("/server/period-metrics", async (req, res) => {
   } catch { res.status(500).json({ error: "Failed to aggregate task metrics" }); }
 });
 
+/** Cap on the values of one list filter: bounds the SQL a request can build. */
+const SERVER_TASKS_MAX_FILTER_VALUES = 200;
+
+/**
+ * A list query param's values. Repeated keys and comma-separated values both
+ * work and combine (`channel=a&channel=b` = `channel=a,b`), as
+ * parseThreadSummaryParentMessageIds in ./channels does. undefined = absent;
+ * null = malformed (a non-string value, an empty list, or over the cap).
+ */
+function readQueryList(raw: unknown): string[] | undefined | null {
+  if (raw === undefined) return undefined;
+  const rawValues = Array.isArray(raw) ? raw : [raw];
+  const values: string[] = [];
+  for (const value of rawValues) {
+    if (typeof value !== "string") return null;
+    values.push(...value.split(",").map((part) => part.trim()).filter(Boolean));
+  }
+  if (values.length === 0 || values.length > SERVER_TASKS_MAX_FILTER_VALUES) return null;
+  return [...new Set(values)];
+}
+
+/** `user:<uuid>` / `agent:<uuid>`, the web board's identity encoding (TasksPanel IdentityFilterValue). */
+function parseTaskActorRef(value: string): taskService.ServerTaskActorRef | null {
+  const separator = value.indexOf(":");
+  const type = value.slice(0, separator);
+  const id = value.slice(separator + 1).toLowerCase();
+  if (separator === -1 || (type !== "user" && type !== "agent") || !UUID_RE.test(id)) return null;
+  return { type, id };
+}
+
+// An ISO 8601 date, or date-time with an explicit offset (a bare local time
+// would be read in the server's time zone).
+const ISO_INSTANT_RE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2}))?$/;
+
+/** Query params that only the opt-in filtered board reads understand. */
+const SERVER_TASK_FILTER_PARAMS = ["channel", "assignee", "creator", "relation", "completed_since", "created_since", "q"] as const;
+
+/** The longest search the board takes (`q`). */
+const SERVER_TASK_QUERY_MAX_LENGTH = 200;
+
+/** An ISO instant query param in the completed_since style; undefined = absent, null = malformed. */
+function readQueryInstant(raw: unknown): Date | undefined | null {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string" || !ISO_INSTANT_RE.test(raw) || !Number.isFinite(Date.parse(raw))) return null;
+  return new Date(raw);
+}
+
+/**
+ * Parse the board filters shared by `GET /server` and `GET /server/counts`.
+ * Answers 400 and returns null on the first invalid param.
+ *
+ *   status=<s>[,<s>...]       board statuses; in_progress includes stored
+ *                             in_review rows (retired by task v2, shown as
+ *                             in progress); in_review alone matches only those
+ *   channel=<uuid>[,...]      local channel ids; any outside the caller's
+ *                             board match nothing (no error: visibility is
+ *                             not revealed)
+ *   assignee=<ref|unassigned>[,...]  claimer, `user:<uuid>` / `agent:<uuid>`
+ *   creator=<ref>[,...]       creator, same encoding
+ *   relation=assigned_to_me|created_by_me|from_my_message  (one value;
+ *                             see taskService.SERVER_TASK_RELATIONS)
+ *   completed_since=<ISO>     done tasks completed before it are left out;
+ *                             other statuses are unaffected
+ *   created_since=<ISO>       tasks created before it are left out (any status)
+ *   q=<text>                  search: titles containing every word (case-
+ *                             insensitive), or one task number (`12`, `#12`);
+ *                             at most 200 characters, blank = no search
+ *
+ * List params take repeated keys and/or comma lists (readQueryList).
+ */
+function parseServerTaskFilters(req: Request, res: Response): taskService.ServerTaskFilters | null {
+  const filters: taskService.ServerTaskFilters = {};
+  const fail = (error: string) => {
+    refuse(res, 400, { code: "INVALID_TASK_FILTER", error });
+    return null;
+  };
+
+  if (req.query.status !== undefined) {
+    const values = readQueryList(req.query.status);
+    if (!values || !values.every(isTaskStatus)) return fail("Invalid status value");
+    filters.statuses = values;
+  }
+  if (req.query.channel !== undefined) {
+    const values = readQueryList(req.query.channel)?.map((value) => value.toLowerCase());
+    if (!values || !values.every((value) => UUID_RE.test(value))) return fail("Invalid channel value");
+    filters.channelIds = values;
+  }
+  if (req.query.assignee !== undefined) {
+    const values = readQueryList(req.query.assignee);
+    const assignees = values?.map((value) => (value === "unassigned" ? "unassigned" as const : parseTaskActorRef(value)));
+    if (!assignees || assignees.some((assignee) => assignee === null)) return fail("Invalid assignee value");
+    filters.assignees = assignees as Array<taskService.ServerTaskActorRef | "unassigned">;
+  }
+  if (req.query.creator !== undefined) {
+    const creators = readQueryList(req.query.creator)?.map(parseTaskActorRef);
+    if (!creators || creators.some((creator) => creator === null)) return fail("Invalid creator value");
+    filters.creators = creators as taskService.ServerTaskActorRef[];
+  }
+  if (req.query.relation !== undefined) {
+    const relation = req.query.relation;
+    if (typeof relation !== "string" || !(taskService.SERVER_TASK_RELATIONS as readonly string[]).includes(relation)) {
+      return fail("Invalid relation value");
+    }
+    filters.relation = relation as taskService.ServerTaskRelation;
+  }
+  if (req.query.completed_since !== undefined) {
+    const since = readQueryInstant(req.query.completed_since);
+    if (!since) return fail("Invalid completed_since value");
+    filters.completedSince = since;
+  }
+  if (req.query.created_since !== undefined) {
+    const since = readQueryInstant(req.query.created_since);
+    if (!since) return fail("Invalid created_since value");
+    filters.createdSince = since;
+  }
+  if (req.query.q !== undefined) {
+    const query = req.query.q;
+    if (typeof query !== "string" || query.length > SERVER_TASK_QUERY_MAX_LENGTH) return fail("Invalid q value");
+    if (query.trim()) filters.query = query.trim();
+  }
+  return filters;
+}
+
+// Board counts: per column and per relation tab, over exactly the rows the
+// filtered GET /server read pages through (taskService.countServerTasks).
+// Same auth and visibility as GET /server; takes its filters, not
+// limit/cursor/detail. Response:
+//   { counts: { backlog, todo, in_progress, done, closed },
+//     relations: { assigned_to_me, created_by_me, from_my_message } }
+// counts.in_progress includes stored in_review rows; relations count open
+// (todo / in progress) tasks within every filter but `relation`.
+taskRouter.get("/server/counts", async (req, res) => {
+  try {
+    for (const param of ["limit", "cursor", "detail", "sort"]) {
+      if (req.query[param] !== undefined) {
+        refuse(res, 400, { code: "UNSUPPORTED_PARAMETER", error: `Unsupported ${param} parameter: counts are totals, so leave out ${param}.` });
+        return;
+      }
+    }
+    const filters = parseServerTaskFilters(req, res);
+    if (!filters) return;
+    const mineDoneSince = readQueryInstant(req.query.mine_done_since);
+    if (mineDoneSince === null) {
+      refuse(res, 400, { code: "INVALID_TASK_FILTER", error: "Invalid mine_done_since value" });
+      return;
+    }
+    res.json(await taskService.countServerTasks(req.serverId!, req.userId!, filters, {
+      ...(mineDoneSince ? { mineDoneSince } : {}),
+    }));
+  } catch {
+    res.status(500).json({ error: "Failed to count server tasks" });
+  }
+});
+
 // List all channel tasks for the current server
 taskRouter.get("/server", async (req, res) => {
   try {
-    // Validate + narrow the optional ?status filter (was an `as TaskStatus` cast).
+    // The legacy single ?status: one known TaskStatus, matched exactly. Kept
+    // for the legacy full shape below; every other shape reads the board
+    // filters (parseServerTaskFilters), where status may be a list.
     const statusParam = req.query.status;
     let statusFilter: TaskStatus | undefined;
-    if (statusParam !== undefined) {
+    const legacyStatus = statusParam === undefined || (typeof statusParam === "string" && !statusParam.includes(","));
+    if (legacyStatus && statusParam !== undefined) {
       if (typeof statusParam !== "string" || !isTaskStatus(statusParam)) {
+        // refusal-ok: tasks.serverBoardFilters.api.test.ts pins this lone-status 400 without a code (the route's older single-status check)
         res.status(400).json({ error: "Invalid status value" });
         return;
       }
       statusFilter = statusParam;
     }
+    const filters = parseServerTaskFilters(req, res);
+    if (!filters) return;
     // Additive read shapes (2026-09, >16 MiB task-panel response on artin's
     // device). With NO new params the response keeps the legacy shape — full
     // rows, unpaginated, no next_cursor key — so existing clients are
@@ -176,11 +508,23 @@ taskRouter.get("/server", async (req, res) => {
     //                                  (channel name ASC, then taskNumber ASC)
     //   ?detail=summary                small per-item projection (no
     //                                  description body or other large text)
+    //   board filters (2026-11)        parseServerTaskFilters: a status
+    //                                  list, channel, assignee, creator,
+    //                                  relation, completed_since,
+    //                                  created_since, q (search)
+    //   ?sort=activity|created|number  newest first by activity time
+    //                                  (lastActivityAt ?? updatedAt),
+    //                                  createdAt or task number; ties by task
+    //                                  id. Its cursor carries the sort and is
+    //                                  refused (400) by any other walk.
+    //   ?sort=activity_asc             activity time oldest first (the exact
+    //                                  reverse of activity, ties by task id
+    //                                  ascending): longest without an update.
     const detailParam = req.query.detail;
     let detail: "full" | "summary" = "full";
     if (detailParam !== undefined) {
       if (detailParam !== "summary") {
-        res.status(400).json({ error: "Invalid detail value" });
+        refuse(res, 400, { code: "INVALID_TASK_DETAIL", error: "Invalid detail value" });
         return;
       }
       detail = "summary";
@@ -190,42 +534,64 @@ taskRouter.get("/server", async (req, res) => {
     let limit: number | undefined;
     if (limitParam !== undefined) {
       if (typeof limitParam !== "string" || !/^\d+$/.test(limitParam)) {
-        res.status(400).json({ error: "Invalid limit value" });
+        refuse(res, 400, SERVER_TASKS_LIMIT_INVALID_REFUSAL);
         return;
       }
       limit = Number(limitParam);
       if (limit < 1 || limit > SERVER_TASKS_MAX_LIMIT) {
-        res.status(400).json({ error: "Invalid limit value" });
+        refuse(res, 400, SERVER_TASKS_LIMIT_INVALID_REFUSAL);
         return;
       }
     }
 
+    const sortParam = req.query.sort;
+    let sort: taskService.ServerTaskSort | undefined;
+    if (sortParam !== undefined) {
+      if (typeof sortParam !== "string" || !(taskService.SERVER_TASK_SORTS as readonly string[]).includes(sortParam)) {
+        refuse(res, 400, { code: "INVALID_TASK_SORT", error: "Invalid sort value" });
+        return;
+      }
+      sort = sortParam as taskService.ServerTaskSort;
+    }
+
     const cursorParam = req.query.cursor;
-    let cursor: { channelId: string; taskNumber: number } | null = null;
+    let cursor: taskService.ServerTasksPageCursor | taskService.ServerTasksSortedCursor | null = null;
     if (cursorParam !== undefined) {
       // A cursor without a page size cannot be walked.
       if (typeof cursorParam !== "string" || limit === undefined) {
-        res.status(400).json({ error: "Invalid cursor" });
+        refuse(res, 400, SERVER_TASKS_CURSOR_INVALID_REFUSAL);
         return;
       }
       cursor = decodeServerTasksCursor(cursorParam);
       if (!cursor) {
-        res.status(400).json({ error: "Invalid cursor" });
+        refuse(res, 400, SERVER_TASKS_CURSOR_INVALID_REFUSAL);
         return;
       }
     }
 
     const paginated = limit !== undefined;
-    const legacyShape = limitParam === undefined && cursorParam === undefined && detailParam === undefined;
+    // Byte-identical legacy response for requests without any new param,
+    // including its exact single-status match (no in_review folding).
+    const legacyShape = limitParam === undefined && cursorParam === undefined && detailParam === undefined
+      && sortParam === undefined && legacyStatus && SERVER_TASK_FILTER_PARAMS.every((param) => req.query[param] === undefined);
     let payload: { tasks: unknown[]; next_cursor?: string | null };
     if (legacyShape) {
       payload = { tasks: await taskService.listServerTasks(req.serverId!, statusFilter, req.userId!) };
     } else {
-      const page = await taskService.listServerTasksPage(req.serverId!, statusFilter, req.userId!, { limit, cursor, detail });
+      // A request with no board filter (one status, at most limit/cursor/
+      // detail) keeps its exact status match: shipped clients page
+      // in_progress and in_review separately. Board-filtered reads go through
+      // the filters, where in_progress includes in_review rows, as the board
+      // shows and counts them.
+      const boardFiltered = !legacyStatus || SERVER_TASK_FILTER_PARAMS.some((param) => req.query[param] !== undefined);
+      const page = boardFiltered
+        ? await taskService.listServerTasksPage(req.serverId!, undefined, req.userId!, { limit, cursor, detail, filters, sort })
+        : await taskService.listServerTasksPage(req.serverId!, statusFilter, req.userId!, { limit, cursor, detail, sort });
       if (typeof page === "string") {
         // Only failure the service reports: the cursor's channel fell out of
-        // the visible set, so its position in the total order is unknowable.
-        res.status(400).json({ error: "Invalid cursor" });
+        // the visible set, so its position in the total order is unknowable;
+        // or the cursor belongs to another walk (another sort, or none).
+        refuse(res, 400, SERVER_TASKS_CURSOR_INVALID_REFUSAL);
         return;
       }
       payload = paginated
@@ -261,7 +627,7 @@ taskRouter.get("/:taskId/history", async (req, res) => {
     if (!task) return;
     const history = await taskService.listTaskHistory(task.id);
     if (typeof history === "string") {
-      res.status(409).json({ error: history });
+      refuse(res, 409, taskHistoryRefusal(history));
       return;
     }
     res.json({ events: history });
@@ -275,74 +641,157 @@ taskRouter.post("/channel/:channelId", async (req, res) => {
   try {
     const surface = await resolveTaskChannelSurface(req.serverId!, req.params.channelId);
     if (!surface) {
-      res.status(404).json({ error: "Channel not found" });
+      // A task's own conversation has no task surface; refuse it as a thread
+      // is, but only to a caller who can read it: to anyone else it is the
+      // missing-channel 404, so a hidden id reads like one that doesn't exist.
+      const channel = await channelService.getChannel(req.params.channelId);
+      if (
+        channel?.serverId === req.serverId
+        && channel.type === "task"
+        && await channelService.canUserAccessChannel(channel.id, req.userId!, req.serverId!)
+      ) {
+        refuse(res, 409, TASK_CREATE_IN_THREAD_HUMAN_REFUSAL);
+        return;
+      }
+      refuse(res, 404, TASK_CHANNEL_NOT_FOUND_HUMAN_REFUSAL);
       return;
     }
-    if (surface.localChannel.type === "thread") {
-      res.status(409).json({ error: "Thread messages cannot become tasks" });
+    // Read access before anything that tells what the id is: a channel, DM or
+    // thread the caller can't read answers the missing-channel 404, not the
+    // thread 409 or the write 403 below.
+    if (await rejectIfNoTaskReadAccess(surface.localChannel.id, req.userId!, req.serverId!, res)) return;
+    // A sub-conversation (a thread, a task's own conversation) holds no tasks.
+    if (isSubConversationType(surface.localChannel.type)) {
+      refuse(res, 409, TASK_CREATE_IN_THREAD_HUMAN_REFUSAL);
       return;
     }
     if (await rejectIfNoTaskWriteAccess(surface.localChannel.id, req.userId!, req.serverId!, "create", res)) return;
     if (await rejectIfArchived(surface.localChannel.id, res)) return;
 
-    const { tasks: items } = req.body;
+    const { tasks: items, status: requestedStatus } = req.body;
+    // The status every task starts in (TASK_CREATE_STATUSES); default todo.
+    // These tasks are unassigned; an in_progress one simply has no claimant.
+    const statusRefusal = checkTaskCreateStatus(requestedStatus);
+    if (statusRefusal) {
+      refuse(res, 400, serviceMessageRefusal(statusRefusal.code, statusRefusal.message, TASK_CREATE_STATUS_FALLBACK));
+      return;
+    }
+    const initialStatus = isTaskCreateStatus(requestedStatus) ? requestedStatus : undefined;
     if (!Array.isArray(items) || items.length === 0) {
-      res.status(400).json({ error: "tasks array is required" });
+      refuse(res, 400, { code: "tasks_required", error: "tasks array is required" });
       return;
     }
     if (items.length > 50) {
-      res.status(400).json({ error: "Cannot create more than 50 tasks at once" });
+      refuse(res, 400, { code: TOO_MANY_TASKS_REFUSAL.code, error: "Cannot create more than 50 tasks at once" });
       return;
     }
 
     for (const item of items) {
       if (!item.title || typeof item.title !== "string" || item.title.trim().length === 0) {
-        res.status(400).json({ error: "Each task must have a non-empty title" });
+        refuse(res, 400, { code: "task_title_required", error: "Each task must have a non-empty title" });
+        return;
+      }
+      if (item.description != null && typeof item.description !== "string") {
+        refuse(res, 400, { code: "task_description_invalid", error: "Task description must be a string" });
+        return;
+      }
+      if (item.sourceMessageId != null && typeof item.sourceMessageId !== "string") {
+        refuse(res, 400, { code: "invalid_source_message", error: "sourceMessageId must be a message id" });
         return;
       }
     }
 
-    const { tasks: created, hostMessages } = await taskService.createTasks(
-      surface.storageChannelId,
-      "user",
-      req.userId!,
-      items.map((i) => ({ title: i.title.trim(), description: i.description?.trim() })),
-    );
+    const sourceRandomId = req.body.sourceRandomId;
+    if (sourceRandomId !== undefined && (typeof sourceRandomId !== "string" || !sourceRandomId.trim() || sourceRandomId.length > 128)) {
+      refuse(res, 400, { code: "invalid_source_random_id", error: "The source message key must be a non-empty string of at most 128 characters: send a short random id, or none." });
+      return;
+    }
 
     const io: SocketServer = req.app.get("io");
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
-    const creatorName = created[0]?.createdByName || "Unknown";
 
-    // v1.4 (tasks-table-canonical): the host message is a plain channel message
-    // and broadcasts on the ordinary message:new / agent-delivery path; the task
-    // fact broadcasts separately on the task board (task:created). They share the
-    // messageId association but are never broadcast as the same row.
-    const targets = await getTaskRealtimeSurfaceTargets(surface);
-    for (const target of targets) {
-      const projectedTasks = taskService.projectTasksToChannel(created, target.localChannel);
-      const projectedMessages = hostMessages.map((message) => ({ ...message, channelId: target.channelId }));
-      for (const message of projectedMessages) {
-        // message-realtime-producer: task-route.new.user
-        emitTaskMessageNew(io, target, message, creatorName);
+    const createItems: taskService.TaskCreateItem[] = items.map((i) => ({
+      title: i.title.trim(),
+      description: i.description?.trim(),
+      sourceMessageId: i.sourceMessageId ?? null,
+    }));
+
+    // Every given source first, so a create refused for one of them posts
+    // nothing. A reply in one of the channel's threads stands for its
+    // thread's root message.
+    for (const item of createItems) {
+      if (!item.sourceMessageId) continue;
+      const resolved = await taskService.resolveTaskSourceMessage(surface.storageChannelId, item.sourceMessageId);
+      if (!resolved) {
+        refuse(res, 400, {
+          code: "invalid_source_message",
+          error: "There is no such message in this channel or its threads to make a task from: pick a message in the channel the task goes on.",
+        });
+        return;
       }
-      emitTaskCreated(io, target, {
-        channelId: target.channelId,
-        tasks: projectedTasks,
+      item.sourceMessageId = resolved.id;
+      item.sourceThreadReplyId = resolved.threadReplyId;
+    }
+    // A task always has a source (#wg-task-v2:#23): tasks created here
+    // without one get the creator's own channel message, posted now.
+    const sourceless = createItems.filter((item) => !item.sourceMessageId);
+    if (sourceless.length > 0) {
+      const source = await postCreatorSourceMessage(req, res, {
+        surface,
+        items: sourceless,
+        initialStatus,
+        randomId: typeof sourceRandomId === "string" ? sourceRandomId.trim() : undefined,
+        io,
+        agentOrchestrator,
       });
-      await messageService.deliverMessagesToAgents(agentOrchestrator, projectedMessages, creatorName);
+      if (!source) return;
+      // A retry whose response was lost: the message was reused, and if it
+      // already carries this person's tasks with these titles, those are
+      // the answer; creating them again would make every task twice.
+      if (source.reused && sourceless.length === createItems.length) {
+        const existing = await taskService.listTasksFromSourceByCreator(surface.storageChannelId, source.id, { type: "user", id: req.userId! });
+        const titles = (list: readonly { title: string }[]) => list.map((item) => item.title).sort();
+        if (existing.length > 0 && JSON.stringify(titles(existing)) === JSON.stringify(titles(createItems))) {
+          res.json({ tasks: taskService.projectTasksToChannel(existing, surface.localChannel) });
+          return;
+        }
+      }
+      for (const item of sourceless) item.sourceMessageId = source.id;
     }
 
-    // Emit system message to chat (visible to humans + agents, counts as unread)
-    const taskList = created.map((t) => `#${t.taskNumber} "${messageService.summarizeForSystemMessage(t.title)}"`).join(", ");
-    const sysContent = `📋 ${created.length} new task${created.length > 1 ? "s" : ""} created: ${taskList}`;
-    messageService.broadcastSystemMessageToLocalSurfaces(io, agentOrchestrator, surface.localChannel.id, sysContent, {
-      inboxFactPolicy: {
-        mode: "record",
-        producer: "task.created_summary",
-        reason: "new shared tasks are channel activity",
-        causalActor: { type: "user", id: req.userId! },
+    // If this fails after a source message was posted above, the message
+    // stays: Raft has no deleting a person's message, and it already reached
+    // the channel (and its agents). It is an ordinary message that says what
+    // the person asked for; a retry from the dialog sends the same
+    // sourceRandomId, so it is reused, not posted again.
+    const { tasks: created } = await taskService.createTasks(
+      surface.storageChannelId,
+      "user",
+      req.userId!,
+      createItems,
+      {
+        initiatingServerId: surface.localChannel.serverId,
+        localChannelId: surface.localChannel.id,
+        ...(initialStatus !== undefined && { initialStatus }),
       },
-    }).catch(() => {});
+    );
+
+    // Task v2: creating a task writes no message (each task has its own
+    // conversation) and posts nothing in the channel (spec §2, §4), so nothing
+    // is broadcast as message:new nor delivered to agents; the task fact
+    // broadcasts on the task board (task:created).
+    for (const target of await getTaskRealtimeSurfaceTargets(surface)) {
+      emitTaskCreated(io, target, {
+        channelId: target.channelId,
+        tasks: taskService.projectTasksToChannel(created, target.localChannel),
+      });
+    }
+    // A task made from a message says so in its thread (📌, always).
+    await announceTasksCreatedFromSourceMessages(io, agentOrchestrator, {
+      tasks: created,
+      localChannel: surface.localChannel,
+      actor: { type: "user", id: req.userId! },
+    });
 
     res.json({ tasks: taskService.projectTasksToChannel(created, surface.localChannel) });
   } catch (error) {
@@ -350,6 +799,95 @@ taskRouter.post("/channel/:channelId", async (req, res) => {
     res.status(500).json({ error: "Failed to create tasks" });
   }
 });
+
+/**
+ * Task v2, a person creating tasks without a source message (the New task
+ * dialog of a channel's Tasks card or the Tasks page): post their own ordinary
+ * channel message saying what the tasks are, the source every one of them
+ * hangs under (#wg-task-v2:#23). Everything the task create would refuse is
+ * checked first, so a refused create posts nothing. Its thread gets the
+ * "created from this message" line, as every source does. Null when it
+ * answered a refusal.
+ */
+async function postCreatorSourceMessage(
+  req: Request,
+  res: Response,
+  input: {
+    surface: NonNullable<Awaited<ReturnType<typeof resolveTaskChannelSurface>>>;
+    items: readonly taskService.TaskCreateItem[];
+    initialStatus: Parameters<typeof checkTaskCreateStatus>[0];
+    randomId: string | undefined;
+    io: SocketServer;
+    agentOrchestrator: AgentOrchestrator;
+  },
+): Promise<{ id: string; reused: boolean } | null> {
+  const userId = req.userId!;
+  const statusRefusal = checkTaskCreateStatus(input.initialStatus);
+  if (statusRefusal) {
+    refuse(res, 400, { code: statusRefusal.code, error: statusRefusal.message });
+    return null;
+  }
+  const content = creatorSourceMessageContent(input.items);
+  if (content.length > MAX_MESSAGE_LENGTH) {
+    refuse(res, 400, TASK_SOURCE_MESSAGE_TOO_LONG_REFUSAL);
+    return null;
+  }
+  const refuseKeyReused = () => refuse(res, 409, {
+    code: "source_random_id_reused",
+    error: "This source message key was already used for a different message: send a new key with changed tasks.",
+  });
+  // A retry with the same key: its message is reused, never posted again,
+  // and only for the same text in this channel.
+  if (input.randomId) {
+    const earlier = await taskService.findCreatorSourceMessageByRandomId(userId, input.randomId);
+    if (earlier) {
+      if (earlier.content !== content || earlier.channelId !== input.surface.storageChannelId) {
+        refuseKeyReused();
+        return null;
+      }
+      return { id: earlier.id, reused: true };
+    }
+  }
+  const localChannelId = input.surface.localChannel.id;
+  const admission = await checkHumanPostAdmission(req.serverId!, userId, localChannelId);
+  if (!admission.ok) {
+    if (admission.refusal === "billing_read_only") {
+      // refusal-ok: the plan read-only body keeps its own shape (externalFreezeAt), as on the send path (routes/messages.ts)
+      res.status(403).json(channelBillingReadOnlyBody(admission.billing));
+      return null;
+    }
+    const refusal = HUMAN_POST_REFUSALS[admission.refusal];
+    refuse(res, refusal.status, { code: refusal.code, error: refusal.error });
+    return null;
+  }
+  const user = await userService.getUser(userId);
+  try {
+    const message = await postTaskCreatorSourceMessage(input.io, input.agentOrchestrator, {
+      localChannelId,
+      creator: { type: "user", id: userId, name: user?.displayName || user?.name || "User" },
+      taskCount: input.items.length,
+      content,
+      ...(input.randomId ? { randomId: input.randomId } : {}),
+    });
+    // A concurrent request with the same key won the insert: same rule.
+    if (message.content !== content) {
+      refuseKeyReused();
+      return null;
+    }
+    return { id: message.id, reused: false };
+  } catch (err) {
+    if (err instanceof messageService.UserRandomIdConflictError) {
+      refuseKeyReused();
+      return null;
+    }
+    const refusal = taskCreatorSourceSendRefusal(err);
+    if (refusal) {
+      refuse(res, refusal.status, refusal.refusal);
+      return null;
+    }
+    throw err;
+  }
+}
 
 /** Normalized task fields shared between canonical and message-based tasks. */
 interface ResolvedTask {
@@ -364,11 +902,11 @@ interface ResolvedTask {
   title: string;           // title (canonical) or content (message-task)
   creatorType: string;     // createdByType or senderType
   creatorId: string;       // createdById or senderId
-  /** Host message anchoring this task's thread; null only for pre-thread orphans. */
+  /** Pre-v2 host message (its thread = earlier discussion); null for task v2 tasks and pre-thread orphans. */
   messageId: string | null;
   /**
-   * True only for tasks with no host message — the pre-message-task orphans
-   * that predate threads and stay read-only. This is deliberately NOT "came
+   * True only for tasks with neither a host message nor their own conversation
+   * — the pre-message-task orphans that predate threads and stay read-only. This is deliberately NOT "came
    * from the tasks table": v1.4 puts every new task there, and keying it on
    * the table would mark all of them read-only.
    */
@@ -394,7 +932,7 @@ interface ResolvedTask {
 /** Reject mutations on archived channels. Returns true if blocked (response already sent). */
 async function rejectIfArchived(channelId: string, res: Response): Promise<boolean> {
   if (await channelService.isChannelArchived(channelId)) {
-    res.status(409).json({ error: "This channel is archived", code: "channel_archived" });
+    refuse(res, 409, { code: "channel_archived", error: "This channel is archived" });
     return true;
   }
   return false;
@@ -409,23 +947,21 @@ async function rejectIfNoTaskWriteAccess(
   res: Response,
   relationship: { isCreator?: boolean; isAssignee?: boolean } = {},
 ): Promise<boolean> {
-  const [canReadChannel, canWriteChannel, serverRole, hasAssignTasks, hasDeleteAnyTask] = await Promise.all([
+  const [canReadChannel, canWriteChannel, hasAssignTasks, hasDeleteAnyTask] = await Promise.all([
     channelService.canUserAccessChannel(channelId, userId, serverId, { includeDeleted: true }),
     channelService.canUserPostToChannel(channelId, userId),
-    getActorServerRoleInServer(serverId, "user", userId),
     actorHasServerCapabilityInServer(serverId, "user", userId, "assignTasks"),
     actorHasServerCapabilityInServer(serverId, "user", userId, "deleteAnyTask"),
   ]);
   if (!authorizeTaskAction({
     action,
-    serverRole,
     canReadChannel,
     canWriteChannel,
     hasAssignTasks,
     hasDeleteAnyTask,
     ...relationship,
   })) {
-    res.status(403).json({ error: "You must join this channel to modify tasks" });
+    refuse(res, 403, TASK_WRITE_MEMBERSHIP_REQUIRED_REFUSAL);
     return true;
   }
   return false;
@@ -443,9 +979,9 @@ async function rejectIfNoTaskWriteAccess(
 function rejectIfOrphanNonTerminal(task: ResolvedTask, intent: "terminal" | "non_terminal", res: Response): boolean {
   if (!task.isOrphan) return false;
   if (intent === "terminal") return false;
-  res.status(409).json({
-    error: "This channel was deleted; only mark-done or mark-closed are allowed on the task",
+  refuse(res, 409, {
     code: "channel_deleted_terminal_only",
+    error: "This channel was deleted; only mark-done or mark-closed are allowed on the task",
   });
   return true;
 }
@@ -462,13 +998,13 @@ async function rejectIfNoChannelWriteAccess(
   if (task.isOrphan) {
     const serverRole = await getActorServerRoleInServer(serverId, "user", userId);
     if (serverRole === "guest") {
-      res.status(403).json({ error: "Guests cannot modify tasks" });
+      refuse(res, 403, { code: "task_guest_forbidden", error: "Guests can't change tasks" });
       return true;
     }
     return false;
   }
   if (task.jointSurface && isHistoricalJointTaskReadOnly(task.jointSurface, task.raw.createdAt)) {
-    res.status(403).json({ error: "Historical tasks are read-only from a participant workspace", code: "joint_task_read_only" });
+    refuse(res, 403, HISTORICAL_JOINT_TASK_READ_ONLY_REFUSAL);
     return true;
   }
   if (await rejectIfNoTaskWriteAccess(task.channelId, userId, serverId, action, res, relationship)) return true;
@@ -489,13 +1025,13 @@ async function rejectIfNoChannelWriteAccess(
  */
 async function requireTaskInServer(req: Request, res: Response): Promise<ResolvedTask | null> {
   const owner = await taskService.resolveTaskById(String(req.params.taskId));
-  if (!owner) { res.status(404).json({ error: "Task not found" }); return null; }
+  if (!owner) { refuse(res, 404, TASK_NOT_FOUND_HUMAN_REFUSAL); return null; }
 
   const storageChannelId = owner.row.channelId;
   const surface = await resolveTaskChannelSurfaceForStorage(req.serverId!, storageChannelId, { includeDeleted: true });
-  if (!surface) { res.status(404).json({ error: "Task not found" }); return null; }
+  if (!surface) { refuse(res, 404, TASK_NOT_FOUND_HUMAN_REFUSAL); return null; }
   if (!await channelService.canUserAccessChannel(surface.localChannel.id, req.userId!, req.serverId!, { includeDeleted: true })) {
-    res.status(404).json({ error: "Task not found" });
+    refuse(res, 404, TASK_NOT_FOUND_HUMAN_REFUSAL);
     return null;
   }
 
@@ -515,7 +1051,7 @@ async function requireTaskInServer(req: Request, res: Response): Promise<Resolve
     creatorType: row.createdByType,
     creatorId: row.createdById,
     messageId: row.messageId,
-    isLegacy: row.messageId == null,
+    isLegacy: row.messageId == null && row.conversationChannelId == null && !row.ownConversation,
     isOrphan,
     raw: row,
     owner,
@@ -570,33 +1106,48 @@ async function emitTaskUpdate(req: Request, task: ResolvedTask, result: taskServ
  * getOrCreateThread). Errors are swallowed — a failed lifecycle notice must
  * never block the actual task mutation, which has already committed by the
  * time we get here.
+ *
+ * Task v2: the line goes to the task's own conversation (channels.type =
+ * 'task'), created on demand for a pre-v2 task. Without a conversation (the
+ * task's channel is gone) it keeps the pre-v2 host-thread behaviour above,
+ * with `legacyContent` when the pre-v2 text differs.
+ *
+ * `attention` = the new assignee when someone else handed them the task: the
+ * assignee follows the conversation and the line mentions them once (inbox
+ * entry / agent wake, mute-piercing). See ../services/taskConversationNotice.
  */
+// Task v2: routes that post a lifecycle line first pass the committed mutation
+// through `withTaskConversationEnsured`, so a pre-v2 task
+// gets its conversation before the mutation is broadcast and answered — one
+// task:updated / response carrying the new conversation, never a stale one
+// racing the notice's own refresh.
 async function postTaskLifecycleToThread(
   req: Request,
   task: ResolvedTask,
   actor: { type: "user" | "agent"; id: string },
   content: string,
+  attention: messageService.ResolvedMentionFact | null = null,
+  legacyContent?: string | null,
+  follower: { type: "user" | "agent"; id: string } | null = null,
+  actionMetadata?: TaskAssignmentNoticeMetadata,
+  previousAttention: messageService.ResolvedMentionFact | null = null,
 ): Promise<void> {
-  // Anchor on the host message, not the task id: under v1.4 those differ for
-  // canonical tasks, and threads are keyed by message.
-  if (!task.messageId) return;
   try {
-    // Soft-deleted ordinary channels cannot act as a live projection surface;
-    // preserve the pre-joint orphan path for those historical tasks.
-    const thread = task.localChannel.deletedAt
-      ? await channelService.getOrCreateThread(task.messageId, actor.id, actor.type)
-      : await channelService.getOrCreateThreadForChannel(task.localChannel.id, task.messageId, actor.id, actor.type);
-    const io: SocketServer = req.app.get("io");
-    const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
-    await messageService.broadcastSystemMessageToLocalSurfaces(io, agentOrchestrator, thread.id, content, {
-      inboxFactPolicy: {
-        mode: "record",
-        producer: "task.lifecycle_thread",
-        reason: "task status transitions are a collaboration signal for the thread audience",
-        causalActor: actor,
+    await postTaskConversationNotice(
+      req.app.get("io") as SocketServer,
+      req.app.get("agentOrchestrator") as AgentOrchestrator,
+      {
+        taskId: task.id,
+        localChannel: task.localChannel,
+        actor,
+        content,
+        attention,
+        previousAttention,
+        legacyContent,
+        follower,
+        actionMetadata,
       },
-      // The actor who moved the task should not see their own status change as unread.
-    });
+    );
   } catch (err) {
     console.error("Failed to post task lifecycle system message to thread:", err);
   }
@@ -608,23 +1159,35 @@ taskRouter.patch("/:taskId/claim", async (req, res) => {
     const task = await requireTaskInServer(req, res);
     if (!task) return;
     if (task.channelType === "thread") {
-      res.status(409).json({ error: "Thread messages cannot be claimed as tasks" });
+      refuse(res, 409, TASK_CLAIM_IN_THREAD_HUMAN_REFUSAL);
       return;
     }
     if (rejectIfOrphanNonTerminal(task, "non_terminal", res)) return;
     if (await rejectIfNoChannelWriteAccess(task, req.userId!, req.serverId!, "claim", res)) return;
 
-    const result = await taskService.claimTask(task.id, "user", req.userId!);
-    if (typeof result === "string") { res.status(409).json({ error: result }); return; }
+    const result = await taskService.claimTask(task.id, "user", req.userId!, req.serverId!);
+    if (typeof result === "string") { refuse(res, 409, taskClaimRefusal(result)); return; }
 
-    const enriched = await emitTaskUpdate(req, task, result);
+    const enriched = await emitTaskUpdate(req, task, await withTaskConversationEnsured(result, { initiatingServerId: task.localChannel.serverId }));
     // Lifecycle notice goes to the task's own thread, not the parent channel.
     // (stdrc 2026-05-07 #proj-task:5f016c34 msg=e1c404b6)
-    postTaskLifecycleToThread(
-      req,
-      task,
-      { type: "user", id: req.userId! },
-      `📌 ${enriched.claimedByName || "Someone"} claimed #${task.taskNumber} "${messageService.summarizeForSystemMessage(task.title)}"`,
+    // Task v2: the claimer follows the task conversation (reason `assigned`,
+    // an explicit unfollow is reactivated), as an assignee would, and the
+    // conversation gets one line per change, worded as every other path words
+    // it (took / moved to In Progress). No conversation: the pre-v2 "claimed" line.
+    void announceTaskClaim(
+      req.app.get("io") as SocketServer,
+      req.app.get("agentOrchestrator") as AgentOrchestrator,
+      {
+        taskId: task.id,
+        taskNumber: task.taskNumber,
+        title: task.title,
+        localChannel: task.localChannel,
+        actor: { type: "user", id: req.userId! },
+        before: { status: task.raw.status, claimedByType: task.raw.claimedByType, claimedById: task.raw.claimedById },
+        afterStatus: result.row.status,
+        legacyContent: `📌 ${enriched.claimedByName || "Someone"} claimed #${task.taskNumber} "${messageService.summarizeForSystemMessage(task.title)}"`,
+      },
     );
 
     res.json({ task: enriched });
@@ -634,12 +1197,12 @@ taskRouter.patch("/:taskId/claim", async (req, res) => {
   }
 });
 
-// Convert a message into a task (unclaimed, status: todo)
+// Convert a message into a task: refused (task v2), kept for older web clients.
 taskRouter.post("/convert-message", async (req, res) => {
   try {
     const { messageId } = req.body;
     if (!messageId) {
-      res.status(400).json({ error: "messageId is required" });
+      refuse(res, 400, { code: "message_id_required", error: "messageId is required" });
       return;
     }
 
@@ -648,64 +1211,126 @@ taskRouter.post("/convert-message", async (req, res) => {
     // channel id.
     const msg = await messageService.getMessage(messageId);
     if (!msg) {
-      res.status(404).json({ error: "Message not found" });
+      refuse(res, 404, CONVERT_MESSAGE_NOT_FOUND_HUMAN_REFUSAL);
+      return;
+    }
+    // A task's own conversation has no task surface: refuse a message in it
+    // as one in a thread, but only to a caller who can read it; to anyone
+    // else it reads like a missing message.
+    const msgChannel = await channelService.getChannel(msg.channelId);
+    if (msgChannel?.type === "task") {
+      if (msgChannel.serverId !== req.serverId || !await channelService.canUserAccessChannel(msgChannel.id, req.userId!, req.serverId!)) {
+        refuse(res, 404, CONVERT_MESSAGE_NOT_FOUND_HUMAN_REFUSAL);
+        return;
+      }
+      refuse(res, 409, TASK_CLAIM_IN_THREAD_HUMAN_REFUSAL);
       return;
     }
     const surface = await resolveTaskChannelSurfaceForStorage(req.serverId!, msg.channelId);
     if (!surface) {
-      res.status(404).json({ error: "Message not found" });
+      refuse(res, 404, CONVERT_MESSAGE_NOT_FOUND_HUMAN_REFUSAL);
       return;
     }
-    if (await rejectIfNoTaskReadAccess(surface.localChannel.id, req.userId!, req.serverId!, res)) return;
+    // A message in a channel the caller can't read answers exactly like a
+    // missing one.
+    if (!await channelService.canUserAccessChannel(surface.localChannel.id, req.userId!, req.serverId!)) {
+      refuse(res, 404, CONVERT_MESSAGE_NOT_FOUND_HUMAN_REFUSAL);
+      return;
+    }
+    // After access: a message behind the plan's history window can't become a
+    // task (its text would be the title) (services/historyWindow.ts).
+    const historyWindow = await getServerHistoryWindowForRead(req.serverId!);
+    if (isBehindHistoryWindow(msg.createdAt, historyWindow)) {
+      refuse(res, 404, humanHistoryLimitedError(historyWindow));
+      return;
+    }
     if (surface.localChannel.type === "thread") {
-      res.status(409).json({ error: "Thread messages cannot be claimed as tasks" });
+      refuse(res, 409, TASK_CLAIM_IN_THREAD_HUMAN_REFUSAL);
       return;
     }
     if (isHistoricalJointTaskReadOnly(surface, msg.createdAt)) {
-      res.status(403).json({
-        error: "Historical tasks are read-only from a participant workspace",
-        code: "joint_task_read_only",
-      });
+      refuse(res, 403, HISTORICAL_JOINT_TASK_READ_ONLY_REFUSAL);
       return;
     }
     if (await rejectIfNoTaskWriteAccess(surface.localChannel.id, req.userId!, req.serverId!, "convert", res)) return;
     if (await rejectIfArchived(surface.localChannel.id, res)) return;
 
-    const result = await taskService.convertMessageToTask(messageId, "user", req.userId!, surface.storageChannelId);
-    if (typeof result === "string") {
-      res.status(409).json({ error: result });
-      return;
-    }
-
-    const enriched = await taskService.enrichSingleLegacyTask(result);
-    const io: SocketServer = req.app.get("io");
-    // v1.4: converting does not rewrite the host message, so there is no
-    // `message:updated` to emit and nothing new to deliver to agents — the
-    // message itself was already delivered when it was sent. Only the task
-    // board learns something new here.
-    for (const target of await getTaskRealtimeSurfaceTargets(surface)) {
-      const projected = taskService.projectTaskToChannel(enriched, target.localChannel);
-      emitTaskCreated(io, target, { channelId: target.channelId, tasks: [projected] });
-    }
-
-    const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
-
-    // Emit system message with both task number and message ID for agent reference
-    const converterName = enriched.createdByName || "Someone";
-    const sysContent = `📋 ${converterName} converted a message to task #${result.taskNumber} "${messageService.summarizeForSystemMessage(result.title)}"`;
-    messageService.broadcastSystemMessageToLocalSurfaces(io, agentOrchestrator, surface.localChannel.id, sysContent, {
-      inboxFactPolicy: {
-        mode: "record",
-        producer: "task.converted_summary",
-        reason: "newly created task is shared channel activity",
-        causalActor: { type: "user", id: req.userId! },
-      },
-    }).catch(() => {});
-
-    res.json({ task: taskService.projectTaskToChannel(enriched, surface.localChannel) });
+    // Task v2: a message is never converted. The web creates a task from it
+    // instead (POST /channel/:id with sourceMessageId). The route stays for
+    // older web clients, which show the refusal.
+    const useCreate = taskV2WebConvertRefusal();
+    res.status(useCreate.status).json(useCreate.body);
   } catch (error) {
     if (respondToTaskWriteError(error, res)) return;
     res.status(500).json({ error: "Failed to convert message to task" });
+  }
+});
+
+/**
+ * Task v2: ensure the task's conversation and answer the one this surface sees.
+ * A task created before task v2 may have none yet (its old discussion stays
+ * the host message's own replies); this creates it (idempotent; broadcasts
+ * `task:updated` when created) and answers
+ * `{ conversationChannelId, canonicalConversationChannelId, created }`,
+ * where `conversationChannelId` is this server's local conversation (the
+ * canonical one for an ordinary channel, the local projection for a joint
+ * channel). A historical joint task on a participant server answers its
+ * existing conversation's local face (never creating the conversation; it
+ * stays read-only there), or 403 joint_task_read_only when it has none to read.
+ */
+taskRouter.post("/:taskId/conversation", async (req, res) => {
+  try {
+    const task = await requireTaskInServer(req, res);
+    if (!task) return;
+    if (task.isLegacy) {
+      refuse(res, 409, { code: "task_without_conversation", error: "This task has no conversation" });
+      return;
+    }
+    if (rejectIfOrphanNonTerminal(task, "non_terminal", res)) return;
+    if (task.jointSurface && isHistoricalJointTaskReadOnly(task.jointSurface, task.raw.createdAt)) {
+      // A task from before the conversion, on a participant server: its
+      // earlier discussion is readable here (read access was checked by
+      // requireTaskInServer), never written, and nothing creates it from this
+      // side; an archived channel gets no new face either. No conversation,
+      // or one that is not joint: still read-only.
+      const readable = await resolveReadOnlyLocalTaskConversation(task.id, {
+        serverId: task.localChannel.serverId,
+        parentChannelId: task.channelId,
+      }, { createFace: !await channelService.isChannelArchived(task.channelId) });
+      if (!readable) {
+        refuse(res, 403, HISTORICAL_JOINT_TASK_READ_ONLY_REFUSAL);
+        return;
+      }
+      res.json({ ...readable, created: false });
+      return;
+    }
+    if (!await channelService.canUserPostToChannel(task.channelId, req.userId!)) {
+      refuse(res, 403, TASK_REPLY_MEMBERSHIP_REQUIRED_REFUSAL);
+      return;
+    }
+    if (await rejectIfArchived(task.channelId, res)) return;
+
+    const io: SocketServer = req.app.get("io");
+    const hadConversation = task.raw.conversationChannelId != null;
+    const conversation = await ensureTaskConversationAndBroadcast(io, task.id, {
+      initiatingServerId: task.localChannel.serverId,
+      createdByUserId: req.userId!,
+    });
+    if (!conversation) {
+      // The task or its channel went away meanwhile.
+      refuse(res, 404, TASK_NOT_FOUND_HUMAN_REFUSAL);
+      return;
+    }
+    const local = [...conversation.localByServer.values()].find((entry) => entry.localParentChannelId === task.channelId);
+    res.json({
+      conversationChannelId: local?.localChannelId ?? conversation.canonicalChannelId,
+      canonicalConversationChannelId: conversation.canonicalChannelId,
+      created: !hadConversation,
+    });
+  } catch (error) {
+    if (respondToTaskWriteError(error, res)) return;
+    console.error("Failed to open task conversation:", error);
+    res.status(500).json({ error: "Failed to open task conversation" });
   }
 });
 
@@ -719,19 +1344,24 @@ taskRouter.patch("/:taskId/unclaim", async (req, res) => {
       isAssignee: task.raw.claimedByType === "user" && task.raw.claimedById === req.userId!,
     })) return;
 
-    const result = await taskService.unclaimTask(task.id, "user", req.userId!);
-    if (typeof result === "string") { res.status(409).json({ error: result }); return; }
+    const result = await taskService.unclaimTask(task.id, "user", req.userId!, req.serverId!);
+    if (typeof result === "string") { refuse(res, 409, taskUnclaimHumanRefusal(result)); return; }
 
-    const enriched = await emitTaskUpdate(req, task, result);
+    const enriched = await emitTaskUpdate(req, task, await withTaskConversationEnsured(result, { initiatingServerId: task.localChannel.serverId }));
     // Lifecycle notice goes to the task's own thread, not the parent channel.
     // (stdrc 2026-05-07 #proj-task:5f016c34 msg=e1c404b6)
     const user = await userService.getUser(req.userId!);
     const userName = user?.displayName || user?.name || "Someone";
+    const releaser = { type: "user" as const, id: req.userId! };
     postTaskLifecycleToThread(
       req,
       task,
-      { type: "user", id: req.userId! },
+      releaser,
       `🔓 ${userName} released #${task.taskNumber} "${messageService.summarizeForSystemMessage(task.title)}"`,
+      null,
+      undefined,
+      null,
+      await buildTaskReleaseNoticeMetadata({ actor: releaser, taskNumber: task.taskNumber, previousAssignee: result.previousAssignee !== undefined ? result.previousAssignee : taskPreviousAssignee(task.raw) }),
     );
 
     res.json({ task: enriched });
@@ -740,16 +1370,6 @@ taskRouter.patch("/:taskId/unclaim", async (req, res) => {
     res.status(500).json({ error: "Failed to unclaim task" });
   }
 });
-
-/** Human-readable name for an assignee, for the lifecycle notice only. */
-async function describeAssignee(assignee: { type: "user" | "agent"; id: string }): Promise<string> {
-  if (assignee.type === "agent") {
-    const agent = await agentService.getAgent(assignee.id);
-    return agent?.displayName || agent?.name || "an agent";
-  }
-  const user = await userService.getUser(assignee.id);
-  return user?.displayName || user?.name || "someone";
-}
 
 /**
  * Set or clear a task's assignee.
@@ -762,7 +1382,11 @@ async function describeAssignee(assignee: { type: "user" | "agent"; id: string }
  *
  * Body: `{ assignee: { type: "user"|"agent", id } }` to assign,
  *       `{ assignee: null }` to unassign,
- *       optional `expectedRevision` for optimistic concurrency (409 on stale).
+ *       optional `expectedRevision` for optimistic concurrency (409 on stale),
+ *       optional `reason` when handing it to someone else: what it waits on
+ *       them for (`checkTaskAssignReason`; optional for a person). It goes on
+ *       the `assignee_changed` event, the conversation line and the
+ *       assignee's notification.
  */
 taskRouter.patch("/:taskId/assignee", async (req, res) => {
   try {
@@ -773,18 +1397,25 @@ taskRouter.patch("/:taskId/assignee", async (req, res) => {
 
     // Member-level by design (@stdrc: 任何人都可以 assign 给别人). Gating this on
     // `manageServer` would make assignment an admin action, which is the
-    // opposite of the ruling.
-    if (!await actorHasServerCapabilityInServer(req.serverId!, "user", req.userId!, "assignTasks")) {
-      res.status(403).json({ error: "You do not have permission to assign tasks" });
+    // opposite of the ruling. A Guest holds no server capability, yet assigns
+    // in its bound channel (matrix §1): rejectIfNoChannelWriteAccess above
+    // already confined it to that channel, and assignTask refuses an assignee
+    // who is not in the channel, for everyone.
+    if (
+      await getActorServerRoleInServer(req.serverId!, "user", req.userId!) !== "guest"
+      && !await actorHasServerCapabilityInServer(req.serverId!, "user", req.userId!, "assignTasks")
+    ) {
+      refuse(res, 403, { code: "task_assign_forbidden", error: "You do not have permission to assign tasks" });
       return;
     }
 
     const body = req.body as {
       assignee?: { type?: unknown; id?: unknown } | null;
       expectedRevision?: unknown;
+      reason?: unknown;
     };
     if (!("assignee" in body)) {
-      res.status(400).json({ error: "assignee is required (use null to unassign)" });
+      refuse(res, 400, { code: "assignee_required", error: "assignee is required (use null to unassign)" });
       return;
     }
 
@@ -793,7 +1424,7 @@ taskRouter.patch("/:taskId/assignee", async (req, res) => {
       const type = body.assignee?.type;
       const id = body.assignee?.id;
       if ((type !== "user" && type !== "agent") || typeof id !== "string" || !id) {
-        res.status(400).json({ error: "assignee must be { type: 'user'|'agent', id } or null" });
+        refuse(res, 400, { code: "assignee_invalid", error: "assignee must be { type: 'user'|'agent', id } or null" });
         return;
       }
       assignee = { type, id };
@@ -802,38 +1433,216 @@ taskRouter.patch("/:taskId/assignee", async (req, res) => {
     let expectedRevision: number | undefined;
     if (body.expectedRevision !== undefined) {
       if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
-        res.status(400).json({ error: "expectedRevision must be an integer" });
+        refuse(res, 400, EXPECTED_REVISION_INVALID_REFUSAL);
         return;
       }
       expectedRevision = body.expectedRevision;
     }
 
-    const result = await taskService.assignTask(task.id, assignee, "user", req.userId!, { expectedRevision });
+    const handoff = assignee !== null && !(assignee.type === "user" && assignee.id === req.userId);
+    const reasonCheck = checkTaskAssignReason(body.reason, handoff);
+    if (reasonCheck.refusal) {
+      refuse(res, 400, { code: reasonCheck.refusal.code, error: reasonCheck.refusal.message });
+      return;
+    }
+    const reason = reasonCheck.reason;
+    // Re-assigning the current assignee changes nothing: a reason would go
+    // nowhere, so it is refused, not dropped (a reply is how to tell them).
+    const unchanged = assignee
+      ? task.raw.claimedByType === assignee.type && task.raw.claimedById === assignee.id
+      : task.raw.claimedById === null;
+    if (unchanged && reason) {
+      refuse(res, 409, { code: TASK_ASSIGN_REASON_UNCHANGED, error: taskService.TASK_ASSIGN_REASON_UNCHANGED_ERROR });
+      return;
+    }
+
+    const result = await taskService.assignTask(task.id, assignee, "user", req.userId!, { expectedRevision, serverId: req.serverId!, reason });
     if (typeof result === "string") {
       // A lost OCC race is reported with the current token so the client can
       // re-read and retry without guessing.
       if (result === "task state changed concurrently") {
         const current = await taskService.resolveTaskById(task.id);
+        // refusal-ok: top-level currentRevision is the task's current OCC token (tasks.assignee.api.test.ts reads it); refuse() writes no top-level fields
         res.status(409).json({ error: result, currentRevision: current?.row.revision ?? null });
         return;
       }
-      res.status(409).json({ error: result });
+      refuse(res, 409, taskAssignHumanRefusal(result));
       return;
     }
 
-    const enriched = await emitTaskUpdate(req, task, result);
-    const actor = await userService.getUser(req.userId!);
-    const actorName = actor?.displayName || actor?.name || "Someone";
-    const summary = messageService.summarizeForSystemMessage(task.title);
-    const notice = assignee
-      ? `📌 ${actorName} assigned #${task.taskNumber} "${summary}" to ${await describeAssignee(assignee)}`
-      : `🔓 ${actorName} unassigned #${task.taskNumber} "${summary}"`;
-    postTaskLifecycleToThread(req, task, { type: "user", id: req.userId! }, notice);
+    const enriched = await emitTaskUpdate(
+      req,
+      task,
+      result.row.revision !== task.raw.revision ? await withTaskConversationEnsured(result, { initiatingServerId: task.localChannel.serverId }) : result,
+    );
+    // A no-op (same assignee) is success without a revision bump: it changed
+    // nothing, so it announces nothing — the assignee hears about it once.
+    if (result.row.revision !== task.raw.revision) {
+      const actor = { type: "user" as const, id: req.userId! };
+      const notice = await buildTaskAssignmentNotice({
+        actor,
+        assignee,
+        previousAssignee: result.previousAssignee !== undefined ? result.previousAssignee : taskPreviousAssignee(task.raw),
+        taskNumber: task.taskNumber,
+        title: task.title,
+        reason,
+      });
+      // No conversation (the task's channel is gone): the pre-v2 line, no mention.
+      const legacyLine = await buildLegacyTaskAssignmentLine({
+        actor,
+        assignee,
+        taskNumber: task.taskNumber,
+        title: task.title,
+        reason,
+      });
+      void postTaskLifecycleToThread(req, task, actor, notice.content, notice.attention, legacyLine, notice.follower, notice.actionMetadata, notice.previousAttention);
+    }
 
     res.json({ task: enriched });
   } catch (error) {
     if (respondToTaskWriteError(error, res)) return;
     res.status(500).json({ error: "Failed to assign task" });
+  }
+});
+
+/**
+ * Edit a task's title and/or description (Task v2 to-do list, #wg-task-v2:#10;
+ * @stdrc 2026-10-31 msg 7bf6030a: people must be able to edit both on the web).
+ *
+ * Body: `{ title?, description?, clearDescription?, expectedRevision? }`. At
+ * least one of title / description / clearDescription. The title is trimmed
+ * and must not be empty; a description that is empty after trimming clears
+ * it, as `clearDescription: true` does. Limits are the agent amend's
+ * (TASK_TITLE_MAX_LENGTH / TASK_DESCRIPTION_MAX_LENGTH).
+ *
+ * Same authority as `raft task amend`: a current member of the channel who may
+ * post there (taskService.amendTask re-checks it inside the write), never a
+ * Guest, never on an archived channel, a deleted channel's task or a
+ * historical joint task. `expectedRevision` is the OCC token: a stale one
+ * loses with 409 and the current revision, and writes nothing.
+ *
+ * A saved edit records the `amended` event (History) and writes one line in
+ * the task's discussion ("✏️ Ana changed the title of #7 …"). It notifies
+ * nobody: followers see the line when they next read the task, and an agent's
+ * freshness check shows it on its next write to the task. Saving the text
+ * unchanged is success without a revision bump, an event or a line.
+ */
+taskRouter.patch("/:taskId", async (req, res) => {
+  try {
+    const task = await requireTaskInServer(req, res);
+    if (!task) return;
+    if (rejectIfOrphanNonTerminal(task, "non_terminal", res)) return;
+    if (await rejectIfNoChannelWriteAccess(task, req.userId!, req.serverId!, "amend", res)) return;
+
+    const body = (req.body ?? {}) as {
+      title?: unknown;
+      description?: unknown;
+      clearDescription?: unknown;
+      expectedRevision?: unknown;
+    };
+    const patch: taskService.TaskAmendPatch = {};
+    if (body.title !== undefined) {
+      if (typeof body.title !== "string" || body.title.trim().length === 0) {
+        refuse(res, 400, { code: "task_title_required", error: "title must be a non-empty string" });
+        return;
+      }
+      const title = body.title.trim();
+      if (title.length > TASK_TITLE_MAX_LENGTH) {
+        refuse(res, 400, { code: "task_title_too_long", error: `title must be at most ${TASK_TITLE_MAX_LENGTH} characters` });
+        return;
+      }
+      patch.title = title;
+    }
+    if (body.clearDescription !== undefined && typeof body.clearDescription !== "boolean") {
+      refuse(res, 400, { code: "clear_description_invalid", error: "clearDescription must be a boolean" });
+      return;
+    }
+    if (body.clearDescription === true && body.description !== undefined) {
+      refuse(res, 400, { code: "task_description_conflict", error: "Send either description or clearDescription, not both" });
+      return;
+    }
+    if (body.description !== undefined) {
+      if (typeof body.description !== "string") {
+        refuse(res, 400, { code: "task_description_invalid", error: "description must be a string (use clearDescription to remove it)" });
+        return;
+      }
+      const description = body.description.trim();
+      if (description.length > TASK_DESCRIPTION_MAX_LENGTH) {
+        refuse(res, 400, { code: "task_description_too_long", error: `description must be at most ${TASK_DESCRIPTION_MAX_LENGTH} characters` });
+        return;
+      }
+      patch.description = description.length > 0 ? description : null;
+    } else if (body.clearDescription === true) {
+      patch.description = null;
+    }
+    if (patch.title === undefined && patch.description === undefined) {
+      refuse(res, 400, { code: "task_amend_fields_required", error: "title, description or clearDescription is required" });
+      return;
+    }
+
+    let expectedRevision: number | undefined;
+    if (body.expectedRevision !== undefined) {
+      if (typeof body.expectedRevision !== "number" || !Number.isInteger(body.expectedRevision)) {
+        refuse(res, 400, EXPECTED_REVISION_INVALID_REFUSAL);
+        return;
+      }
+      expectedRevision = body.expectedRevision;
+    }
+
+    const result = await taskService.amendTask(task.id, patch, "user", req.userId!, {
+      expectedRevision,
+      serverId: req.serverId!,
+    });
+    if (typeof result === "string") {
+      if (result === taskService.TASK_AMEND_NO_CHANGES_ERROR) {
+        // Saving the text as it is changed nothing: success, nothing written.
+        const enriched = await taskService.enrichSingleLegacyTask(task.raw);
+        res.json({ task: taskService.projectTaskToChannel(enriched, task.localChannel) });
+        return;
+      }
+      if (result === taskService.TASK_AMEND_STALE_REVISION_ERROR) {
+        // A lost OCC race is reported with the current token so the client can
+        // re-read and retry without guessing (as PATCH /:taskId/assignee).
+        const current = await taskService.resolveTaskById(task.id);
+        // refusal-ok: top-level currentRevision is the task's current OCC token, which the web's edit reads (TaskHeadEditor.tsx staleRevisionOf); refuse() writes no top-level fields
+        res.status(409).json({ error: result, currentRevision: current?.row.revision ?? null });
+        return;
+      }
+      if (result === taskService.TASK_AMEND_MEMBERSHIP_ERROR) {
+        refuse(res, 403, TASK_WRITE_MEMBERSHIP_REQUIRED_REFUSAL);
+        return;
+      }
+      if (result === "task not found") {
+        refuse(res, 404, TASK_NOT_FOUND_HUMAN_REFUSAL);
+        return;
+      }
+      refuse(res, 409, taskAmendHumanRefusal(result));
+      return;
+    }
+
+    const enriched = await emitTaskUpdate(
+      req,
+      task,
+      await withTaskConversationEnsured({ source: "tasks" as const, row: result.row }, { initiatingServerId: task.localChannel.serverId }),
+    );
+    const actor = { type: "user" as const, id: req.userId! };
+    const notice = await buildTaskAmendNotice({
+      actor,
+      taskNumber: task.taskNumber,
+      title: result.row.title,
+      changed: {
+        title: result.event.payload.changes.title !== undefined,
+        description: result.event.payload.changes.description !== undefined,
+      },
+    });
+    // Without a conversation (the task's channel is gone) the same line goes to the host
+    // message's thread, the discussion of a pre-v2 task, as status lines do.
+    if (notice) void postTaskLifecycleToThread(req, task, actor, notice);
+
+    res.json({ task: enriched });
+  } catch (error) {
+    if (respondToTaskWriteError(error, res)) return;
+    res.status(500).json({ error: "Failed to edit task" });
   }
 });
 
@@ -843,11 +1652,18 @@ taskRouter.patch("/:taskId/status", async (req, res) => {
     const task = await requireTaskInServer(req, res);
     if (!task) return;
 
-    const { status } = req.body;
-    if (!status || !["todo", "in_progress", "in_review", "done", "closed"].includes(status)) {
-      res.status(400).json({ error: "valid status is required (todo, in_progress, in_review, done, closed)" });
+    const { status, reason } = req.body;
+    if (typeof status !== "string" || !isTaskStatus(status)) {
+      refuse(res, 400, { code: "invalid_status", error: `valid status is required (${TASK_STATUSES.join(", ")})` });
       return;
     }
+    // A move into backlog may say what would bring the task back; no other status takes a reason.
+    const reasonCheck = checkTaskStatusReason(status, reason);
+    if (reasonCheck.refusal) {
+      refuse(res, 400, { code: reasonCheck.refusal.code, error: reasonCheck.refusal.message });
+      return;
+    }
+    const backlogReason = reasonCheck.reason;
 
     // Orphan tasks (channel deleted) only allow terminal verbs
     const isTerminal = status === "done" || status === "closed";
@@ -856,38 +1672,41 @@ taskRouter.patch("/:taskId/status", async (req, res) => {
       isAssignee: task.raw.claimedByType === "user" && task.raw.claimedById === req.userId!,
     })) return;
 
-    // Try normal update, then admin force-override if denied.
-    // Orphan tasks always go through force-override (the original assignee
-    // may be a deleted agent, and membership checks don't apply).
+    // Orphan tasks (channel deleted) go through the admin force path: the
+    // original assignee may be a deleted agent. Everyone else, admins
+    // included, takes the member-level update. Since any status can move to
+    // any other (#12227), its refusals are invariants or lost write races, so
+    // an admin retry with force would only let admins win races.
     let result: taskService.TaskMutationResult;
     if (task.isOrphan) {
       if (!await actorHasServerCapabilityInServer(req.serverId!, "user", req.userId!, "deleteAnyTask")) {
-        res.status(403).json({ error: "Only server admins can close tasks in deleted channels" });
+        refuse(res, 403, { code: "task_orphan_close_forbidden", error: "Only server admins can close tasks in deleted channels" });
         return;
       }
-      result = await taskService.forceUpdateTaskStatus(task.id, status, "user", req.userId!);
+      result = await taskService.forceUpdateTaskStatus(task.id, status, "user", req.userId!, req.serverId!, {
+        ...(backlogReason && { backlogReason }),
+      });
     } else {
-      result = await taskService.updateTaskStatus(task.id, status, req.userId!, "user");
-
-      if (typeof result === "string" && result !== "task not found") {
-        if (await actorHasServerCapabilityInServer(req.serverId!, "user", req.userId!, "deleteAnyTask")) {
-          result = await taskService.forceUpdateTaskStatus(task.id, status, "user", req.userId!);
-        }
-      }
+      result = await taskService.updateTaskStatus(task.id, status, req.userId!, "user", req.serverId!, {
+        ...(backlogReason && { backlogReason }),
+      });
     }
-    if (typeof result === "string") { res.status(409).json({ error: result }); return; }
+    if (typeof result === "string") { refuse(res, 409, taskStatusHumanRefusal(result)); return; }
 
-    const enriched = await emitTaskUpdate(req, task, result);
+    const enriched = await emitTaskUpdate(req, task, await withTaskConversationEnsured(result, { initiatingServerId: task.localChannel.serverId }));
     // Lifecycle notice goes to the task's own thread, not the parent channel.
     // (stdrc 2026-05-07 #proj-task:5f016c34 msg=e1c404b6)
-    const user = await userService.getUser(req.userId!);
-    const userName = user?.displayName || user?.name || "Someone";
-    postTaskLifecycleToThread(
-      req,
-      task,
-      { type: "user", id: req.userId! },
-      messageService.buildTaskStatusChangeNotice(userName, task.taskNumber, task.title, status),
-    );
+    const actor = { type: "user" as const, id: req.userId! };
+    // Nothing changed (in_review asked of a task v2 task already in_progress): no line.
+    if (!result.unchanged) {
+      postTaskLifecycleToThread(
+        req,
+        task,
+        actor,
+        // What was stored: a task v2 task asked for in_review stores in_progress.
+        await buildTaskStatusNotice({ actor, taskNumber: task.taskNumber, title: task.title, status: result.row.status, backlogReason }),
+      );
+    }
 
     res.json({ task: enriched });
   } catch (error) {
@@ -914,7 +1733,7 @@ taskRouter.delete("/:taskId", async (req, res) => {
     const isCreator = task.creatorType === "user" && task.creatorId === req.userId;
     if (!isCreator) {
       if (!await actorHasServerCapabilityInServer(req.serverId!, "user", req.userId!, "deleteAnyTask")) {
-        res.status(403).json({ error: "Only the task creator or server admins can delete" });
+        refuse(res, 403, { code: "task_delete_forbidden", error: "Only the task creator or server admins can delete" });
         return;
       }
     }
@@ -924,7 +1743,11 @@ taskRouter.delete("/:taskId", async (req, res) => {
     // canonical row also drops the anti-join that suppresses its message-side
     // shadow, so the "deleted" task reappears on the board from the other
     // table. `deleteTaskByOwner` removes both sides.
-    await taskService.deleteTaskByOwner(task.owner);
+    // Task v2 (W6): deleting a task deletes its conversation with it: every
+    // face is soft-deleted and detached in the delete transaction (bridged
+    // messages stay referenced), its follows go and every listing hides it.
+    const conversations = await listTaskConversationsByParentChannel(task.id);
+    await taskService.deleteTaskByOwner(task.owner, { type: "user", id: req.userId!, serverId: req.serverId! });
 
     const io: SocketServer = req.app.get("io");
     const surface = {
@@ -933,20 +1756,25 @@ taskRouter.delete("/:taskId", async (req, res) => {
       ...writeTaskSurfaceFields(task.jointSurface!),
     };
     for (const target of await getTaskRealtimeSurfaceTargets(surface)) {
-      emitTaskDeleted(io, target, { channelId: target.channelId, taskId: task.id });
+      const conversationChannelId = conversations.get(target.channelId);
+      emitTaskDeleted(io, target, { channelId: target.channelId, taskId: task.id, ...(conversationChannelId && { conversationChannelId }) });
     }
 
-    const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
-    const user = await userService.getUser(req.userId!);
-    const userName = user?.displayName || user?.name || "Someone";
-    messageService.broadcastSystemMessageToLocalSurfaces(io, agentOrchestrator, task.channelId,
-      `🗑 ${userName} deleted #${task.taskNumber} "${messageService.summarizeForSystemMessage(task.title)}"`, {
-        inboxFactPolicy: {
-          mode: "skip",
-          producer: "task.deleted_summary",
-          reason: "task lifecycle churn should not move Activity unread",
-        },
-      }).catch(() => {});
+    // A task created the v2 way posted nothing in the channel, so its
+    // deletion posts nothing there either. Pre-v2 tasks: the line, as before.
+    if (!task.raw.ownConversation) {
+      const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
+      const user = await userService.getUser(req.userId!);
+      const userName = user?.displayName || user?.name || "Someone";
+      messageService.broadcastSystemMessageToLocalSurfaces(io, agentOrchestrator, task.channelId,
+        `🗑 ${userName} deleted #${task.taskNumber} "${messageService.summarizeForSystemMessage(task.title)}"`, {
+          inboxFactPolicy: {
+            mode: "skip",
+            producer: "task.deleted_summary",
+            reason: "task lifecycle churn should not move Activity unread",
+          },
+        }).catch(() => {});
+    }
 
     res.json({ ok: true });
   } catch (error) {

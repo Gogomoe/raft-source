@@ -3,11 +3,16 @@ import { parseTraceparent } from "@botiverse/raft-shared";
 import axios, { AxiosError, CanceledError } from "axios";
 import type { InternalAxiosRequestConfig } from "axios";
 import api from "../src/api/client";
+import type { CompletedTraceSpan } from "@botiverse/raft-shared";
 import {
+  __setWebHttpClientTraceSinkForTest,
   attachWebHttpClientTrace,
+  continueWebHttpClientTrace,
   finishWebHttpClientTrace,
+  markWebHttpBootVia,
   forwardHttpDiagnosticAttrs,
   startWebHttpClientSpan,
+  webHttpNetworkErrorCode,
 } from "../src/utils/webHttpClientTrace";
 import {
   __resetAuthTraceForTest,
@@ -463,6 +468,9 @@ test("shared web API client closes a network-error attempt and preserves the ori
     assert.equal(record.attrs.outcome, "error");
     assert.equal(record.attrs.status_bucket, "network_error");
     assert.equal("status_code" in record.attrs, false);
+    assert.equal(record.attrs.error_code, "ERR_NETWORK");
+    assert.equal(record.attrs["http.route"], "/api/agents");
+    assert.equal(JSON.stringify(record).includes("network failed"), false, "the error message never reaches the span");
   } finally {
     storage.restore();
     setAuthTraceFetchForTest(null);
@@ -502,6 +510,65 @@ test("shared web API client closes a cancelled attempt without converting the ca
     assert.equal(record.status, "cancelled");
     assert.equal(record.attrs.outcome, "cancelled");
     assert.equal(record.attrs.status_bucket, "network_error");
+    assert.equal(record.attrs.error_code, "ERR_CANCELED");
+  } finally {
+    storage.restore();
+    setAuthTraceFetchForTest(null);
+    setAuthTraceServerIdGetter(() => undefined);
+    __resetAuthTraceForTest();
+  }
+});
+
+test("a request with no HTTP response maps its failure to a closed error_code; the message is never read", () => {
+  const config = { headers: {} } as InternalAxiosRequestConfig;
+  const cases: Array<[unknown, string]> = [
+    [new AxiosError("Network Error", "ERR_NETWORK", config), "ERR_NETWORK"],
+    [new AxiosError("timeout of 10000ms exceeded", "ECONNABORTED", config), "ECONNABORTED"],
+    [new AxiosError("timeout", "ETIMEDOUT", config), "ETIMEDOUT"],
+    [new CanceledError("cancelled", config), "ERR_CANCELED"],
+    [new AxiosError("Maximum redirects", "ERR_FR_TOO_MANY_REDIRECTS", config), "ERR_FR_TOO_MANY_REDIRECTS"],
+    [new AxiosError("Invalid URL", "ERR_INVALID_URL", config), "ERR_INVALID_URL"],
+    // Codes outside the closed set, and anything that carries its own text as a code.
+    [new AxiosError("bad option", "ERR_BAD_OPTION", config), "other"],
+    [Object.assign(new Error("x"), { code: "ECONNRESET /api/channels/c-123" }), "other"],
+    // What fetch throws (the keepalive Action Card path).
+    [new TypeError("Failed to fetch"), "ERR_NETWORK"],
+    [new DOMException("The operation was aborted.", "AbortError"), "ERR_CANCELED"],
+    [new DOMException("signal timed out", "TimeoutError"), "ETIMEDOUT"],
+    [new Error("boom"), "other"],
+    ["ERR_NETWORK", "other"],
+    [null, "other"],
+  ];
+  for (const [failure, code] of cases) assert.equal(webHttpNetworkErrorCode(failure), code, String(failure));
+});
+
+test("error_code is only on a request that got no response, and only when the failure is known", async () => {
+  __resetAuthTraceForTest({ traceUrl: "https://trace.example.test" });
+  setTraceTestIdentity();
+  const storage = stubLocalStorage({ slock_access_token: "token" });
+  const requests: Array<{ body: unknown }> = [];
+
+  try {
+    setAuthTraceFetchForTest(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      requests.push({ body: init?.body ? JSON.parse(String(init.body)) : null });
+      return url.endsWith("/scope-attestation")
+        ? jsonResponse({ attestation: "att" })
+        : jsonResponse({ ok: true });
+    });
+
+    const config = { headers: {} } as InternalAxiosRequestConfig;
+    startWebHttpClientSpan("post", "/actions/m-1/execute").end({ failure: new TypeError("Failed to fetch") });
+    startWebHttpClientSpan("get", "/agents").end({ statusCode: 503, failure: axiosError(config, 503) });
+    startWebHttpClientSpan("get", "/agents").end({});
+    await flushAuthTraces();
+
+    const [noResponse, withResponse, unknownFailure] = webHttpRecords(requests);
+    assert.equal(noResponse!.attrs.error_code, "ERR_NETWORK");
+    assert.equal(noResponse!.attrs["http.route"], "/api/actions/:id/execute");
+    assert.equal("error_code" in withResponse!.attrs, false);
+    assert.equal(withResponse!.attrs.status_code, 503);
+    assert.equal("error_code" in unknownFailure!.attrs, false);
   } finally {
     storage.restore();
     setAuthTraceFetchForTest(null);
@@ -519,6 +586,7 @@ test("401 refresh retry creates two distinct attempt spans and completes each on
   });
   const requests: Array<{ body: unknown }> = [];
   const traceparents: string[] = [];
+  const refreshTraceparents: string[] = [];
   const originalAdapter = axios.defaults.adapter;
   let attempts = 0;
   let refreshCalls = 0;
@@ -534,6 +602,7 @@ test("401 refresh retry creates two distinct attempt spans and completes each on
     axios.defaults.adapter = async (config) => {
       refreshCalls += 1;
       assert.equal(config.url, "/api/auth/refresh");
+      refreshTraceparents.push(String(config.headers.traceparent));
       return {
         data: { accessToken: "new-access", refreshToken: "new-refresh" },
         status: 200,
@@ -564,16 +633,22 @@ test("401 refresh retry creates two distinct attempt spans and completes each on
     assert.equal(attempts, 2);
     assert.equal(refreshCalls, 1);
     assert.equal(traceparents.length, 2);
+    assert.equal(refreshTraceparents.length, 1);
     assert.notEqual(traceparents[0], traceparents[1]);
     assert.ok(parseTraceparent(traceparents[0]));
     assert.ok(parseTraceparent(traceparents[1]));
+    assert.ok(parseTraceparent(refreshTraceparents[0]));
     const records = webHttpRecords(requests);
-    assert.equal(records.length, 2, "401 and retry must each end exactly one client span");
-    assert.deepEqual(records.map((record) => record.attrs.status_code), [401, 200]);
-    assert.deepEqual(records.map((record) => record.status), ["error", "ok"]);
-    assert.deepEqual(records.map((record) => record.attrs.outcome), ["error", "success"]);
-    assert.deepEqual(records.map((record) => record.attrs.status_bucket), ["4xx", "2xx"]);
-    assert.deepEqual(records.map((record) => record.trace_id), traceparents.map((value) => parseTraceparent(value)!.traceId));
+    assert.equal(records.length, 3, "401, POST /auth/refresh, and retry must each end exactly one client span");
+    assert.deepEqual(records.map((record) => record.attrs["http.route"]), ["/api/agents", "/api/auth/refresh", "/api/agents"]);
+    assert.deepEqual(records.map((record) => record.attrs.status_code), [401, 200, 200]);
+    assert.deepEqual(records.map((record) => record.status), ["error", "ok", "ok"]);
+    assert.deepEqual(records.map((record) => record.attrs.outcome), ["error", "success", "success"]);
+    assert.deepEqual(records.map((record) => record.attrs.status_bucket), ["4xx", "2xx", "2xx"]);
+    assert.deepEqual(
+      records.map((record) => record.trace_id),
+      [traceparents[0], refreshTraceparents[0], traceparents[1]].map((value) => parseTraceparent(value)!.traceId),
+    );
   } finally {
     axios.defaults.adapter = originalAdapter;
     storage.restore();
@@ -633,5 +708,76 @@ test("shared web API client still sends when tracing context generation fails", 
     storage.restore();
     if (originalCrypto) Object.defineProperty(globalThis, "crypto", originalCrypto);
     else Reflect.deleteProperty(globalThis, "crypto");
+  }
+});
+
+test("the polled reads' HTTP spans carry tab.visibility from the page's state at send time; other requests do not", () => {
+  const spans: CompletedTraceSpan[] = [];
+  __setWebHttpClientTraceSinkForTest({ record: (span) => void spans.push(span) });
+  const original = Object.getOwnPropertyDescriptor(globalThis, "document");
+  let visibility: DocumentVisibilityState = "visible";
+  Object.defineProperty(globalThis, "document", { configurable: true, value: { get visibilityState() { return visibility; } } });
+  const send = (url: string) => {
+    const config = { method: "get", url, headers: {} as Record<string, unknown> };
+    attachWebHttpClientTrace(config);
+    // The page hides while the request is out: the span keeps the state at send.
+    const atSend = visibility;
+    visibility = "visible";
+    finishWebHttpClientTrace(config, { statusCode: 200 });
+    visibility = atSend;
+  };
+  try {
+    send("/integrations/permission-updates");
+    send("/messages/sync?since_seq=5&limit=200&channel_id=c-1");
+    visibility = "hidden";
+    send("/channels/joint-invites");
+    send("/servers/server-1/seat-join-blocks");
+    send("/channels");
+    assert.deepEqual(spans.map((span) => span.attrs?.["tab.visibility"]), ["visible", "visible", "hidden", "hidden", undefined]);
+    assert.equal(spans.every((span) => span.name === "web.http.client"), true);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "document", original);
+    else Reflect.deleteProperty(globalThis, "document");
+    __setWebHttpClientTraceSinkForTest(null);
+  }
+});
+
+test("a boot read Raft Desktop's main sent on says so, with main's numbers from its header, and no Resource Timing segments", () => {
+  const spans: CompletedTraceSpan[] = [];
+  __setWebHttpClientTraceSinkForTest({ record: (span) => void spans.push(span) });
+  const traceparent = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01";
+  const adopt = (via: "desktop_main" | "direct" | undefined, header: string | undefined) => {
+    const config = { method: "get", url: "/auth/me", headers: {} as Record<string, unknown> };
+    attachWebHttpClientTrace(config);
+    continueWebHttpClientTrace(config, traceparent, Date.now() - 50, via);
+    finishWebHttpClientTrace(config, { statusCode: 200, responseHeaders: header === undefined ? {} : { "x-raft-boot-proxy": header } });
+  };
+  try {
+    adopt("desktop_main", "upstream_ms=231;warm=settled");
+    adopt("desktop_main", "upstream_ms=abc;warm=settled");
+    adopt(undefined, "upstream_ms=231;warm=settled");
+    // Proxy on, sent by the boot script itself: marked, never reads main's header.
+    adopt("direct", "upstream_ms=231;warm=settled");
+    // Proxy on, main's answer not taken: the network request's own span says so.
+    const fallback = { method: "get", url: "/auth/me", headers: {} as Record<string, unknown> };
+    attachWebHttpClientTrace(fallback);
+    markWebHttpBootVia(fallback, "direct_fallback");
+    finishWebHttpClientTrace(fallback, { statusCode: 200, responseHeaders: { "x-raft-boot-proxy": "upstream_ms=231;warm=settled" } });
+    const attrs = spans.map((span) => span.attrs ?? {});
+    assert.equal(attrs[0]!.boot_via, "desktop_main");
+    assert.equal(attrs[0]!.proxy_upstream_ms, 231);
+    assert.equal(attrs[0]!.proxy_warm, "settled");
+    assert.equal(attrs[0]!.connect_ms, undefined, "no segments: app:// has no Resource Timing entry");
+    // A malformed header adds nothing; a direct read neither marks nor reads it.
+    assert.equal(attrs[1]!.boot_via, "desktop_main");
+    assert.equal(attrs[1]!.proxy_upstream_ms, undefined);
+    assert.equal(attrs[2]!.boot_via, undefined);
+    assert.equal(attrs[2]!.proxy_upstream_ms, undefined);
+    assert.equal(attrs[3]!.boot_via, "direct");
+    assert.equal(attrs[3]!.proxy_upstream_ms, undefined);
+    assert.equal(attrs[4]!.boot_via, "direct_fallback");
+    assert.equal(attrs[4]!.proxy_upstream_ms, undefined);
+  } finally {
+    __setWebHttpClientTraceSinkForTest(null);
   }
 });

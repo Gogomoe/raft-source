@@ -1,10 +1,15 @@
+import { insertMessageBody } from "./messageBodyWriter";
+import { lockAssistantDelegatedMessageAuthority } from "./assistantDelegatedMessageAuthority";
+import { assertDmHumanPeersAreMembers } from "./dmSendPolicy";
 import { randomUUID, createHash } from "node:crypto";
-import { and, asc, eq, inArray, isNotNull } from "drizzle-orm";
-import { currentDate } from "@botiverse/raft-shared";
-import { getDb } from "../db/index";
+import { and, asc, eq, inArray, isNotNull, isNull, notInArray } from "drizzle-orm";
+import { currentDate, isSubConversationType, type ForwardedBundleAttachmentSnapshot } from "@botiverse/raft-shared";
+import { getDb, type DatabaseExecutor } from "../db/index";
 import {
+  agents,
   attachmentObjects,
   attachments,
+  channelAgents,
   channelHumans,
   channels,
   jointChannels,
@@ -13,8 +18,14 @@ import {
   serverMembers,
   userChannelInboxStates,
 } from "../db/schema";
-import { buildSearchText } from "./searchService";
+import { buildSearchText } from "./searchTokenizer";
 import { withChannelWriterFence } from "./channelConversionFenceService";
+import { addAttachmentObjectHoldsWithExecutor } from "./attachmentObjectHoldService";
+import { lockJointPostingAuthority } from "../lib/channelActorPermissions";
+import { isAllSystemChannel, isEnabledAllChannel, lockAndResolveMessageStorage } from "./channelService";
+import { lockOrdinaryMessageExternalDeliveryAdmission } from "./externalDeliveryOutboxService";
+import { classifyOrdinaryMessageExternalProjection } from "./ordinaryMessageExternalProjection";
+import { mayAssistantReadOwnerConversation, readableOwnerDmPolicy } from "./assistantDmScope";
 
 type InternalForwardAttachmentSnapshot = {
   sourceProjectionId: string;
@@ -68,18 +79,61 @@ function metadataFingerprint(value: unknown): string | null {
  * and immutable objects are locked and revalidated immediately before the
  * destination rows are inserted; a revoked, rebound, missing, or non-active
  * source fails the whole transaction. Projection-only forwarding never writes
- * an attachment_object_charge row.
+ * an attachment_object_charge row. Each destination's transaction takes a
+ * reply's outbound admission locks: Joint posting authority, then the
+ * external delivery admission right before the insert. The latter holds
+ * nothing while the shared classifier keeps action-metadata messages (a
+ * bundle) out of the external outbox.
  */
+const SUBCONVERSATION_TYPES: Array<"thread" | "task"> = ["thread", "task"];
+
+/**
+ * A forward's channel rows FOR UPDATE (sources, destination, destination
+ * parent), in two ordered statements: root channels in id order, then threads
+ * and task conversations in id order. A send into a Joint thread locks the
+ * parent before the thread (lockSendRouteAndResolveStorage); one
+ * `WHERE id IN (...)` locked them in scan order, so a forward could hold the
+ * parent and wait for the thread a send held while the send waited for the
+ * parent (40P01). Pinned by jointThreadSendForwardLockOrder.realPg.test.ts.
+ */
+export async function lockForwardAuthorityChannels(tx: DatabaseExecutor, channelIds: readonly string[]) {
+  if (channelIds.length === 0) return [];
+  const ids = [...channelIds];
+  const roots = await tx.select().from(channels)
+    .where(and(inArray(channels.id, ids), notInArray(channels.type, SUBCONVERSATION_TYPES)))
+    .orderBy(asc(channels.id))
+    .for("update");
+  const subconversations = await tx.select().from(channels)
+    .where(and(inArray(channels.id, ids), inArray(channels.type, SUBCONVERSATION_TYPES)))
+    .orderBy(asc(channels.id))
+    .for("update");
+  return [...roots, ...subconversations];
+}
+
 export async function persistForwardBundle(input: {
   destinationStorageChannelId: string;
   destinationRequestChannelId: string;
+  /**
+   * Set when the destination is a thread or task conversation: the channel
+   * that holds it (this server's local face). Post authority is that
+   * channel's, as for a reply; the conversation itself has no membership.
+   */
+  destinationParentChannelId?: string | null;
+  /** Defaults to `"user"` (web + assistant-as-owner). `"agent"` is an ordinary agent forwarding under its own identity (#wg-ax:#47). */
+  senderType?: "user" | "agent";
   senderId: string;
   content: string;
   randomId: string;
   sourceMessageIds: string[];
   requestServerId: string;
   metadata: InternalForwardBundleMetadata;
+  /** RFC 077: an assistant forwarded this for its owner (`senderId`). Only valid with `senderType: "user"`. */
+  delegatedByAgentId?: string;
 }): Promise<{ message: typeof messages.$inferSelect; replayed: boolean }> {
+  const senderType = input.senderType ?? "user";
+  if (senderType === "agent" && input.delegatedByAgentId) {
+    throw new Error("Agent native forwards cannot carry delegatedByAgentId");
+  }
   const fingerprint = fingerprintForward({
     destinationChannelId: input.destinationRequestChannelId,
     sourceMessageIds: input.sourceMessageIds,
@@ -87,8 +141,25 @@ export async function persistForwardBundle(input: {
   });
 
   return withChannelWriterFence(input.destinationRequestChannelId, async (tx) => {
+    if (senderType === "agent") {
+      // Lock the agent row BEFORE messages / channels / channel_agents so this
+      // transaction matches deleteAgent's global order (agents -> messages ->
+      // channels -> channel_agents) and cannot deadlock when forwarding to/from
+      // a DM while deleteAgent soft-deletes the agent and its DMs.
+      // FOR SHARE matches lockJointPostingAuthority so concurrent forwards by
+      // the same agent do not serialize against each other.
+      const [liveAgent] = await tx.select({ id: agents.id, assistantOwnerUserId: agents.assistantOwnerUserId })
+        .from(agents)
+        .where(and(
+          eq(agents.id, input.senderId),
+          eq(agents.serverId, input.requestServerId),
+          isNull(agents.deletedAt),
+        )).limit(1).for("share");
+      if (!liveAgent || liveAgent.assistantOwnerUserId) throw new ForwardPersistenceError("authority_changed");
+    }
+
     const [existing] = await tx.select().from(messages).where(and(
-      eq(messages.senderType, "user"),
+      eq(messages.senderType, senderType),
       eq(messages.senderId, input.senderId),
       eq(messages.randomId, input.randomId),
     )).limit(1).for("update");
@@ -103,14 +174,34 @@ export async function persistForwardBundle(input: {
       return { message: existing, replayed: true };
     }
 
+    const destinationParentChannelId = input.destinationParentChannelId ?? null;
     const authorityChannelIds = [...new Set([
       ...input.metadata.sourceAuthorityChannelIds,
       input.destinationRequestChannelId,
+      ...(destinationParentChannelId ? [destinationParentChannelId] : []),
     ])];
-    const authorityChannels = await tx.select().from(channels)
-      .where(inArray(channels.id, authorityChannelIds))
-      .for("update");
+    const authorityChannels = await lockForwardAuthorityChannels(tx, authorityChannelIds);
+    // The storage id this forward inserts into, resolved now under the
+    // destination row's lock (held FOR UPDATE just above, so the KEY SHARE
+    // re-lock waits on nothing): lockAndResolveMessageStorage. The id the
+    // caller resolved before the transaction is only compared below.
+    const destinationStorageChannelId = await lockAndResolveMessageStorage(tx, input.destinationRequestChannelId);
     const channelById = new Map(authorityChannels.map((channel) => [channel.id, channel]));
+    const destination = channelById.get(input.destinationRequestChannelId);
+    // The channel whose membership admits the post: the destination itself,
+    // or the channel holding a destination thread / task conversation.
+    const postingScope = destinationParentChannelId ? channelById.get(destinationParentChannelId) : destination;
+    // A reply's re-authorization of a Joint sender at the persistence boundary
+    // (messageService.broadcastAndDeliver takes it before anything else it
+    // locks). Here it follows the channel rows (already FOR UPDATE, so its
+    // FOR SHARE re-lock waits on nothing) and precedes the joint projection,
+    // member and channel membership rows below: the global order channel ->
+    // server -> member -> joint (J) -> channel membership. It is given the
+    // local root, not the destination: a Joint thread's local face carries no
+    // parent pointer, so a walk up from it would stop before the joint row.
+    if (destination && postingScope?.type === "joint") {
+      await lockJointPostingAuthority(postingScope.id, senderType, input.senderId, tx);
+    }
     const jointAuthorityChannelIds = authorityChannels
       .filter((channel) => channel.type === "joint")
       .map((channel) => channel.id);
@@ -129,25 +220,40 @@ export async function persistForwardBundle(input: {
       ))
       .for("update");
     const activeJointByLocalId = new Map(activeJointRows.map((row) => [row.localChannelId, row]));
-    const serverMember = await tx.select({ userId: serverMembers.userId }).from(serverMembers)
-      .where(and(
-        eq(serverMembers.serverId, input.requestServerId),
-        eq(serverMembers.userId, input.senderId),
-      )).limit(1).for("update");
-    if (serverMember.length !== 1) {
-      throw new ForwardPersistenceError("authority_changed");
+    if (senderType === "agent") {
+      // Agent row was already locked FOR SHARE and verified at transaction start.
+    } else if (input.delegatedByAgentId) {
+      // The delegation fence takes Server -> member -> Agent before channel
+      // membership rows. In particular, do not take member before Server.
+      await lockAssistantDelegatedMessageAuthority(tx, {
+        serverId: input.requestServerId, ownerUserId: input.senderId, agentId: input.delegatedByAgentId,
+      });
+    } else {
+      // FOR SHARE, as lockJointPostingAuthority takes this row: upgrading to
+      // FOR UPDATE would deadlock concurrent forwards by the same person.
+      const serverMember = await tx.select({ userId: serverMembers.userId }).from(serverMembers)
+        .where(and(
+          eq(serverMembers.serverId, input.requestServerId),
+          eq(serverMembers.userId, input.senderId),
+        )).limit(1).for("share");
+      if (serverMember.length !== 1) throw new ForwardPersistenceError("authority_changed");
     }
-    const memberships = await tx.select().from(channelHumans).where(and(
-      eq(channelHumans.userId, input.senderId),
-      inArray(channelHumans.channelId, authorityChannelIds),
-    )).for("update");
-    const joinedChannelIds = new Set(memberships.map((membership) => membership.channelId));
+    const joinedChannelIds = senderType === "agent"
+      ? new Set((await tx.select({ channelId: channelAgents.channelId }).from(channelAgents).where(and(
+        eq(channelAgents.agentId, input.senderId),
+        inArray(channelAgents.channelId, authorityChannelIds),
+      )).for("update")).map((membership) => membership.channelId))
+      : new Set((await tx.select({ channelId: channelHumans.channelId }).from(channelHumans).where(and(
+        eq(channelHumans.userId, input.senderId),
+        inArray(channelHumans.channelId, authorityChannelIds),
+      )).for("update")).map((membership) => membership.channelId));
     for (const sourceChannelId of input.metadata.sourceAuthorityChannelIds) {
       const channel = channelById.get(sourceChannelId);
       if (
         !channel
         || channel.serverId !== input.requestServerId
         || channel.deletedAt
+        || (isAllSystemChannel(channel) && !isEnabledAllChannel(channel))
         || (channel.type !== "channel" && !joinedChannelIds.has(channel.id))
         || (channel.type === "joint" && !activeJointByLocalId.has(channel.id))
         || (channel.name === "all" && channel.type !== "channel")
@@ -155,16 +261,36 @@ export async function persistForwardBundle(input: {
         throw new ForwardPersistenceError("authority_changed");
       }
     }
-    const destination = channelById.get(input.destinationRequestChannelId);
+    // RFC 077: an assistant forwarding for its owner reads its sources as the
+    // delegated actor (buildForwardedBundleMetadata); re-checked here, so a
+    // DM switch turned off since then refuses a DM source.
+    if (senderType === "user" && input.delegatedByAgentId) {
+      const policy = await readableOwnerDmPolicy({ agentId: input.delegatedByAgentId, serverId: input.requestServerId, ownerUserId: input.senderId });
+      for (const sourceChannelId of input.metadata.sourceAuthorityChannelIds) {
+        if (!await mayAssistantReadOwnerConversation(policy, channelById.get(sourceChannelId)!)) {
+          throw new ForwardPersistenceError("authority_changed");
+        }
+      }
+    }
     if (
       !destination
+      || !postingScope
       || destination.serverId !== input.requestServerId
       || destination.deletedAt
       || destination.archivedAt
-      || (destination.name !== "all" && !joinedChannelIds.has(destination.id))
-      || (destination.name === "all" && destination.type !== "channel")
-      || (destination.type === "joint"
-        && activeJointByLocalId.get(destination.id)?.canonicalChannelId !== input.destinationStorageChannelId)
+      || postingScope.serverId !== input.requestServerId
+      || postingScope.deletedAt
+      || postingScope.archivedAt
+      || isSubConversationType(destination.type) !== (destinationParentChannelId !== null)
+      || isSubConversationType(postingScope.type)
+      || (isAllSystemChannel(postingScope) && !isEnabledAllChannel(postingScope))
+      || (!isEnabledAllChannel(postingScope) && !joinedChannelIds.has(postingScope.id))
+      || (postingScope.name === "all" && postingScope.type !== "channel")
+      || (postingScope.type === "joint" && (destinationParentChannelId
+        // A joint thread: its storage is the canonical thread, checked by the
+        // route; here the local parent projection must still be active.
+        ? !activeJointByLocalId.has(postingScope.id)
+        : activeJointByLocalId.get(postingScope.id)?.canonicalChannelId !== input.destinationStorageChannelId))
     ) {
       throw new ForwardPersistenceError("authority_changed");
     }
@@ -225,7 +351,7 @@ export async function persistForwardBundle(input: {
       const { sourceHostMessageId, ...publicItem } = item;
       const attachmentSnapshots = (item.attachmentSnapshots ?? []).map((snapshot) => {
         const source = sourceById.get(snapshot.sourceProjectionId);
-        const object = source?.objectId ? objectById.get(source.objectId) : null;
+        const object = source ? objectById.get(source.objectId) : null;
         if (
           !source
           || !source.messageId
@@ -242,21 +368,14 @@ export async function persistForwardBundle(input: {
           id: projectionId,
           objectId: object.id,
           messageId: null,
-          pendingChannelId: input.destinationStorageChannelId,
+          pendingChannelId: destinationStorageChannelId,
           createdById: input.senderId,
-          createdByType: "user",
+          createdByType: senderType,
           messagePosition: messagePosition++,
-          channelId: input.destinationStorageChannelId,
+          channelId: destinationStorageChannelId,
           uploaderId: object.uploaderId,
           uploaderType: object.uploaderType,
           filename: snapshot.filename,
-          mimeType: object.mimeType,
-          sizeBytes: object.sizeBytes,
-          storageKey: object.storageKey,
-          thumbnailKey: object.thumbnailKey,
-          contentHash: object.contentHash,
-          width: object.width,
-          height: object.height,
         });
         return {
           id: projectionId,
@@ -265,7 +384,7 @@ export async function persistForwardBundle(input: {
           sizeBytes: object.sizeBytes,
           width: object.width,
           height: object.height,
-        };
+        } satisfies ForwardedBundleAttachmentSnapshot;
       });
       return {
         ...publicItem,
@@ -280,15 +399,32 @@ export async function persistForwardBundle(input: {
       forwardRequestFingerprint: fingerprint,
     };
 
-    const insertRows = await tx.insert(messages).values({
-      channelId: input.destinationStorageChannelId,
-      senderType: "user",
+    // A reply's outbound (Slack Bridge) admission, right before the insert as
+    // a reply takes it, with the decision the shared classifier gives this
+    // message. Its authority row is a Joint thread's local parent, otherwise
+    // the requested conversation (messageService.broadcastAndDeliver).
+    await lockOrdinaryMessageExternalDeliveryAdmission({
+      executor: tx,
+      authorityChannelId: destinationParentChannelId && destinationStorageChannelId !== input.destinationRequestChannelId
+        ? destinationParentChannelId
+        : input.destinationRequestChannelId,
+      requestedChannelId: input.destinationRequestChannelId,
+      canonicalConversationId: destinationStorageChannelId,
+      decision: classifyOrdinaryMessageExternalProjection({ senderType, messageType: "chat", actionMetadata: publicMetadata }),
+    });
+    if (postingScope.type === "dm") {
+      await assertDmHumanPeersAreMembers(tx, destinationStorageChannelId, senderType, input.senderId);
+    }
+    const insertRows = await insertMessageBody(tx, {
+      channelId: destinationStorageChannelId,
+      senderType,
       senderId: input.senderId,
       randomId: input.randomId,
       content: input.content,
       messageType: "chat",
       searchText: buildSearchText(input.content),
       actionMetadata: publicMetadata,
+      ...(senderType === "user" && input.delegatedByAgentId ? { delegatedByAgentId: input.delegatedByAgentId } : {}),
     }).onConflictDoNothing().returning();
     const [message] = insertRows;
     if (!message) {
@@ -301,11 +437,18 @@ export async function persistForwardBundle(input: {
         messageId: message.id,
         pendingChannelId: null,
       })));
+      // Each forwarded copy holds the shared bytes on its own; the source
+      // objects are locked FOR UPDATE and checked active above.
+      await addAttachmentObjectHoldsWithExecutor(tx, destinationProjectionRows.map((projection) => ({
+        holderType: "attachment" as const,
+        holderId: projection.id!,
+        objectId: projection.objectId,
+      })));
     }
     await tx.update(userChannelInboxStates)
       .set({ doneAt: null, updatedAt: currentDate() })
       .where(and(
-        eq(userChannelInboxStates.channelId, input.destinationStorageChannelId),
+        eq(userChannelInboxStates.channelId, destinationStorageChannelId),
         isNotNull(userChannelInboxStates.doneAt),
       ));
     return { message, replayed: false };

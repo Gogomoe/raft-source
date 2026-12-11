@@ -9,6 +9,7 @@ import {
   PRO_PACK_ANNUAL_USD,
   PRO_PACK_HUMAN_SEATS,
   PRO_PACK_MONTHLY_USD,
+  PRO_PRICING_RULES,
   PRO_SEAT_MONTHLY_USD,
   PRO_SINGLE_FILE_UPLOAD_LIMIT_BYTES,
   TRIAL_END_DATE,
@@ -24,10 +25,11 @@ import {
   getBillingCapacityLimitState,
   getBillingUsage,
   getEffectiveLimits,
-  getFinitePlanLimitExcess,
   getSingleFileUploadLimitBytes,
   getSingleFileUploadLimitLabel,
+  isProPricing,
   isTrialActive,
+  seatTenths,
 } from "./index";
 
 test("Pro pricing follows single seat semantics", () => {
@@ -40,17 +42,17 @@ test("Pro pricing follows single seat semantics", () => {
   assert.equal(PRO_PACK_HUMAN_SEATS, 1);
   assert.equal(PRO_PACK_AGENT_SEATS, 10);
 
-  assert.equal(calculateProPackQuantity(1, 0), 1);
-  assert.equal(calculateProPackQuantity(1, 10), 2);
-  assert.equal(calculateProPackQuantity(2, 10), 3);
-  assert.equal(calculateProPackQuantity(1, 25), 4);
-  assert.equal(calculateProPackQuantity(3, 25), 6);
+  assert.equal(calculateProPackQuantity(1, 0, "seat_v1"), 1);
+  assert.equal(calculateProPackQuantity(1, 10, "seat_v1"), 2);
+  assert.equal(calculateProPackQuantity(2, 10, "seat_v1"), 3);
+  assert.equal(calculateProPackQuantity(1, 25, "seat_v1"), 4);
+  assert.equal(calculateProPackQuantity(3, 25, "seat_v1"), 6);
   assert.equal(calculateAgentSeatBlockQuantity(0), 0);
   assert.equal(calculateAgentSeatBlockQuantity(1), 1);
   assert.equal(calculateAgentSeatBlockQuantity(12), 2);
   assert.equal(formatProAgentSeatFraction(), "0.1");
 
-  assert.deepEqual(calculateProMonthlyPrice(1), {
+  assert.deepEqual(calculateProMonthlyPrice(1, "seat_v1"), {
     billingInterval: "monthly",
     monthlyUsd: 10,
     annualUsd: null,
@@ -63,7 +65,7 @@ test("Pro pricing follows single seat semantics", () => {
     agentSeatQuantity: 10,
     agentSeatBlockQuantity: 1,
   });
-  assert.deepEqual(calculateProMonthlyPrice(3), {
+  assert.deepEqual(calculateProMonthlyPrice(3, "seat_v1"), {
     billingInterval: "monthly",
     monthlyUsd: 30,
     annualUsd: null,
@@ -76,7 +78,7 @@ test("Pro pricing follows single seat semantics", () => {
     agentSeatQuantity: 30,
     agentSeatBlockQuantity: 3,
   });
-  assert.deepEqual(calculateProSeatPrice(2, 12, "monthly"), {
+  assert.deepEqual(calculateProSeatPrice(2, 12, "monthly", "seat_v1"), {
     billingInterval: "monthly",
     monthlyUsd: 40,
     annualUsd: null,
@@ -89,7 +91,7 @@ test("Pro pricing follows single seat semantics", () => {
     agentSeatQuantity: 40,
     agentSeatBlockQuantity: 2,
   });
-  assert.deepEqual(calculateProPrice(2, "annual"), {
+  assert.deepEqual(calculateProPrice(2, "annual", "seat_v1"), {
     billingInterval: "annual",
     monthlyUsd: 17.6,
     annualUsd: 211.2,
@@ -107,13 +109,13 @@ test("Pro pricing follows single seat semantics", () => {
 test("billing capacity helper centralizes human and agent seat increments", () => {
   const capacity = { maxHumans: -1, maxAgents: -1, maxUniversalSeats: 1 };
 
-  assert.deepEqual(getBillingUsage(1, 0), {
+  assert.deepEqual(getBillingUsage(1, 0, "seat_v1"), {
     humans: 1,
     agents: 0,
     universalSeats: 1,
   });
-  assert.equal(getBillingCapacityLimitState(capacity, getBillingUsage(0, 9), "agent").reached, false);
-  const agentLimit = getBillingCapacityLimitState(capacity, getBillingUsage(0, 10), "agent");
+  assert.equal(getBillingCapacityLimitState(capacity, getBillingUsage(0, 9, "seat_v1"), "agent", "seat_v1").reached, false);
+  const agentLimit = getBillingCapacityLimitState(capacity, getBillingUsage(0, 10, "seat_v1"), "agent", "seat_v1");
   assert.deepEqual(agentLimit, {
     reached: true,
     limitType: "universal",
@@ -123,7 +125,7 @@ test("billing capacity helper centralizes human and agent seat increments", () =
   });
   assert.equal(formatBillingCapacityLimitMessage("agent", agentLimit, "Pro", " Upgrade for more."), "Seat limit reached (1/1 on Pro plan). Upgrade for more.");
 
-  const humanLimit = getBillingCapacityLimitState(capacity, getBillingUsage(1, 0), "human");
+  const humanLimit = getBillingCapacityLimitState(capacity, getBillingUsage(1, 0, "seat_v1"), "human", "seat_v1");
   assert.deepEqual(humanLimit, {
     reached: true,
     limitType: "universal",
@@ -132,6 +134,21 @@ test("billing capacity helper centralizes human and agent seat increments", () =
     nextUsage: 2,
   });
   assert.equal(formatBillingCapacityLimitMessage("human", humanLimit, "Pro"), "Seat limit reached (1/1 on Pro plan).");
+});
+
+test("seat math counts tenths, so agents fill a seat exactly", () => {
+  const capacity = { maxHumans: -1, maxAgents: -1, maxUniversalSeats: 3 };
+
+  // 0.1 × 19 drifts to 2.9000000000000004 in floating point; tenths don't.
+  assert.equal(getBillingUsage(1, 19, "seat_v1").universalSeats, 2.9);
+  assert.equal(getBillingCapacityLimitState(capacity, getBillingUsage(1, 19, "seat_v1"), "agent", "seat_v1").reached, false);
+  const full = getBillingCapacityLimitState(capacity, getBillingUsage(1, 20, "seat_v1"), "agent", "seat_v1");
+  assert.equal(full.reached, true);
+  assert.equal(full.usage, 3);
+  assert.equal(full.nextUsage, 3.1);
+  assert.equal(formatBillingCapacityLimitMessage("agent", full, "Pro"), "Seat limit reached (3/3 on Pro plan).");
+
+  assert.equal(getBillingCapacityLimitState(capacity, getBillingUsage(0, 29, "seat_v1"), "agent", "seat_v1").reached, false);
 });
 
 test("billing capacities reflect Free Pro Founder contract", () => {
@@ -170,13 +187,6 @@ test("billing capacities reflect Free Pro Founder contract", () => {
     maxAgents: -1,
     maxUniversalSeats: 1,
   });
-});
-
-test("plan limit excess treats negative limits as unlimited", () => {
-  assert.equal(getFinitePlanLimitExcess(3, -1), 0);
-  assert.equal(getFinitePlanLimitExcess(1, -1), 0);
-  assert.equal(getFinitePlanLimitExcess(4, 3), 1);
-  assert.equal(getFinitePlanLimitExcess(3, 3), 0);
 });
 
 test("full-featured trial remains active through June 22 in every time zone", () => {
@@ -266,4 +276,38 @@ test("active full-featured trial keeps Free workspaces unlimited until the trial
   assert.equal(getEffectiveLimits("free", duringTrial).maxAgents, -1);
   assert.equal(getBillingCapacity({ plan: "free" }, duringTrial).maxAgents, -1);
   assert.equal(canUseProBillingFeatures("free", duringTrial), true);
+});
+
+test("person_v2 counts people only: agents take no seat, $20 a person (task #proj-commercial:#35)", () => {
+  assert.equal(seatTenths(1, 50, "person_v2"), 10);
+  assert.equal(seatTenths(1, 50, "seat_v1"), 60);
+  assert.equal(calculateProPackQuantity(1, 50, "person_v2"), 1);
+  assert.equal(calculateProPackQuantity(3, 0, "person_v2"), 3);
+
+  // One person, fifty agents, one seat: another agent fits, another person does not.
+  const capacity = getBillingCapacity({ plan: "pro", proPackQuantity: 1 });
+  const usage = getBillingUsage(1, 50, "person_v2");
+  assert.equal(usage.universalSeats, 1);
+  assert.equal(getBillingCapacityLimitState(capacity, usage, "agent", "person_v2").reached, false);
+  assert.equal(getBillingCapacityLimitState(capacity, usage, "human", "person_v2").reached, true);
+  // The same server under seat_v1 is far over its seat.
+  assert.equal(getBillingCapacityLimitState(capacity, getBillingUsage(1, 50, "seat_v1"), "agent", "seat_v1").reached, true);
+
+  const monthly = calculateProPrice(3, "monthly", "person_v2");
+  assert.equal(monthly.monthlyUsd, 60);
+  assert.equal(monthly.annualUsd, null);
+  const annual = calculateProPrice(3, "annual", "person_v2");
+  assert.equal(annual.monthlyUsd, 52.8);
+  assert.equal(annual.annualUsd, 633.6);
+  assert.equal(annual.discountPercent, 12);
+
+  const seatPrice = calculateProSeatPrice(2, 30, "monthly", "person_v2");
+  assert.equal(seatPrice.seatQuantity, 2);
+  assert.equal(seatPrice.monthlyUsd, 40);
+  assert.equal(seatPrice.agentSeatBlockQuantity, 0);
+
+  assert.equal(PRO_PRICING_RULES.person_v2.minCheckoutSeats, 1);
+  assert.equal(PRO_PRICING_RULES.seat_v1.minCheckoutSeats, 2);
+  assert.equal(isProPricing("person_v2"), true);
+  assert.equal(isProPricing("v2"), false);
 });

@@ -1,10 +1,11 @@
-import { spawnRuntimeChild } from "./runtimeChild";
-import type { AgentConfig, AxSurfaceText } from "@botiverse/raft-shared";
+import { spawnRuntimeChild, takeEarlyChildEvents } from "./runtimeChild";
+import { hydrateRuntimeConfig, runtimeConfigToLaunchFields, type AgentConfig, type AxSurfaceText, type RuntimeModelSourceOutcome } from "@botiverse/raft-shared";
 import type { RuntimeDriver, SpawnContext, SpawnResult, ParsedEvent, RuntimeProbeResult } from "./types";
 import { buildCliTransportSystemPrompt, prepareCliTransport } from "./cliTransport";
 import { ClaudeEventNormalizer } from "./claudeEventNormalizer";
 import { assertClaudeStartupPayloadWithinBudget } from "./claudeInputBudget";
 import { buildClaudeArgs, buildClaudeManagedMcpConfig, buildClaudeSpawnSpec, probeClaude, probeClaudeLaunch, resolveClaudeLaunchCommand, resolveClaudeLaunchCommandAsync, writeClaudeSystemPromptFile } from "./claudeLaunch";
+import { detectClaudeModelSource } from "./claudeModels";
 import { ProbeChildError } from "./probeChild";
 import {
   buildClaudeProviderIsolationEnv,
@@ -18,6 +19,9 @@ import {
   prepareManagedMcpRuntimeProxy,
   writeManagedMcpRuntimeConfigFile,
 } from "../managedMcpRuntimeProxy";
+import { continuationAnswerRunnerForLaunch } from "../continuationAnswerTool";
+import { CONTINUATION_ANSWER_TOOL_NAME, RAFT_CONTINUATION_TOOL_ENV } from "@botiverse/raft-shared/src/continuations/index";
+import path from "node:path";
 
 export {
   buildClaudeArgs,
@@ -26,10 +30,28 @@ export {
   CLAUDE_DESKTOP_CLI_SYSTEM_PATH,
   CLAUDE_DISALLOWED_TOOLS,
   probeClaude,
+  readClaudeInstallationAsync,
   resolveClaudeCommand,
   resolveClaudeLaunchCommand,
+  resolveClaudeLaunchCommandAsync,
 } from "./claudeLaunch";
-export { buildClaudeProviderIsolationEnv } from "./claudeProviderIsolation";
+export { assertClaudeStartupPayloadWithinBudget } from "./claudeInputBudget";
+export {
+  buildClaudeProviderIsolationEnv,
+  CLAUDE_CUSTOM_PROVIDER_HOST_ENV_KEYS,
+  isClaudeCustomProviderConfig,
+  LEGACY_CLAUDE_PROVIDER_CONFIG_DIR,
+  shouldWarnLegacyClaudeProviderConfigDir,
+} from "./claudeProviderIsolation";
+
+export function prepareClaudeCliTransport(
+  ctx: SpawnContext,
+  extraEnv: Record<string, string | undefined>,
+): ReturnType<typeof prepareCliTransport> {
+  return prepareCliTransport(ctx, extraEnv);
+}
+
+export const CLAUDE_CODE_ENTRYPOINT = "raft";
 
 export class ClaudeDriver implements RuntimeDriver {
   readonly id = "claude";
@@ -44,6 +66,9 @@ export class ClaudeDriver implements RuntimeDriver {
   } as const;
   readonly session = {
     recovery: "resume_or_fresh",
+    // ClaudeEventNormalizer emits the compaction events.
+    compaction: "reported",
+    compactionFailure: "does_not_stick",
   } as const;
   readonly model = {
     detectedModelsVerifiedAs: "launchable",
@@ -61,6 +86,8 @@ export class ClaudeDriver implements RuntimeDriver {
   // reaches a boundary; existing --resume sessions are ready at launch.
   readonly liveSessionReadyAt = "turn_end" as const;
   readonly supportsNativeStandingPrompt = true;
+  // Claude Code's `Agent` tool is not in CLAUDE_DISALLOWED_TOOLS.
+  readonly supportsSubagents = true;
   // Field receipts prove Claude Code 2.1.59 fails Raft first-run launch with the
   // thinking.type.adaptive request shape and that upgrading to 2.1.220 fixes the
   // failing install. The true minimum fixed version is unknown and may be below
@@ -75,6 +102,10 @@ export class ClaudeDriver implements RuntimeDriver {
 
   probe(): RuntimeProbeResult {
     return probeClaude();
+  }
+
+  async detectModels(): Promise<RuntimeModelSourceOutcome> {
+    return detectClaudeModelSource();
   }
 
   buildClaudeArgs(
@@ -93,7 +124,7 @@ export class ClaudeDriver implements RuntimeDriver {
     // `slock` wrapper and prepends that directory to PATH. This keeps runtime
     // behavior deterministic: agents always hit the daemon-managed CLI rather
     // than whatever `slock` binary the host machine happens to have installed.
-    const { slockDir, tokenFile, spawnEnv } = await prepareCliTransport(
+    const { slockDir, spawnEnv } = await prepareCliTransport(
       ctx,
       buildClaudeProviderIsolationEnv(ctx),
     );
@@ -106,12 +137,26 @@ export class ClaudeDriver implements RuntimeDriver {
       );
     }
     const systemPromptPath = writeClaudeSystemPromptFile(ctx.standingPrompt, slockDir);
+    // The answer tool (continuations_pilot_v0): it runs this launch's own `raft`
+    // wrapper with the environment this runtime gets, both fixed here, before
+    // the proxy hands out the launch's token. Null when the launch does not offer it.
+    const continuationRunner = continuationAnswerRunnerForLaunch({
+      config: ctx.config,
+      raftBin: path.join(slockDir, "raft"),
+      env: spawnEnv,
+      cwd: ctx.workingDirectory,
+    });
     const managedMcp = await prepareManagedMcpRuntimeProxy({
       agentId: ctx.agentId,
       launchId: ctx.launchId,
+      processInstanceId: ctx.processInstanceId,
+      readTurnOrigin: ctx.readTurnOrigin,
       serverUrl: ctx.config.serverUrl,
       agentCredentialKey: ctx.config.agentCredentialKey,
+      continuationRunner,
     });
+    // Only once the tool is really on this launch's MCP server: its pause text then names it.
+    if (managedMcp && continuationRunner) spawnEnv[RAFT_CONTINUATION_TOOL_ENV] = CONTINUATION_ANSWER_TOOL_NAME;
     const managedMcpConfigPath = managedMcp
       ? writeManagedMcpRuntimeConfigFile({
           agentId: ctx.agentId,
@@ -129,9 +174,19 @@ export class ClaudeDriver implements RuntimeDriver {
     });
 
     delete spawnEnv.CLAUDECODE;
+    // Name the client that runs this session (Claude Code records it as the
+    // transcript `entrypoint`). Overwritten, not defaulted: a daemon started
+    // from inside another Claude Code / SDK session inherits `sdk-cli` / `sdk-ts`.
+    // Headless `sdk-*` sessions were measured to use a subscription's 5-hour
+    // window ~2x faster per token (anthropics/claude-code#97074; #triage:c73bf864).
+    spawnEnv.CLAUDE_CODE_ENTRYPOINT = CLAUDE_CODE_ENTRYPOINT;
+    // Raft keeps agent memory in the workspace MEMORY.md. Claude Code's auto
+    // memory adds a second MEMORY.md under ~/.claude/projects/<slug>/memory
+    // with its own rules, so turn it off (as Qwen's managed memory is).
+    spawnEnv.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
 
     logger.info(
-      `[Agent ${ctx.agentId}] transport=cli cli=${ctx.slockCliPath} token_file=${tokenFile}`,
+      `[Agent ${ctx.agentId}] transport=cli cli=${ctx.slockCliPath}`,
     );
 
     // task #1277: the PATH lookup runs as a bounded probe child under this
@@ -168,9 +223,76 @@ export class ClaudeDriver implements RuntimeDriver {
     return this.eventNormalizer.normalizeLine(line);
   }
 
+  /**
+   * #oar-raft:#67: unattended Claude Code stream-json sessions advertise MCP
+   * `elicitation` capability and block on `control_request { subtype: "elicitation" }`
+   * until answered (verified on claude 2.1.332 for both `form` and `url` modes).
+   * Decline immediately so a user-configured external MCP server cannot hang
+   * the agent turn.
+   */
+  encodeControlResponse(line: string): string | null {
+    if (!line.includes('"control_request"')) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const msg = parsed as { type?: unknown; request_id?: unknown; request?: unknown };
+    if (msg.type !== "control_request" || typeof msg.request_id !== "string" || msg.request_id.length === 0) return null;
+    if (!msg.request || typeof msg.request !== "object" || Array.isArray(msg.request)) return null;
+    if ((msg.request as { subtype?: unknown }).subtype !== "elicitation") return null;
+    return JSON.stringify({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: msg.request_id,
+        response: { action: "decline" },
+      },
+    });
+  }
+
   get currentSessionId(): string | null {
     return this.eventNormalizer.currentSessionId;
   }
+
+  /**
+   * task #25 step 2: Claude Code's stream-json interrupt. Checked on 2.1.299:
+   * the turn ends with an `error_during_execution` result, Claude kills the
+   * running tool's whole process tree (a `setsid` child included), and the
+   * process takes the next message.
+   */
+  encodeInterruptRequest(): string {
+    this.eventNormalizer.noteInterruptRequested();
+    this.interruptRequests += 1;
+    return JSON.stringify({
+      type: "control_request",
+      request_id: `raft-interrupt-${this.interruptRequests}`,
+      request: { subtype: "interrupt" },
+    });
+  }
+
+  private interruptRequests = 0;
+
+  /**
+   * #proj-runtime:#41: Claude Code's `stop_task` control request stops one
+   * task by its `task_id` (the `task_started` envelope's, kept as the
+   * subagent's `SubagentLineage.taskId`). Checked on 2.1.304, without an
+   * initialize: a background or a foreground subagent ends with
+   * `task_notification` status `stopped`; the agent's turn and its other
+   * subagents carry on. Its control_response is not read.
+   */
+  encodeSubagentInterruptRequest(subagentTaskId: string): string {
+    this.subagentStopRequests += 1;
+    return JSON.stringify({
+      type: "control_request",
+      request_id: `raft-stop-task-${this.subagentStopRequests}`,
+      request: { subtype: "stop_task", task_id: subagentTaskId },
+    });
+  }
+
+  private subagentStopRequests = 0;
 
   encodeStdinMessage(
     text: string,
@@ -190,9 +312,29 @@ export class ClaudeDriver implements RuntimeDriver {
   buildSystemPrompt(config: AgentConfig, _agentId: string): AxSurfaceText {
     return buildCliTransportSystemPrompt(config, {
       extraCriticalRules: [],
-      // Claude Code's `Agent` tool is not in CLAUDE_DISALLOWED_TOOLS.
-      supportsSubagents: true,
+      supportsSubagents: this.supportsSubagents,
     });
   }
 
+}
+
+/**
+ * #wg-runtime-form:#22: how to start a side-question fork of a Claude agent's
+ * session (agentSideAsk.ts): the provider env its own model call uses (a
+ * custom provider's, with the host's provider env cleared), and the command
+ * for `args` with Windows shims resolved.
+ */
+export function claudeSideQuestionProviderEnv(config: AgentConfig): Record<string, string | undefined> {
+  return {
+    ...buildClaudeProviderIsolationEnv({ config } as SpawnContext),
+    ...(runtimeConfigToLaunchFields(hydrateRuntimeConfig(config)).envVars ?? {}),
+  };
+}
+
+/** Start the fork as a runtime child in the agent's workspace (disarms the 10s RuntimeSession orphan guard since SideQuestionRunner owns its lifecycle synchronously). */
+export function startClaudeSideQuestion(config: AgentConfig, args: string[], env: NodeJS.ProcessEnv, cwd: string): import("node:child_process").ChildProcess {
+  const spec = buildClaudeSpawnSpec(resolveClaudeLaunchCommand(config, { env }), args, { env });
+  const child = spawnRuntimeChild(spec.command, spec.args, { cwd, env: (spec.env ?? env) as NodeJS.ProcessEnv, stdio: ["pipe", "pipe", "pipe"], shell: false });
+  takeEarlyChildEvents(child);
+  return child;
 }

@@ -33,6 +33,24 @@
 // (for example telemetry, automation, or shared app state) and then extend this
 // closed union with that consumer's contract.
 
+/**
+ * Why an approval used a device code instead of the loopback redirect
+ * (loopback login design §6, §9). Also sent as `loginFallbackReason` on the
+ * device-code authorize it starts; the Server keeps it on the row
+ * (`device_authorizations.login_fallback_reason`, audit only).
+ */
+export type LoginModeFallbackReason =
+  | "ssh"
+  | "no_display"
+  | "wsl"
+  | "no_tty"
+  | "bind_failed"
+  | "browser_open_failed"
+  | "server_unsupported"
+  | "user_chose_code"
+  | "no_grant"
+  | "flag";
+
 export type ComputerApiEvent =
   // --- login (LoginService) ---
   | {
@@ -45,13 +63,42 @@ export type ComputerApiEvent =
       // Server-provided integer seconds — kept for adapters that render a
       // human-style "expires in Xs" line (CLI's case).
       expiresInSeconds: number;
+      // Only when the authorize carried `--pair`: whether the server linked
+      // this request to the Add Computer window the command came from (it
+      // can be approved there; the code still works). Never the pairing id.
+      paired?: boolean;
     }
   | { kind: "login.polling" }
   | { kind: "login.approved"; userId: string; sessionPath: string }
+  // How this approval is completed (loopback login design §6, §9): by the
+  // browser on this machine coming back to a loopback listener, or by a code
+  // typed on the approval page, with why loopback was not used. Consumer: the
+  // CLI's trace (`computer.login.mode`) and its one-line reason.
+  | { kind: "login.mode"; mode: "loopback" }
+  | { kind: "login.mode"; mode: "device_code"; reason: LoginModeFallbackReason }
+  // Loopback: the approval page was opened in this machine's browser; the
+  // approval finishes here on its own. `canSwitchToCode`: the presenter may
+  // offer a code instead (the caller passed a switch signal).
+  | {
+      kind: "login.loopback-waiting";
+      approvalUrl: string;
+      expiresAt: string;
+      expiresInSeconds: number;
+      canSwitchToCode: boolean;
+    }
+  // Loopback outcome as the browser reported it (design §9). `state_mismatch`
+  // is a stray callback that was ignored; the wait goes on. Consumer: the
+  // CLI's trace (`computer.login.loopback.result`).
+  | { kind: "login.loopback.result"; result: "approved" | "denied" | "expired"; msToResult: number }
+  | { kind: "login.loopback.result"; result: "state_mismatch" }
 
   // --- attach (AttachService) ---
   | { kind: "attach.attaching"; serverSlug: string }
   | { kind: "attach.preflight"; resumed: boolean }
+  // The server is older than one-time attach approvals: it answered the
+  // approval with a user session (written like `login` used to), and attach
+  // carries on with that session.
+  | { kind: "attach.session-fallback"; sessionPath: string }
   | {
       kind: "attach.attached";
       serverId: string;
@@ -66,10 +113,16 @@ export type ComputerApiEvent =
   | { kind: "start.starting"; managedTargets: string[]; attachedCount: number; foreground: boolean }
   | { kind: "start.already_running"; servicePid: number; managedTargets: string[]; attachedCount: number }
   | { kind: "start.running"; managedTargets: string[]; attachedCount: number }
-  | { kind: "start.spawned"; servicePid: number; managedTargets: string[]; attachedCount: number }
+  // `supervisorUnit`: started through the systemd unit that owns the service (task #917), not spawned detached.
+  | { kind: "start.spawned"; servicePid: number; managedTargets: string[]; attachedCount: number; supervisorUnit?: string }
+  // Linux: the detached service will be stopped with the caller's login session (task #37).
+  | { kind: "start.logind_session_risk"; risk: { sessionScope: string; user: string; linger: boolean | null } }
   | { kind: "start.ready"; ready: Map<string, number>; managedTargets: string[] }
+  // Under the external installer: some runners were ready, the rest never came (acceptPartialReady).
+  | { kind: "start.partial_ready"; ready: Map<string, number>; managedTargets: string[]; notReady: string[] }
   // Unscoped start left out attachments the server has unlinked.
-  | { kind: "start.skipped_unlinked"; serverIds: string[] }
+  // `deletedServerLabels`: those whose server was deleted (`server_not_found`), by server id → `/<slug>`.
+  | { kind: "start.skipped_unlinked"; serverIds: string[]; deletedServerLabels: Record<string, string> }
   | { kind: "start.aborted"; servicePid: number; managedTargets: string[]; ready: Map<string, number> }
 
   // Best-effort host lifecycle (macOS owner record / leftover LaunchAgent
@@ -79,7 +132,8 @@ export type ComputerApiEvent =
   // --- stop (StopService) ---
   | { kind: "stop.stopping"; pid: number | null }
   | { kind: "stop.not_running" }
-  | { kind: "stop.stale_pidfile_cleared"; pid: number }
+  // `otherProgram`: the pid is alive but belongs to another program (reused); it was not signalled.
+  | { kind: "stop.stale_pidfile_cleared"; pid: number; otherProgram?: true }
   | { kind: "stop.signaled"; pid: number }
   | { kind: "stop.stopped"; pid: number }
 

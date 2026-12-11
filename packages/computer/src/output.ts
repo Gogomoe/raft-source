@@ -98,12 +98,14 @@ function fallbackNextCommand(code: string): string {
   }
   if (code.startsWith("RUNNER_") || code.startsWith("RUNNERS_")) return "raft-computer runners list";
   if (code === "NO_DAEMON_LOG") return "raft-computer logs --service";
+  if (code.startsWith("DIAGNOSTICS_")) return "raft-computer diagnostics export --since 24h";
   if (code === "NO_ATTACHMENT" || code === "INVALID_ATTACHMENT" || code === "NOT_ATTACHED") {
     return "raft-computer setup /<server>";
   }
   if (code === "CHANNEL_INVALID") return "raft-computer channel set latest";
   if (code === "NON_INTERACTIVE_SETUP_REQUIRES_FLAGS") return "raft-computer setup /<server>";
   if (code === "CONCURRENT_OPERATION") return "raft-computer status";
+  if (code.startsWith("DETACH_")) return "raft-computer status";
   if (code === "MUTATION_LOCK_COMPROMISED") return "raft-computer doctor";
   return "raft-computer doctor";
 }
@@ -116,10 +118,15 @@ function stateGuarantee(code: string): string {
   if (code === "CONCURRENT_OPERATION") return "This command did not start because another Computer operation is already running.";
   if (code === "MUTATION_LOCK_COMPROMISED") return "The command stopped after losing its mutation lock; completion was not confirmed.";
   if (code === "MIGRATION_LOCAL_EVIDENCE_UNMATCHED") return "Nothing was changed on this computer.";
+  if (code === "HOSTING_COMPUTER_REFUSED") return "Nothing was changed: the command was refused before it started.";
+  if (code === "DETACH_LOCAL_CLEANUP_FAILED") {
+    return "The server revoked this machine's key; some local files for that server were not removed.";
+  }
+  if (code.startsWith("DETACH_")) return "No local Computer state was changed; what the server did is said above.";
   if (code.startsWith("MIGRATION_") || code.startsWith("MIGRATE_") || code.startsWith("LEGACY_")) {
     return "Setup stopped before changing local Computer state.";
   }
-  if (code === "NO_DAEMON_LOG" || code === "NO_ATTACHMENT" || code === "INVALID_ATTACHMENT" || code === "NOT_ATTACHED") {
+  if (code === "NO_DAEMON_LOG" || code === "NO_ATTACHMENT" || code === "INVALID_ATTACHMENT" || code === "NOT_ATTACHED" || code.startsWith("DIAGNOSTICS_")) {
     return "No local Computer state was changed.";
   }
   return "No local Computer state change was confirmed by this command.";

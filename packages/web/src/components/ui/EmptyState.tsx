@@ -1,3 +1,4 @@
+import { createElement } from "react";
 import type { HTMLAttributes, ReactNode } from "react";
 import {
   EmptyState,
@@ -7,6 +8,7 @@ import {
   EmptyStateIcon,
   EmptyStateTitle,
 } from "@botiverse/raft-ui";
+import type { HelperText } from "@botiverse/raft-ui";
 
 /**
  * Canonical empty-state primitive — used everywhere a surface needs to say
@@ -38,11 +40,21 @@ import {
  * source for the banned classes so the soft-frame look can't be
  * resurrected accidentally.
  */
+type TitleRenderProps = HTMLAttributes<HTMLElement>;
+const TITLE_HEADING_RENDER = {
+  h2: (props: TitleRenderProps) => createElement("h2", props),
+  h3: (props: TitleRenderProps) => createElement("h3", props),
+} as const;
+
 export interface EmptyStateProps extends Omit<HTMLAttributes<HTMLDivElement>, "title"> {
   icon: ReactNode;
   title: ReactNode;
-  description?: ReactNode;
+  /** A `helperText(…)` that names its reason; most empty states need none. */
+  description?: HelperText;
   action?: ReactNode;
+  /** The title's heading level when the empty state is the area's only
+   *  content (Raft DS › EmptyState: then its title is a heading). */
+  titleHeading?: "h2" | "h3";
 }
 
 export default function AppEmptyState({
@@ -50,6 +62,7 @@ export default function AppEmptyState({
   title,
   description,
   action,
+  titleHeading,
   className = "",
   ...props
 }: EmptyStateProps) {
@@ -62,7 +75,7 @@ export default function AppEmptyState({
         {icon}
       </EmptyStateIcon>
       <EmptyStateContent>
-        <EmptyStateTitle>{title}</EmptyStateTitle>
+        <EmptyStateTitle render={titleHeading ? TITLE_HEADING_RENDER[titleHeading] : undefined}>{title}</EmptyStateTitle>
         {description ? <EmptyStateDescription>{description}</EmptyStateDescription> : null}
       </EmptyStateContent>
       {action ? <EmptyStateActions>{action}</EmptyStateActions> : null}

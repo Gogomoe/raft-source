@@ -1,54 +1,41 @@
 import { useCallback, useMemo } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
+import { useOwnAssistantDmId } from "../assistant/assistantClient";
 import { useServerStore } from "../store/serverStore";
-import { readTabMemory } from "./useTabRouteMemory";
+import { railModeForPath } from "../navigation/surfaces";
+import type { RailMode } from "../navigation/surfaces";
+import { placeFor } from "./placeMemory";
 import { useLiveLocation } from "./useLiveLocation";
-import { resolveSearchOverlayBackground, searchEntryState } from "../components/search/searchOverlayLocation";
+import { resolveSearchOverlayBackground, searchEntryState } from "../features/search/searchOverlayLocation";
 
 // The left navigation rail surfaces a fixed set of modes; the entire left
 // column (rail button highlight + sidebar content + sidebar header text)
-// derives from a SINGLE value.
-//
-// Source of truth: the URL **path**. No query parameter ever expresses rail
-// mode — older `?sidebarTab=` and `?tab=` signals are normalized away by
-// useRailLegacyRedirect on entry.
+// derives from a SINGLE value: the URL path, read through the route table
+// (navigation/surfaces.ts).
 //
 // `search` is the only mode that takes over the full main area (no Sidebar
 // visible) — same shape as `tasks`. Per stdrc #proj-uiux:c2313b1d task #311
 // 2026-05-25: Search entry promoted to the Rail's first button + opens a
 // fullscreen search page.
-export type RailMode = "search" | "activity" | "chat" | "members" | "computers" | "tasks" | "settings";
+export type { RailMode };
 
 // Back-compat alias for callers that only care about the chat/members
 // distinction inside the chat-or-members surface (e.g. existing tests).
 export type SidebarTab = "chat" | "members";
 
-function deriveRailModeFromPath(pathname: string, pathBase: string): RailMode {
-  if (!pathBase) return "chat";
-  if (pathname === `${pathBase}/search` || pathname.startsWith(`${pathBase}/search/`)) return "search";
-  if (pathname === `${pathBase}/activity` || pathname.startsWith(`${pathBase}/activity/`)) return "activity";
-  // Legacy /inbox still maps to the activity rail mode so the rail button stays
-  // highlighted during the /inbox→/activity redirect tick.
-  if (pathname === `${pathBase}/inbox` || pathname.startsWith(`${pathBase}/inbox/`)) return "activity";
-  if (pathname.replace(/\/$/, "") === `${pathBase}/raftbench`) return "settings";
-  if (pathname.startsWith(`${pathBase}/settings`)) return "settings";
-  if (pathname.startsWith(`${pathBase}/release-notes`)) return "settings";
-  if (pathname === `${pathBase}/tasks` || pathname.startsWith(`${pathBase}/tasks/`)) return "tasks";
-  if (pathname.startsWith(`${pathBase}/computer/`)) return "computers";
-  if (pathname.startsWith(`${pathBase}/machine/`)) return "computers"; // legacy
-  if (pathname === `${pathBase}/computers` || pathname.startsWith(`${pathBase}/computers/`)) return "computers";
-  if (pathname.startsWith(`${pathBase}/agent/`)) return "members";
-  if (pathname.startsWith(`${pathBase}/human/`)) return "members";
-  if (pathname === `${pathBase}/members` || pathname.startsWith(`${pathBase}/members/`)) return "members";
-  return "chat";
+/** The Saved page, `/s/<slug>/saved` (or under it). */
+export function isSavedPagePath(pathname: string, pathBase: string): boolean {
+  return !!pathBase && (pathname === `${pathBase}/saved` || pathname.startsWith(`${pathBase}/saved/`));
 }
 
 export function useRailMode() {
   const location = useLocation();
   const navigate = useNavigate();
   const serverSlug = useServerStore((s) => s.current?.slug ?? null);
+  const guest = useServerStore((s) => s.current?.role === "guest");
   const pathBase = serverSlug ? `/s/${serverSlug}` : "";
   const liveLocation = useLiveLocation();
+  const assistantDmId = useOwnAssistantDmId();
 
   // While the ⌘K search overlay floats over a page, the URL is /search but the
   // page behind it (and its sidebar) is the overlay's background: settings stays
@@ -56,50 +43,47 @@ export function useRailMode() {
   // sidebar fall back to the Chat channel list behind the overlay.
   const overlayBackgroundPath = resolveSearchOverlayBackground(location)?.pathname ?? null;
   const railMode = useMemo<RailMode>(
-    () => deriveRailModeFromPath(overlayBackgroundPath ?? location.pathname, pathBase),
+    () => railModeForPath(overlayBackgroundPath ?? location.pathname, pathBase),
     [overlayBackgroundPath, location.pathname, pathBase],
   );
+  // The Saved page is part of the chat mode (a member opens it from the Chat
+  // sidebar), but a Guest, who has no sidebar, opens it from its own rail
+  // entry, which shows selected here instead of Chat.
+  const savedPage = isSavedPagePath(overlayBackgroundPath ?? location.pathname, pathBase);
   // Where the user actually is: `search` while the overlay floats over a page,
   // where railMode names the page behind it. Telemetry reads it to tell a
   // click on the current surface (nav_entry_selected `was_active`).
   const currentMode = useMemo<RailMode>(
-    () => deriveRailModeFromPath(location.pathname, pathBase),
+    () => railModeForPath(location.pathname, pathBase),
     [location.pathname, pathBase],
   );
 
+  // Every tab lands on its place (placeMemory): the page last left in it,
+  // with its own filters and view, never a pane over it; a Guest's Chat and
+  // the tabs with nothing remembered land on their home. A list page lands
+  // clean even when it is the page you are on; re-selecting Chat on the
+  // conversation you are on keeps its address (dropping a `msg` there would
+  // reload the channel, and its panes are the conversation's own).
   const selectRailMode = useCallback((mode: RailMode) => {
     if (!serverSlug) {
       navigate("/");
       return;
     }
-    const base = `/s/${serverSlug}`;
-    // Search and Activity are intentionally NOT route-memorized — every
-    // entry should start at the canonical landing (`/search` with no query;
-    // `/activity` showing the current activity list). Other modes restore the
-    // last-visited path so server-switch / rail-bounce doesn't clobber
-    // where the user was.
+    const place = placeFor(serverSlug, mode, { guest, assistantDmId: assistantDmId ?? null });
+    const live = liveLocation();
     if (mode === "search") {
-      navigate(`${base}/search`, {
+      navigate(place, {
         // Desktop: the rail entry is the ⌘K overlay too (task #96); web keeps full page.
         // The page at click time, not the rendered one (useLiveLocation).
-        state: searchEntryState(liveLocation(), { searchEntry: "rail" }),
+        state: searchEntryState(live, { searchEntry: "rail" }),
       });
       return;
     }
-    if (mode === "activity") {
-      navigate(`${base}/activity`);
-      return;
-    }
-    const remembered = readTabMemory(serverSlug, mode);
-    const fallback = mode === "chat" ? base
-      : mode === "members" ? `${base}/members`
-      : mode === "computers" ? `${base}/computers`
-      : mode === "tasks" ? `${base}/tasks`
-      : `${base}/settings/account`;
-    navigate(remembered ?? fallback);
-  }, [liveLocation, serverSlug, navigate]);
+    const sameConversation = mode === "chat" && place.split("?", 1)[0] === live.pathname;
+    navigate(sameConversation ? `${live.pathname}${live.search}` : place);
+  }, [assistantDmId, guest, liveLocation, serverSlug, navigate]);
 
-  return { railMode, currentMode, selectRailMode };
+  return { railMode, currentMode, selectRailMode, savedPage };
 }
 
 // Back-compat shim for callers that only need chat-vs-members. New code

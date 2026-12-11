@@ -116,9 +116,10 @@ interface ProcessTimerInternals {
   activityHeartbeat: { kind: string; timer?: ReturnType<typeof setInterval> };
   pendingTrajectory: { timer?: Timer | null } | null;
   compaction: { kind: string; watchdog?: Timer | null };
-  exit: { kind: string; stalledRecoverySigtermTimer?: Timer | null };
+  exit: { kind: string };
   runtimeErrorDeliveryBackoff: { kind: string; timer?: Timer | null };
   sessionReadyDeliveryRetry: { kind: string; scheduler?: { clearTimer(): void } };
+  pendingIdleInboxHold: { timer: Timer } | null;
 }
 
 /**
@@ -144,17 +145,18 @@ export async function releaseAgentManagerForTests(
       exit: "field",
       runtimeErrorDeliveryBackoff: "field",
       sessionReadyDeliveryRetry: "field",
+      pendingIdleInboxHold: "field",
     });
     ap.notifications.clearTimer();
     if (ap.startup.kind === "waiting" && ap.startup.timer) clearTimeout(ap.startup.timer);
     if (ap.activityHeartbeat.kind === "active") clearInterval(ap.activityHeartbeat.timer);
     if (ap.pendingTrajectory?.timer) clearTimeout(ap.pendingTrajectory.timer);
     if (ap.compaction.kind === "active" && ap.compaction.watchdog) clearTimeout(ap.compaction.watchdog);
-    if (ap.exit.kind === "live" && ap.exit.stalledRecoverySigtermTimer) clearTimeout(ap.exit.stalledRecoverySigtermTimer);
     if (ap.runtimeErrorDeliveryBackoff.kind === "backing_off" && ap.runtimeErrorDeliveryBackoff.timer) {
       clearTimeout(ap.runtimeErrorDeliveryBackoff.timer);
     }
     if (ap.sessionReadyDeliveryRetry.kind === "scheduled") ap.sessionReadyDeliveryRetry.scheduler?.clearTimer();
+    if (ap.pendingIdleInboxHold) clearTimeout(ap.pendingIdleInboxHold.timer);
   }
   m.agents.clear();
   // withManager may install a custom session-ready retry scheduler factory; it

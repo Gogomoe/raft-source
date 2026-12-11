@@ -22,7 +22,7 @@ import {
   resolveServerSetupLiveFacts,
 } from "../services/serverSetupStateService";
 
-const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
 // task #207 — the setup gate must be proven to OPEN, not only to stay shut.
 //
@@ -95,6 +95,9 @@ function makeAvailableReplicaStateStore(): ReplicaStateStore {
     compareAndSetWakeCrashLoopState: async () => true,
     setAgentRuntimeError: async () => {},
     getAgentRuntimeError: async () => null,
+    setAgentContextViewAvailability: async () => {},
+    getAgentContextViewAvailability: async () => null,
+    clearAgentContextViewAvailability: async () => {},
     setMachineMeta: async () => {},
     getMachineMeta: async () => null,
     clearMachineMeta: async () => {},
@@ -242,6 +245,7 @@ test("setup gate opens only after a computer is BOTH online and has reported run
       hostname: "gate-box",
       os: "linux",
       daemonVersion: "0.0.0-test",
+      computerVersion: "1.0.53",
     }));
 
     await waitFor(

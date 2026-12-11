@@ -1,27 +1,20 @@
 import assert from "node:assert/strict";
 import {
   buildOwnerOpenerV2Messages,
-  ONBOARDING_OPENER_V2_FEATURE_FLAG_KEY,
   ONBOARDING_DAY2_RECAP_TITLE,
   ONBOARDING_DAY2_RECAP_VERSION,
   __resetOnboardingServiceDepsForTests,
   __setOnboardingServiceDepsForTests,
   computeOnboardingDay2FireAt,
   onboardingDay2ReminderId,
+  ownerOpenerStorageKey,
   resolveOnboardingDay2Timezone,
-  triggerAgentIntroInAllChannel,
   triggerAllChannelUnlockOnboarding,
   triggerCrossChannelHint,
   triggerNewAgentAllChannelGreeting,
   triggerNewMemberOnboarding,
   triggerOwnerOnboardingOnAgentActivation,
 } from "./onboardingService";
-
-const OPENER_V2_ON = {
-  key: ONBOARDING_OPENER_V2_FEATURE_FLAG_KEY,
-  enabled: true,
-  reason: "flag_on",
-};
 
 afterEach(() => {
   __resetOnboardingServiceDepsForTests();
@@ -36,8 +29,8 @@ function makeAgent(overrides: Partial<Record<string, unknown>> = {}) {
     avatarUrl: null,
     description: "Runtime engineer",
     allChannelIntroSentAt: null,
-    // The briefing only fires for a running agent: it is a transient wake, so
-    // delivering it to a dead agent loses it while still stamping "sent".
+    // The briefing only fires for a running agent: briefing a dead agent could
+    // lose it while still stamping "sent".
     status: "active",
     sessionId: null,
     model: "sonnet",
@@ -76,11 +69,6 @@ function makeDeps(overrides: Record<string, unknown> = {}): any {
     broadcastSystemMessage: async () => {},
     deliverSystemNoticeToAgent: async () => {},
     broadcastAndDeliver: async () => {},
-    evaluateFeatureFlag: async () => ({
-      key: ONBOARDING_OPENER_V2_FEATURE_FLAG_KEY,
-      enabled: false,
-      reason: "missing_flag",
-    }),
     createOwnerOpenerArtifactAttachment: async () => ({
       id: "team-mode-attachment",
       filename: "team-mode.html",
@@ -99,6 +87,13 @@ function makeDeps(overrides: Record<string, unknown> = {}): any {
     getHostedOnboardingAgentState: async () => null,
     claimOwnerOpener: async () => new Date("2026-10-14T00:00:00Z"),
     releaseOwnerOpenerClaim: async () => {},
+    onboardingWakeRoute: async () => "unchanged",
+    holdOnboardingWake: async () => {},
+    // Computer below 1.0.68 (or unknown): the message path, as before.
+    onboardingInstructionsAsInboxItems: async () => false,
+    sendOnboardingInboxItem: async () => {
+      throw new Error("not on the inbox item path");
+    },
     ...overrides,
   };
 }
@@ -140,9 +135,19 @@ function makeServer(overrides: Record<string, unknown> = {}) {
     id: "server-1",
     ownerId: "owner-1",
     onboardingAgentId: "agent-1",
+    officialOnboardingAgentId: "agent-1",
     ...overrides,
   };
 }
+
+test("owner opener: a fresh one takes an attachments/v2 key where the dedicated bucket exists; a replay keeps its first key", () => {
+  const ids = { serverId: "s1", id: "a1", objectId: "o1" };
+  assert.equal(ownerOpenerStorageKey({ ...ids, persisted: null, dedicated: true }), "attachments/v2/s1/server/a1/o1.html");
+  // No dedicated bucket (some self-hosted deployments): the legacy key, as before.
+  assert.equal(ownerOpenerStorageKey({ ...ids, persisted: null, dedicated: false }), "s1/onboarding/a1.html");
+  // An opener made before the move stays under the key it was written with.
+  assert.equal(ownerOpenerStorageKey({ ...ids, persisted: "s1/onboarding/a1.html", dedicated: true }), "s1/onboarding/a1.html");
+});
 
 test("D2 recap uses the owner's timezone and the next calendar day's 10:00", () => {
   assert.equal(
@@ -172,122 +177,12 @@ test("D2 recap reminder title fits the fire wake and stays user-facing", () => {
   assert.doesNotMatch(ONBOARDING_DAY2_RECAP_TITLE, /invite/i);
 });
 
-test("triggerAgentIntroInAllChannel skips agents that already sent their #all intro", async () => {
-  let markAttempts = 0;
-  let delivered = false;
-
-  __setOnboardingServiceDepsForTests(makeDeps({
-    getAgent: async () => makeAgent({ allChannelIntroSentAt: new Date("2026-04-21T09:00:00.000Z") }),
-    tryMarkAllChannelIntroSent: async () => {
-      markAttempts += 1;
-      return true;
-    },
-  }) as any);
-
-  const agentOrchestrator = {
-    async deliverMessage() {
-      delivered = true;
-    },
-  } as any;
-
-  const sent = await triggerAgentIntroInAllChannel(makeIo(), agentOrchestrator, "server-1", "agent-1");
-
-  assert.equal(sent, false);
-  assert.equal(markAttempts, 0);
-  assert.equal(delivered, false);
-});
-
-test("triggerAgentIntroInAllChannel skips when server disables #all greetings", async () => {
-  let markAttempts = 0;
-  let delivered = false;
-
-  __setOnboardingServiceDepsForTests(makeDeps({
-    getServerOnboardingSettings: async () => ({
-      onboardingAgentId: null,
-      agentAllChannelGreetingEnabled: false,
-      onboardingWizardEnabled: true,
-    }),
-    tryMarkAllChannelIntroSent: async () => {
-      markAttempts += 1;
-      return true;
-    },
-  }) as any);
-
-  const agentOrchestrator = {
-    async deliverMessage() {
-      delivered = true;
-    },
-  } as any;
-
-  const sent = await triggerAgentIntroInAllChannel(makeIo(), agentOrchestrator, "server-1", "agent-1");
-
-  assert.equal(sent, false);
-  assert.equal(markAttempts, 0);
-  assert.equal(delivered, false);
-});
-
-test("triggerAgentIntroInAllChannel persists a claim and visible agent intro", async () => {
-  let addAgentCalls = 0;
-  let markAttempts = 0;
-  let sentMessage: any = null;
-
-  __setOnboardingServiceDepsForTests(makeDeps({
-    tryMarkAllChannelIntroSent: async () => {
-      markAttempts += 1;
-      return true;
-    },
-    addAgent: async () => {
-      addAgentCalls += 1;
-    },
-    broadcastAndDeliver: async (_io: any, _agentOrchestrator: any, message: Record<string, unknown>) => {
-      sentMessage = message;
-    },
-  }) as any);
-
-  const agentOrchestrator = {} as any;
-
-  const sent = await triggerAgentIntroInAllChannel(makeIo(), agentOrchestrator, "server-1", "agent-1");
-
-  assert.equal(sent, true);
-  assert.equal(markAttempts, 1);
-  assert.equal(addAgentCalls, 0, "virtual #all intro should not persist agent membership rows");
-  assert.equal(sentMessage?.channelId, "channel-all");
-  assert.equal(sentMessage?.senderType, "agent");
-  assert.equal(sentMessage?.senderId, "agent-1");
-  assert.equal(sentMessage?.senderName, "Peng");
-  assert.match(String(sentMessage?.content), /^Hi, I'm Peng\./);
-  assert.match(String(sentMessage?.content), /Runtime engineer/);
-  assert.match(String(sentMessage?.content), /What language would you like to use\?/);
-});
-
-test("triggerAgentIntroInAllChannel rolls back the claim when delivery fails", async () => {
-  let rollbackCalledWith: any = null;
-
-  __setOnboardingServiceDepsForTests(makeDeps({
-    clearAllChannelIntroSentClaim: async (agentId: string, claimedAt: Date) => {
-      rollbackCalledWith = { agentId, claimedAt };
-    },
-    broadcastAndDeliver: async () => {
-      throw new Error("daemon offline");
-    },
-  }) as any);
-
-  await assert.rejects(
-    triggerAgentIntroInAllChannel(makeIo(), {} as any, "server-1", "agent-1"),
-    /daemon offline/,
-  );
-
-  assert.equal(rollbackCalledWith?.agentId, "agent-1");
-  assert.ok(rollbackCalledWith?.claimedAt instanceof Date);
-});
-
 test("triggerNewAgentAllChannelGreeting delivers an agentic (non-canned) greeting instruction to the new agent", async () => {
   let markAttempts = 0;
   let deliveredTo: string | null = null;
   let deliveredMessage: any = null;
 
   __setOnboardingServiceDepsForTests(makeDeps({
-    evaluateFeatureFlag: async () => OPENER_V2_ON,
     tryMarkAllChannelIntroSent: async () => {
       markAttempts += 1;
       return true;
@@ -314,37 +209,11 @@ test("triggerNewAgentAllChannelGreeting delivers an agentic (non-canned) greetin
   assert.doesNotMatch(String(deliveredMessage?.content), /^Hi, I'm/);
 });
 
-test("triggerNewAgentAllChannelGreeting is opener-v2 only (no-op when flag off)", async () => {
-  let delivered = false;
-  let markAttempts = 0;
-
-  __setOnboardingServiceDepsForTests(makeDeps({
-    // default makeDeps flag is disabled
-    tryMarkAllChannelIntroSent: async () => {
-      markAttempts += 1;
-      return true;
-    },
-  }) as any);
-
-  const agentOrchestrator = {
-    async deliverMessage() {
-      delivered = true;
-    },
-  } as any;
-
-  const sent = await triggerNewAgentAllChannelGreeting(makeIo(), agentOrchestrator, "server-1", "agent-1");
-
-  assert.equal(sent, false);
-  assert.equal(markAttempts, 0);
-  assert.equal(delivered, false);
-});
-
 test("triggerNewAgentAllChannelGreeting stays silent until #all is unlocked", async () => {
   let delivered = false;
   let markAttempts = 0;
 
   __setOnboardingServiceDepsForTests(makeDeps({
-    evaluateFeatureFlag: async () => OPENER_V2_ON,
     // #all still private → not an enabled #all → ensureAllChannel returns null
     listChannels: async () => [{ id: "channel-all", name: "all", type: "private" }],
     tryMarkAllChannelIntroSent: async () => {
@@ -370,7 +239,6 @@ test("triggerNewAgentAllChannelGreeting respects the agentAllChannelGreetingEnab
   let delivered = false;
 
   __setOnboardingServiceDepsForTests(makeDeps({
-    evaluateFeatureFlag: async () => OPENER_V2_ON,
     getServerOnboardingSettings: async () => ({
       onboardingAgentId: null,
       agentAllChannelGreetingEnabled: false,
@@ -394,7 +262,6 @@ test("triggerNewAgentAllChannelGreeting skips an agent that already greeted", as
   let delivered = false;
 
   __setOnboardingServiceDepsForTests(makeDeps({
-    evaluateFeatureFlag: async () => OPENER_V2_ON,
     getAgent: async () => makeAgent({ allChannelIntroSentAt: new Date("2026-04-21T09:00:00.000Z") }),
   }) as any);
 
@@ -414,7 +281,6 @@ test("triggerNewAgentAllChannelGreeting rolls back the claim when delivery fails
   let rollbackCalledWith: any = null;
 
   __setOnboardingServiceDepsForTests(makeDeps({
-    evaluateFeatureFlag: async () => OPENER_V2_ON,
     clearAllChannelIntroSentClaim: async (agentId: string, claimedAt: Date) => {
       rollbackCalledWith = { agentId, claimedAt };
     },
@@ -433,85 +299,6 @@ test("triggerNewAgentAllChannelGreeting rolls back the claim when delivery fails
 
   assert.equal(rollbackCalledWith?.agentId, "agent-1");
   assert.ok(rollbackCalledWith?.claimedAt instanceof Date);
-});
-
-test("triggerOwnerOnboardingOnAgentActivation routes the owner onboarding instruction into #all", async () => {
-  // Per cindyz directive 2026-05-27 (#proj-onboarding:3e24c78f, task #42):
-  // owner onboarding must happen in the main #all channel — no extra private
-  // `onboarding-<owner>` channel is created. #all is a virtual channel, so the
-  // instruction broadcast can target #all directly without persisting membership.
-  const broadcasts: Array<{ channelId: string; content: string; targetAgentIds?: string[] }> = [];
-  const agentNotices: Array<{ agentId: string; channelId: string; content: string }> = [];
-  const createCalls: any[] = [];
-  const addedAgentChannels: string[] = [];
-
-  __setOnboardingServiceDepsForTests(makeDeps({
-    getServer: async () => makeServer(),
-    getMemberOnboardingPreferences: async () => ({ onboardingDmSentAt: null }),
-    getAgent: async () => makeAgent({
-      id: "agent-1",
-      serverId: "server-1",
-      name: "Cindy",
-      description: "Onboarding Assistant",
-    }),
-    tryMarkAllChannelIntroSent: async () => true,
-    getUser: async () => ({ id: "owner-1", name: "Cindy Zhao", signupSurveyCompletedAt: new Date(), signupRole: "engineering_leader" }),
-    listChannels: async () => [{ id: "channel-all", name: "all", type: "channel" }],
-    createChannel: async (...args: any[]) => {
-      createCalls.push(args);
-      return { id: "should-not-be-created", name: args[1], type: args[3] };
-    },
-    addAgent: async (channelId: string) => {
-      addedAgentChannels.push(channelId);
-    },
-    broadcastSystemMessage: async (
-      _io: any,
-      _agentOrchestrator: any,
-      channelId: string,
-      content: string,
-      opts?: { targetAgentIds?: string[] },
-    ) => {
-      broadcasts.push({ channelId, content, targetAgentIds: opts?.targetAgentIds });
-    },
-    deliverSystemNoticeToAgent: async (_orch: any, agentId: string, notice: any) => {
-      agentNotices.push({ agentId, channelId: notice.channel_id, content: notice.content });
-    },
-    updateMemberOnboardingPreferences: async () => {},
-  }) as any);
-
-  const fired = await triggerOwnerOnboardingOnAgentActivation(makeIo(), makeReminderSyncOrchestrator(), "server-1", "agent-1");
-  assert.equal(fired, true);
-
-  // No private `onboarding-<owner>` channel should have been created.
-  assert.equal(
-    createCalls.some((args) => typeof args[1] === "string" && args[1].startsWith("onboarding-")),
-    false,
-    "owner onboarding must not create an extra onboarding-<owner> channel",
-  );
-
-  // The instruction is Cindy's briefing — it names her playbook files and CLI
-  // commands. It must reach the agent WITHOUT being written into #all, where every
-  // human would read her whole prompt.
-  const ownerNotice = agentNotices.find((n) => n.channelId === "channel-all");
-  assert.ok(ownerNotice, "owner onboarding instruction must be delivered to the agent");
-  assert.equal(ownerNotice.agentId, "agent-1");
-  assert.match(ownerNotice.content, /in #all channel/);
-  assert.equal(
-    broadcasts.find((b) => b.channelId === "channel-all" && /Onboarding task/.test(b.content)),
-    undefined,
-    "the instruction must NOT be broadcast into the channel",
-  );
-
-  assert.deepEqual(addedAgentChannels, [], "virtual #all must not persist onboarding agent membership rows");
-
-  // Action-card regression guard (#proj-permission msg=f398b0d8, xxchan
-  // 2026-05-10): instruction must point Cindy at the action-card playbook.
-  // The survey answer must actually reach her, as the label she reads (not the raw id).
-  assert.match(ownerNotice.content, /their role is: Tech lead/);
-  assert.match(ownerNotice.content, /Pitch Raft and pick a starting point that fits that/);
-  assert.match(ownerNotice.content, /raft action prepare/);
-  assert.match(ownerNotice.content, /onboarding_playbook\.md/);
-  assert.match(ownerNotice.content, /onboarding_knowledge_faq\.md/);
 });
 
 // The briefing is a transient wake, not a stored message: delivered to an agent whose
@@ -544,6 +331,20 @@ test("a briefing is not sent, or marked sent, while the onboarding agent is not 
   assert.deepEqual(marked, [], "the one-shot sent flag must not be burned on a lost briefing");
 });
 
+test("the owner briefing goes only to the official onboarding agent, never to a greeter someone picked", async () => {
+  let claimed = 0;
+  __setOnboardingServiceDepsForTests(makeDeps({
+    getServer: async () => makeServer({ onboardingAgentId: "helper-1", officialOnboardingAgentId: null }),
+    getMemberOnboardingPreferences: async () => ({ onboardingDmSentAt: null }),
+    getAgent: async () => makeAgent({ id: "helper-1", name: "Helper", status: "active" }),
+    getUser: async () => ({ id: "owner-1", name: "Owner", signupSurveyCompletedAt: new Date() }),
+    claimOwnerOpener: async () => { claimed += 1; return new Date(); },
+  }) as any);
+
+  assert.equal(await triggerOwnerOnboardingOnAgentActivation(makeIo(), makeReminderSyncOrchestrator(), "server-1", "helper-1"), false);
+  assert.equal(claimed, 0, "a greeter is not Cindy: no opener is claimed for it");
+});
+
 // A transient wake to an agent that is not able to receive it is DROPPED, not queued.
 // At activation her runtime is usually still coming up, so the briefing landed in nothing
 // while the "sent" flags were stamped anyway — and Cindy, asked who she was talking to,
@@ -560,7 +361,6 @@ test("a dropped ledger wake does not count as briefed, so the next activation re
       { id: "channel-all", name: "all", type: "channel" },
       { id: "owner-channel", name: "onboarding-owner", type: "channel" },
     ],
-    evaluateFeatureFlag: async () => OPENER_V2_ON,
     broadcastAndDeliver: async () => ({ id: "message-1" }),
     getOrCreateThread: async () => ({ id: "team-mode-thread" }),
     createOwnerOpenerArtifactAttachment: async () => ({ id: "team-mode-attachment", filename: "team-mode.html" }),
@@ -581,6 +381,259 @@ test("a dropped ledger wake does not count as briefed, so the next activation re
   assert.deepEqual(marked, [], "a briefing that was dropped must not burn the one-shot sent flag");
 });
 
+function ledgerDeps(overrides: Record<string, unknown> = {}) {
+  return makeDeps({
+    getServer: async () => makeServer(),
+    getMemberOnboardingPreferences: async () => ({ onboardingDmSentAt: null }),
+    getAgent: async () => makeAgent({ id: "agent-1", name: "Cindy" }),
+    getUser: async () => ({ id: "owner-1", name: "Cindy Zhao", signupSurveyCompletedAt: new Date(), signupRole: "founder" }),
+    listChannels: async () => [
+      { id: "channel-all", name: "all", type: "channel" },
+      { id: "owner-channel", name: "onboarding-owner", type: "channel" },
+    ],
+    broadcastAndDeliver: async () => ({ id: "message-1" }),
+    getOrCreateThread: async () => ({ id: "team-mode-thread" }),
+    createOwnerOpenerArtifactAttachment: async () => ({ id: "team-mode-attachment", filename: "team-mode.html" }),
+    ...overrides,
+  });
+}
+
+test("on an unchanged runtime (Claude, Codex, ...) the ledger and the #all greeting are the same deliverMessage call as before", async () => {
+  const calls: unknown[][] = [];
+  const agentOrchestrator = {
+    async deliverMessage(...args: unknown[]) {
+      calls.push(args);
+      return { status: "queued", reason: "replayable_inbox" };
+    },
+  } as any;
+
+  __setOnboardingServiceDepsForTests(ledgerDeps());
+  assert.equal(await triggerOwnerOnboardingOnAgentActivation(makeIo(), agentOrchestrator, "server-1", "agent-1"), true);
+  __setOnboardingServiceDepsForTests(makeDeps());
+  assert.equal(await triggerNewAgentAllChannelGreeting(makeIo(), agentOrchestrator, "server-1", "agent-1"), true);
+
+  assert.deepEqual(calls.map((args) => [args.length, args[0], (args[1] as any).message_id, (args[1] as any).seq]), [
+    [2, "agent-1", "opener-v2-ledger-server-1", 0],
+    [2, "agent-1", "all-greeting-server-1-agent-1", 0],
+  ], "two arguments: no delivery options, exactly the old call");
+});
+
+test("on a per-turn runtime that is busy the ledger and the greeting are held, not delivered, and still count as sent", async () => {
+  const held: Array<{ agentId: string; kind: string; messageId: string | undefined }> = [];
+  const marked: string[] = [];
+  let released = 0;
+  const holdOnboardingWake = async (agentId: string, kind: string, message: any) => {
+    held.push({ agentId, kind, messageId: message.message_id });
+  };
+  const agentOrchestrator = {
+    async deliverMessage() {
+      throw new Error("must not be delivered while held");
+    },
+  } as any;
+
+  __setOnboardingServiceDepsForTests(ledgerDeps({
+    onboardingWakeRoute: async () => "hold",
+    holdOnboardingWake,
+    updateMemberOnboardingPreferences: async (_serverId: string, userId: string) => {
+      marked.push(userId);
+    },
+    releaseOwnerOpenerClaim: async () => {
+      released += 1;
+    },
+  }));
+  assert.equal(await triggerOwnerOnboardingOnAgentActivation(makeIo(), agentOrchestrator, "server-1", "agent-1"), true);
+  assert.deepEqual(marked, ["owner-1"], "the hold delivers it: the opener is done");
+  assert.equal(released, 0);
+
+  let claimCleared = false;
+  __setOnboardingServiceDepsForTests(makeDeps({
+    onboardingWakeRoute: async () => "hold",
+    holdOnboardingWake,
+    clearAllChannelIntroSentClaim: async () => {
+      claimCleared = true;
+    },
+  }));
+  assert.equal(await triggerNewAgentAllChannelGreeting(makeIo(), agentOrchestrator, "server-1", "agent-1"), true);
+  assert.equal(claimCleared, false, "the claim stays: the held wake is the one greeting");
+
+  assert.deepEqual(held, [
+    { agentId: "agent-1", kind: "owner_opener_ledger", messageId: "opener-v2-ledger-server-1" },
+    { agentId: "agent-1", kind: "all_channel_greeting", messageId: "all-greeting-server-1-agent-1" },
+  ]);
+});
+
+test("on a per-turn runtime whose process is idle the ledger goes transient at once", async () => {
+  const calls: unknown[][] = [];
+  const agentOrchestrator = {
+    async deliverMessage(...args: unknown[]) {
+      calls.push(args);
+      return { status: "queued", reason: "direct_dispatch" };
+    },
+  } as any;
+  __setOnboardingServiceDepsForTests(ledgerDeps({ onboardingWakeRoute: async () => "transient_now" }));
+  assert.equal(await triggerOwnerOnboardingOnAgentActivation(makeIo(), agentOrchestrator, "server-1", "agent-1"), true);
+  assert.deepEqual(calls.map((args) => [(args[1] as any).message_id, args[2]]), [["opener-v2-ledger-server-1", { transient: true }]]);
+});
+
+// Computer 1.0.68+ (#proj-runtime:#60; 1.25.3+ for a per-turn runtime,
+// #15001): both instructions are inbox items of `system.onboarding`. Nothing is
+// held or delivered as a synthetic message. Here a per-turn Cursor agent (its
+// route is `hold`) on a Computer that passes the gate.
+function inboxItemPathDeps(items: any[], overrides: Record<string, unknown> = {}) {
+  return {
+    onboardingInstructionsAsInboxItems: async (agentId: string, input: { perTurnRuntime: boolean }) => {
+      assert.equal(agentId, "agent-1");
+      assert.deepEqual(input, { perTurnRuntime: true });
+      return true;
+    },
+    sendOnboardingInboxItem: async (_deliverer: unknown, input: any) => {
+      items.push(input);
+      return { kind: "created", eventId: `event-${items.length}` };
+    },
+    // Asked only to tell a per-turn runtime (#14955's rule) for the version gate.
+    onboardingWakeRoute: async () => "hold",
+    holdOnboardingWake: async () => {
+      throw new Error("onboarding_held_wakes is not written on the item path");
+    },
+    ...overrides,
+  };
+}
+
+const notDelivered = {
+  async deliverMessage() {
+    throw new Error("no synthetic message on Computer 1.0.68+");
+  },
+} as any;
+
+test("Computer 1.0.68+: the owner briefing is one system.onboarding item per server, living 7 days, and counts as sent once written", async () => {
+  const items: any[] = [];
+  const marked: string[] = [];
+  let released = 0;
+  __setOnboardingServiceDepsForTests(ledgerDeps(inboxItemPathDeps(items, {
+    getAgent: async () => makeAgent({ id: "agent-1", name: "Cindy", runtime: "cursor" }),
+    updateMemberOnboardingPreferences: async (_serverId: string, userId: string) => {
+      marked.push(userId);
+    },
+    releaseOwnerOpenerClaim: async () => {
+      released += 1;
+    },
+  })));
+  assert.equal(await triggerOwnerOnboardingOnAgentActivation(makeIo(), notDelivered, "server-1", "agent-1"), true);
+  assert.deepEqual(marked, ["owner-1"], "the item is the delivery: stamped sent");
+  assert.equal(released, 0);
+  assert.equal(items.length, 1);
+  const [item] = items;
+  assert.equal(item.serverId, "server-1");
+  assert.equal(item.agentId, "agent-1");
+  assert.equal(item.objectRef, "opener:server-1");
+  assert.equal(item.ttlMs, 7 * 24 * 60 * 60 * 1000);
+  assert.equal(item.relatedChannelId, "owner-channel");
+  // `inbox read` shows an app event's first line: the whole instruction is on it.
+  assert.equal(item.summary.includes("\n"), false);
+  assert.match(item.summary, /^Onboarding briefing \(system-triggered\)\. Owner opener v2 ledger: opener_v2_sent=true/);
+  assert.match(item.summary, /Continue onboarding @Cindy Zhao in #onboarding-owner channel from the owner's reply\./);
+  assert.match(item.summary, /They told us their role is: /);
+  assert.match(item.summary, /Do not repeat, rephrase, or send another opener/);
+  assert.deepEqual({ type: item.payload.type, channel_id: item.payload.channel_id, channel_name: item.payload.channel_name }, {
+    type: "owner_briefing",
+    channel_id: "owner-channel",
+    channel_name: "onboarding-owner",
+  });
+});
+
+test("Computer 1.0.68+: a briefing item that cannot be written is not stamped sent, so the next activation retries", async () => {
+  const marked: string[] = [];
+  let released = 0;
+  __setOnboardingServiceDepsForTests(ledgerDeps(inboxItemPathDeps([], {
+    sendOnboardingInboxItem: async () => {
+      throw new Error("db down");
+    },
+    updateMemberOnboardingPreferences: async (_serverId: string, userId: string) => {
+      marked.push(userId);
+    },
+    releaseOwnerOpenerClaim: async () => {
+      released += 1;
+    },
+  })));
+  assert.equal(await triggerOwnerOnboardingOnAgentActivation(makeIo(), notDelivered, "server-1", "agent-1"), false);
+  assert.deepEqual(marked, []);
+  assert.equal(released, 1, "the claim is released for the retry");
+});
+
+test("Computer 1.0.68+: the #all greeting is one system.onboarding item per agent, naming the channel, living 1 day", async () => {
+  const items: any[] = [];
+  let claimCleared = false;
+  __setOnboardingServiceDepsForTests(makeDeps(inboxItemPathDeps(items, {
+    getAgent: async () => makeAgent({ runtime: "cursor" }),
+    clearAllChannelIntroSentClaim: async () => {
+      claimCleared = true;
+    },
+  })));
+  assert.equal(await triggerNewAgentAllChannelGreeting(makeIo(), notDelivered, "server-1", "agent-1"), true);
+  assert.equal(claimCleared, false);
+  assert.equal(items.length, 1);
+  const [item] = items;
+  assert.equal(item.objectRef, "greeting:server-1:agent-1");
+  assert.equal(item.ttlMs, 24 * 60 * 60 * 1000);
+  assert.equal(item.relatedChannelId, "channel-all");
+  assert.equal(item.summary.includes("\n"), false);
+  assert.match(item.summary, /^Onboarding task \(system-triggered\): You have just joined #all,/);
+  assert.match(item.summary, /Post one short, natural self-introduction to #all /);
+  assert.deepEqual(item.payload, { type: "all_channel_greeting", channel_id: "channel-all", channel_name: "all" });
+});
+
+test("the version gate is told whether the agent is a per-turn runtime (#14955's route); below its gate a per-turn agent keeps the hold", async () => {
+  const asked: Array<{ perTurnRuntime: boolean }> = [];
+  const held: string[] = [];
+  // A per-turn Cursor agent on Computer 1.25.2: the gate says no, so the old path holds it.
+  __setOnboardingServiceDepsForTests(makeDeps({
+    onboardingWakeRoute: async () => "hold",
+    onboardingInstructionsAsInboxItems: async (_agentId: string, input: { perTurnRuntime: boolean }) => {
+      asked.push(input);
+      return false;
+    },
+    holdOnboardingWake: async (_agentId: string, kind: string) => {
+      held.push(kind);
+    },
+  }));
+  assert.equal(await triggerNewAgentAllChannelGreeting(makeIo(), notDelivered, "server-1", "agent-1"), true);
+  assert.deepEqual(held, ["all_channel_greeting"]);
+
+  // A runtime that keeps its process (route `unchanged`) is asked as not per-turn.
+  const items: any[] = [];
+  __setOnboardingServiceDepsForTests(makeDeps({
+    onboardingWakeRoute: async () => "unchanged",
+    onboardingInstructionsAsInboxItems: async (_agentId: string, input: { perTurnRuntime: boolean }) => {
+      asked.push(input);
+      return true;
+    },
+    sendOnboardingInboxItem: async (_deliverer: unknown, input: any) => {
+      items.push(input);
+      return { kind: "created", eventId: "event-1" };
+    },
+  }));
+  assert.equal(await triggerNewAgentAllChannelGreeting(makeIo(), notDelivered, "server-1", "agent-1"), true);
+  assert.equal(items.length, 1);
+  assert.deepEqual(asked, [{ perTurnRuntime: true }, { perTurnRuntime: false }]);
+});
+
+test("a Computer version lookup that fails keeps the message path", async () => {
+  const calls: unknown[][] = [];
+  const agentOrchestrator = {
+    async deliverMessage(...args: unknown[]) {
+      calls.push(args);
+      return { status: "queued", reason: "replayable_inbox" };
+    },
+  } as any;
+  __setOnboardingServiceDepsForTests(makeDeps({
+    onboardingInstructionsAsInboxItems: async () => {
+      throw new Error("db down");
+    },
+  }));
+  assert.equal(await triggerNewAgentAllChannelGreeting(makeIo(), agentOrchestrator, "server-1", "agent-1"), true);
+  assert.deepEqual(calls.map((args) => (args[1] as any).message_id), ["all-greeting-server-1-agent-1"]);
+});
+
 // Hosted Cindy (antiproton_cindy): an external agent is never "started", so the
 // running check would block her forever. She counts as able to receive once the
 // provider accepted her and her workspace import landed; then the owner's facts go
@@ -598,7 +651,6 @@ for (const [state, expectOpener] of [["ready", true], ["pending", false], ["fail
         { id: "channel-all", name: "all", type: "channel" },
         { id: "owner-channel", name: "onboarding-owner", type: "channel" },
       ],
-      evaluateFeatureFlag: async () => OPENER_V2_ON,
       broadcastAndDeliver: async () => ({ id: "message-1" }),
       getOrCreateThread: async () => ({ id: "team-mode-thread" }),
       createOwnerOpenerArtifactAttachment: async () => ({ id: "team-mode-attachment", filename: "team-mode.html" }),
@@ -655,15 +707,6 @@ function recordingOrchestrator(delivered: string[], status: "queued" | "dropped"
     pushReminderUpsert: async () => false,
   } as any;
 }
-
-test("hosted Cindy takes the opener-v2 path even where the server has opener v2 off", async () => {
-  const delivered: string[] = [];
-  __setOnboardingServiceDepsForTests(hostedCindyDeps({
-    evaluateFeatureFlag: async () => ({ key: ONBOARDING_OPENER_V2_FEATURE_FLAG_KEY, enabled: false, reason: "missing_flag" }),
-  }) as any);
-  assert.equal(await triggerOwnerOnboardingOnAgentActivation(makeIo(), recordingOrchestrator(delivered), "server-1", "agent-1"), true);
-  assert.deepEqual(delivered, ["onboarding-owner-facts-server-1", "opener-v2-ledger-server-1"]);
-});
 
 test("a trigger that loses the opener claim briefs and posts nothing", async () => {
   const delivered: string[] = [];
@@ -793,11 +836,6 @@ test("triggerOwnerOnboardingOnAgentActivation seeds opener v2 after adding Cindy
       addedAgents.push({ channelId, agentId });
       if (channelId === "owner-channel") ownerChannelAgents.add(agentId);
     },
-    evaluateFeatureFlag: async () => ({
-      key: ONBOARDING_OPENER_V2_FEATURE_FLAG_KEY,
-      enabled: true,
-      reason: "server_rule",
-    }),
     createOwnerOpenerArtifactAttachment: async (input: any) => {
       artifactInputs.push(input);
       return { id: "team-mode-attachment", filename: "team-mode.html" };
@@ -900,8 +938,8 @@ test("triggerOwnerOnboardingOnAgentActivation seeds opener v2 after adding Cindy
   assert.match(deliveredMessages[0].message.content, /skipped.*persistent refusal-memory/);
   assert.match(deliveredMessages[0].message.content, /later.*blocked.*Neither status upgrades a hard no/);
   assert.match(deliveredMessages[0].message.content, /raft manual get recipes\/seeded --intent "Choose a safe Raft workflow" --reason "Need the core recipe map now"/);
-  assert.match(deliveredMessages[0].message.content, /raft manual search "preview before merge" --scope recipes --intent "Safely preview a change before merge" --reason "Need the recommended preview workflow now"/);
-  assert.match(deliveredMessages[0].message.content, /raft manual get recipes\/technique\/preview-env --intent "Safely preview a change before merge" --reason "Need exact preview setup steps now"/);
+  assert.match(deliveredMessages[0].message.content, /raft manual search "verify my own results" --scope recipes --intent "Check my own change before asking for review" --reason "Need ways to verify the result myself"/);
+  assert.match(deliveredMessages[0].message.content, /raft manual get recipes\/work\/see-your-own-results --intent "Check my own change before asking for review" --reason "Need ways to verify the result myself"/);
   assert.match(deliveredMessages[0].message.content, /raft action prepare/);
   assert.match(deliveredMessages[0].message.content, /never auto-create agents\/channels/);
   // The survey answer only reaches Cindy if it rides this ledger wake: opener v2 is
@@ -970,11 +1008,6 @@ test("triggerOwnerOnboardingOnAgentActivation does not resend opener v2 and idem
         "workflow_migration_or_create_agent_card",
       ],
     }),
-    evaluateFeatureFlag: async () => ({
-      key: ONBOARDING_OPENER_V2_FEATURE_FLAG_KEY,
-      enabled: true,
-      reason: "server_rule",
-    }),
     broadcastAndDeliver: async () => {
       visibleMessages += 1;
     },
@@ -1030,7 +1063,6 @@ test("D2 reminder schedule failure retries independently without resending opene
       { id: "channel-all", name: "all", type: "channel" },
       { id: "owner-channel", name: "onboarding-owner", type: "private" },
     ],
-    evaluateFeatureFlag: async () => OPENER_V2_ON,
     broadcastAndDeliver: async () => {
       visibleMessages += 1;
       return { id: `message-${visibleMessages}` };
@@ -1273,11 +1305,6 @@ test("triggerAllChannelUnlockOnboarding sends instruction exactly once via atomi
   let claimCalled = false;
 
   __setOnboardingServiceDepsForTests(makeDeps({
-    evaluateFeatureFlag: async () => ({
-      key: ONBOARDING_OPENER_V2_FEATURE_FLAG_KEY,
-      enabled: true,
-      reason: "server_rule",
-    }),
     listAgents: async () => [makeAgent({ id: "agent-1" }), makeAgent({ id: "agent-2", name: "second" })],
     getServer: async () => makeServer(),
     getAgent: async () => makeAgent({ id: "agent-1" }),
@@ -1300,11 +1327,6 @@ test("triggerAllChannelUnlockOnboarding unlocks when the 3rd member is a human",
   const broadcasts: Array<{ content: string }> = [];
 
   __setOnboardingServiceDepsForTests(makeDeps({
-    evaluateFeatureFlag: async () => ({
-      key: ONBOARDING_OPENER_V2_FEATURE_FLAG_KEY,
-      enabled: true,
-      reason: "server_rule",
-    }),
     // Just the Cindy OA, but the server now has 2 humans (owner + 1 invited) —
     // 1 agent + 2 humans = 3 members must unlock #all.
     listAgents: async () => [makeAgent({ id: "agent-1" })],
@@ -1331,11 +1353,6 @@ test("triggerAllChannelUnlockOnboarding stays hidden below 3 members (owner + OA
   let claimCalled = false;
 
   __setOnboardingServiceDepsForTests(makeDeps({
-    evaluateFeatureFlag: async () => ({
-      key: ONBOARDING_OPENER_V2_FEATURE_FLAG_KEY,
-      enabled: true,
-      reason: "server_rule",
-    }),
     // Baseline onboarding: solo owner (1 human) + OA (1 agent) = 2 members.
     listAgents: async () => [makeAgent({ id: "agent-1" })],
     listServerMemberIds: async () => ["owner-user"],
@@ -1357,11 +1374,6 @@ test("triggerAllChannelUnlockOnboarding skips when atomic claim loses (concurren
   let broadcastCount = 0;
 
   __setOnboardingServiceDepsForTests(makeDeps({
-    evaluateFeatureFlag: async () => ({
-      key: ONBOARDING_OPENER_V2_FEATURE_FLAG_KEY,
-      enabled: true,
-      reason: "server_rule",
-    }),
     listAgents: async () => [makeAgent({ id: "agent-1" }), makeAgent({ id: "agent-2" }), makeAgent({ id: "agent-3" })],
     getServer: async () => makeServer(),
     getAgent: async () => makeAgent({ id: "agent-1" }),
@@ -1376,17 +1388,31 @@ test("triggerAllChannelUnlockOnboarding skips when atomic claim loses (concurren
   assert.equal(broadcastCount, 0);
 });
 
+test("triggerAllChannelUnlockOnboarding counts no personal assistant toward the team, as #all's own threshold doesn't", async () => {
+  let claims = 0;
+
+  __setOnboardingServiceDepsForTests(makeDeps({
+    listAgents: async () => [makeAgent({ id: "agent-1" }), makeAgent({ id: "assistant-1", assistantOwnerUserId: "owner-1" })],
+    listServerMemberIds: async () => ["owner-1"],
+    getServer: async () => makeServer(),
+    getAgent: async () => makeAgent({ id: "agent-1" }),
+    listChannels: async () => [{ id: "channel-all", name: "all", type: "channel" }],
+    tryClaimAllChannelUnlockInstruction: async () => { claims += 1; return true; },
+    clearAllChannelUnlockInstructionClaim: async () => {},
+    broadcastSystemMessage: async () => {},
+  }) as any);
+
+  const fired = await triggerAllChannelUnlockOnboarding(makeIo(), {} as any, "server-1");
+  assert.equal(fired, false, "one person and one agent are not yet a team");
+  assert.equal(claims, 0);
+});
+
 test("triggerAllChannelUnlockOnboarding rolls back claim on send failure and retries", async () => {
   let markerValue: Date | null = null;
   let sendAttempts = 0;
   let clearCalledWithClaimedAt: Date | null = null;
 
   const baseDeps = {
-    evaluateFeatureFlag: async () => ({
-      key: ONBOARDING_OPENER_V2_FEATURE_FLAG_KEY,
-      enabled: true,
-      reason: "server_rule",
-    }),
     listAgents: async () => [makeAgent({ id: "agent-1" }), makeAgent({ id: "agent-2", name: "second" })],
     getServer: async () => makeServer(),
     getAgent: async () => makeAgent({ id: "agent-1" }),
@@ -1430,11 +1456,6 @@ test("triggerAllChannelUnlockOnboarding concurrent callers: only the winner send
   let claimCallCount = 0;
 
   const sharedDeps = {
-    evaluateFeatureFlag: async () => ({
-      key: ONBOARDING_OPENER_V2_FEATURE_FLAG_KEY,
-      enabled: true,
-      reason: "server_rule",
-    }),
     listAgents: async () => [makeAgent({ id: "agent-1" }), makeAgent({ id: "agent-2", name: "second" })],
     getServer: async () => makeServer(),
     getAgent: async () => makeAgent({ id: "agent-1" }),
@@ -1469,11 +1490,6 @@ test("triggerCrossChannelHint fires during active wizard step and suppresses aft
   let prefsUpdated = false;
 
   const makeHintDeps = (wizardStep: string | null, hintShownAt: Date | null = null) => makeDeps({
-    evaluateFeatureFlag: async () => ({
-      key: ONBOARDING_OPENER_V2_FEATURE_FLAG_KEY,
-      enabled: true,
-      reason: "server_rule",
-    }),
     getServer: async () => makeServer(),
     getMemberOnboardingPreferences: async () => ({
       crossChannelHintShownAt: hintShownAt,

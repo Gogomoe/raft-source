@@ -2,6 +2,7 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { APPROX_PROMPT_BYTES_PER_TOKEN, RECOMMENDED_MEMORY_MD_BYTES, STARTUP_MEMORY_BLOCK_BUDGET_TOKENS, type AxSurfaceText } from "@botiverse/raft-shared";
 import { axSurface, axSurfaceLiteral, composeAxSurfaces } from "./agentRuntimeInput";
+import { escapePanelBlockTags } from "./wakeBriefingPanel";
 
 /**
  * Startup memory block (RFC 070 §6 follow-up): inject the head of the agent's
@@ -10,10 +11,10 @@ import { axSurface, axSurfaceLiteral, composeAxSurfaces } from "./agentRuntimeIn
  * sessions never get it: their transcript already carries an earlier read and
  * re-injecting would duplicate content into a cached prefix.
  *
- * Rationale: MEMORY.md is the one workspace file every session is instructed
- * to read unconditionally (standing prompt step 2), so pushing it saves a
- * guaranteed round trip and removes the compliance risk of the agent skipping
- * the read. The injected view is capped; the file itself is never truncated.
+ * Rationale: MEMORY.md is the one workspace file every session needs
+ * (standing prompt step 2: use this block when it is there, else read the
+ * file), so pushing it saves a guaranteed round trip and removes the
+ * compliance risk of the agent skipping the read. The injected view is capped; the file itself is never truncated.
  *
  * The footer reports size facts ONLY (what the file weighs, how much is
  * shown). Growth back-pressure deliberately lives elsewhere — the CLI guide's
@@ -43,19 +44,18 @@ function parsePositiveInteger(value: string | undefined): number | undefined {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
-/** Same knob semantics as the wake-recycle family: the block runs only when
- * the server's `constructed_wake_context` flag is on for this agent
- * (`AgentConfig.constructedWakeContext`); per-agent `agents.env_vars` beat
- * daemon process env for tuning, and RAFT_STARTUP_MEMORY_BLOCK=0 stays a local
- * kill switch that cannot turn the block on by itself. */
+/** Same knob semantics as the wake-recycle family: the block is on by default
+ * (the `constructed_wake_context` server flag was retired on 2026-10-23 and
+ * `AgentConfig.constructedWakeContext` is no longer read here); per-agent
+ * `agents.env_vars` beat daemon process env, and RAFT_STARTUP_MEMORY_BLOCK=0
+ * stays the local per-machine (or per-agent) off switch. */
 export function resolveStartupMemoryBlockConfig(
-  serverEnabled: boolean | null | undefined,
   agentEnvVars: Record<string, string> | null | undefined,
   processEnv: NodeJS.ProcessEnv = process.env,
 ): StartupMemoryBlockConfig {
   const pick = (key: string): string | undefined => agentEnvVars?.[key] ?? processEnv[key];
   return {
-    enabled: serverEnabled === true && parseBooleanFlag(pick("RAFT_STARTUP_MEMORY_BLOCK")) !== false,
+    enabled: parseBooleanFlag(pick("RAFT_STARTUP_MEMORY_BLOCK")) !== false,
     budgetTokens: parsePositiveInteger(pick("RAFT_STARTUP_MEMORY_BLOCK_TOKENS")) ?? DEFAULT_BLOCK_BUDGET_TOKENS,
   };
 }
@@ -100,7 +100,9 @@ export const formatStartupMemoryBlock = axSurface(
     const attrs = truncated
       ? `size="${kb(input.sizeBytes)}" tokens="~${approxTokens(input.content)}" shown="first ${kb(shownBytes)}" note="read the file for the rest"`
       : `size="${kb(input.sizeBytes)}" complete="true" note="no need to re-read MEMORY.md unless you change it"`;
-    return [`<memory-index file="MEMORY.md" ${attrs}>`, head.trimEnd(), "</memory-index>"].join("\n");
+    // The body is the agent's file, shown as written except for Raft's own
+    // block tags: it can't close this block or open another one.
+    return [`<memory-index file="MEMORY.md" ${attrs}>`, escapePanelBlockTags(head.trimEnd()), "</memory-index>"].join("\n");
   },
   {
     examples: [{

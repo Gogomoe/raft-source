@@ -8,17 +8,19 @@ import vm from "node:vm";
 import { afterEach, test, vi } from "vitest";
 
 import {
+  assertCursorChildBundle,
+  SEA_ASSET_BEDROCK,
   SEA_ASSET_CLI,
   SEA_ASSET_CLI_UNDICI,
+  SEA_ASSET_CURSOR_CHILD,
   SEA_ASSET_FULL,
   SEA_ASSET_KIMI,
   SEA_ASSET_LITE,
   SEA_CLI_ENTRY,
-  SEA_CLI_LAZY_ASSETS,
   SEA_CODE_CACHE_DELAY_MS,
   SEA_CODE_CACHE_DIR,
+  SEA_CURSOR_CHILD_ENTRY,
   SEA_LAZY_ASSET_HOOK,
-  SEA_LAZY_ASSETS,
   SEA_LITE_EXTERNAL_PATTERN,
   SEA_RUNNER_ENTRIES,
   seaAssetFor,
@@ -30,8 +32,10 @@ const DIGESTS = {
   [SEA_ASSET_FULL]: "fulldigest",
   [SEA_ASSET_LITE]: "litedigest",
   [SEA_ASSET_KIMI]: "kimidigest",
+  [SEA_ASSET_BEDROCK]: "bedrockdigest",
   [SEA_ASSET_CLI]: "clidigest",
   [SEA_ASSET_CLI_UNDICI]: "undicidigest",
+  [SEA_ASSET_CURSOR_CHILD]: "cursorchilddigest",
 };
 
 // Runs the generated loader with `node:sea` serving `assets` and the real
@@ -66,9 +70,10 @@ const SRC = fileURLToPath(new URL("../../src", import.meta.url));
 // daemon (SEA_RUNNER_ENTRIES, or the agent CLI's own bundle).
 const DAEMON_IMPORT_SITES = {
   "cli.ts @botiverse/raft-daemon/bundled-cli": "__cli",
-  "cli.ts @botiverse/raft-daemon/core": ["__verify-bundled-oauth", "__verify-bundled-kimi"],
+  "cli.ts @botiverse/raft-daemon/core": ["__verify-bundled-oauth", "__verify-bundled-kimi", "__verify-bundled-bedrock", "__verify-bundled-oar"],
   "index.ts @botiverse/raft-daemon/bundled-cli": "__cli",
-  "index.ts @botiverse/raft-daemon/runtime-detection-child": "__detect-runtimes",
+  "runtimeDetectionEntry.ts @botiverse/raft-daemon/runtime-detection-child": "__detect-runtimes",
+  "runtimeDetectionEntry.ts @botiverse/raft-daemon/context-view-restore-child": "__restore-context-view",
   "seaCliEntry.ts @botiverse/raft-daemon/bundled-cli": "__cli",
   // runResident → defaultCoreFactory, reached only through the `__run` command.
   "service.ts @botiverse/raft-daemon/core": "__run",
@@ -124,9 +129,11 @@ test("each of those entries is routed to a bundle that contains the daemon", () 
   }
 });
 
-test("routing: runner entries get the full bundle, __cli the CLI, everything else the lite bundle", () => {
+test("routing: runner entries get the full bundle, __cli the CLI, __cursor-child its own asset, everything else the lite bundle", () => {
   for (const entry of SEA_RUNNER_ENTRIES) assert.equal(seaAssetFor(entry), SEA_ASSET_FULL);
   assert.equal(seaAssetFor(SEA_CLI_ENTRY), SEA_ASSET_CLI);
+  assert.equal(seaAssetFor(SEA_CURSOR_CHILD_ENTRY), SEA_ASSET_CURSOR_CHILD);
+  assert.ok(!SEA_RUNNER_ENTRIES.includes(SEA_CURSOR_CHILD_ENTRY), "the Cursor child never gets the Computer bundle");
   for (const entry of ["__service", "status", "doctor", "--version", undefined]) assert.equal(seaAssetFor(entry), SEA_ASSET_LITE);
 });
 
@@ -146,11 +153,55 @@ test("the generated loader routes the same way and names the fix for a stray dae
   );
 });
 
+test("__cursor-child evaluates only its own asset, with Node's require and no lazy-asset hook", () => {
+  const compiled = [];
+  const hook = Symbol.for(SEA_LAZY_ASSET_HOOK);
+  const assets = {
+    [SEA_ASSET_FULL]: "throw new Error('full bundle evaluated');",
+    [SEA_ASSET_LITE]: "throw new Error('lite bundle evaluated');",
+    [SEA_ASSET_CURSOR_CHILD]: "globalThis.__seaTestCursorChild = { argv: process.argv.slice(2), path: typeof require('node:path').join };",
+  };
+  try {
+    delete globalThis[hook];
+    runLoader({ entry: SEA_CURSOR_CHILD_ENTRY, assets, onGetAsset: (name) => compiled.push(name) });
+    assert.deepEqual(compiled, [SEA_ASSET_CURSOR_CHILD]);
+    assert.deepEqual(globalThis.__seaTestCursorChild, { argv: [SEA_CURSOR_CHILD_ENTRY], path: "function" });
+    assert.equal(globalThis[hook], undefined);
+  } finally {
+    delete globalThis.__seaTestCursorChild;
+    delete globalThis[hook];
+  }
+});
+
+test("the Cursor child bundle check wants a native import( of a variable, no lowered require, and no @cursor/sdk by name", () => {
+  const ok = 'const n=require("node:path");const specifier=spec;const loaded=await import(specifier);';
+  assertCursorChildBundle(ok, "t");
+  for (const [source, message] of [
+    // esbuild's CJS lowering, even beside a string that spells import(...) (OAR's own node -e script).
+    ['const s="import(sdkModule).then(m=>m)";const loaded=await Promise.resolve().then(()=>__toESM(require(specifier)));', /require of a non-literal/],
+    ['const loaded=await __import(specifier);', /no native dynamic import/],
+    ['const loaded=await import("./literal.js");', /no native dynamic import/],
+    [`${ok}require("@cursor/sdk")`, /imports @cursor\/sdk by name/],
+    [`${ok}import("@cursor/sdk-linux-x64/package.json")`, /imports @cursor\/sdk by name/],
+    [`${ok}var x=require2('@cursor/sdk/dist/esm/index.js')`, /imports @cursor\/sdk by name/],
+  ]) {
+    assert.throws(() => assertCursorChildBundle(source, "t"), message);
+  }
+  // OAR builds the companion name at run time; that is not an import by name.
+  assertCursorChildBundle(`${ok}const p=["@cursor","sdk"].join("/");`, "t");
+});
+
+test("the daemon's Cursor child mode is the entry the loader routes", () => {
+  const daemonMode = /export const CURSOR_CHILD_MODE = "([^"]+)";/.exec(readFileSync(new URL("../../../daemon/src/cursorChildArgv.ts", import.meta.url), "utf8"))?.[1];
+  assert.equal(daemonMode, SEA_CURSOR_CHILD_ENTRY);
+});
+
 test("the full bundle gets a hook that compiles each lazy asset once, on first use", () => {
   const compiled = [];
   const assets = {
     [SEA_ASSET_FULL]: "",
     [SEA_ASSET_KIMI]: "module.exports = { createKimiHarness() {}, loadedAt: Symbol('once') };",
+    [SEA_ASSET_BEDROCK]: "module.exports = { BedrockRuntimeClient: class {}, NodeHttpHandler: class {} };",
   };
   const hook = Symbol.for(SEA_LAZY_ASSET_HOOK);
   try {
@@ -160,7 +211,10 @@ test("the full bundle gets a hook that compiles each lazy asset once, on first u
     const second = globalThis[hook]("@botiverse/kimi-code-sdk");
     assert.equal(typeof first.createKimiHarness, "function");
     assert.equal(first, second, "compiled once and cached");
-    assert.deepEqual(compiled, [SEA_ASSET_FULL, SEA_ASSET_KIMI]);
+    assert.deepEqual(compiled, [SEA_ASSET_FULL, SEA_ASSET_KIMI], "each asset is compiled only when its own package is asked for");
+    const bedrock = globalThis[hook]("@aws-sdk/client-bedrock-runtime");
+    assert.equal(typeof bedrock.NodeHttpHandler, "function", "one asset carries the Bedrock client and its HTTP handler");
+    assert.deepEqual(compiled, [SEA_ASSET_FULL, SEA_ASSET_KIMI, SEA_ASSET_BEDROCK]);
     assert.throws(() => globalThis[hook]("left-pad"), /no lazy SEA asset for left-pad/);
   } finally {
     delete globalThis[hook];
@@ -331,17 +385,4 @@ test("code cache: a cache directory that cannot be written leaves the start unaf
   const home = tempHome();
   writeFileSync(join(home, SEA_CODE_CACHE_DIR[0]), "a file where the directory should be");
   assert.deepEqual(startInChild({ RAFT_HOME: home }), { rejected: null, scheduled: 1 });
-});
-
-test("every lazy asset has the shim build.mjs aliases its package to", () => {
-  const build = readFileSync(fileURLToPath(new URL("./build.mjs", import.meta.url)), "utf8");
-  for (const [lazyAssets, shimFile] of [[SEA_LAZY_ASSETS, "sea-lazy-kimi.cjs"], [SEA_CLI_LAZY_ASSETS, "sea-lazy-undici.cjs"]]) {
-    for (const specifier of Object.keys(lazyAssets)) {
-      const shim = fileURLToPath(new URL(`./${shimFile}`, import.meta.url));
-      assert.ok(existsSync(shim));
-      const key = /^[A-Za-z_$][\w$]*$/.test(specifier) ? specifier : JSON.stringify(specifier);
-      assert.ok(build.includes(`${key}: join(HERE, "${shimFile}")`), `no shim alias for ${specifier}`);
-      assert.ok(readFileSync(shim, "utf8").includes(`load(${JSON.stringify(specifier)})`));
-    }
-  }
 });

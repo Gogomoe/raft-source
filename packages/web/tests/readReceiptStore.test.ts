@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import api from "../src/api/client";
-import { useReadReceiptStore } from "../src/store/readReceiptStore";
+import { CHANNEL_DETAIL_REASON_HEADER } from "../src/store/channelDetailReason";
+import { SHARED_DETAIL_MS, useReadReceiptStore } from "../src/store/readReceiptStore";
 import { useServerStore } from "../src/store/serverStore";
 
 const originalGet = api.get.bind(api);
@@ -15,7 +16,8 @@ function setCurrentServer() {
 
 afterEach(() => {
   api.get = originalGet;
-  useReadReceiptStore.setState({ scopes: {} });
+  // Also forgets freshness and offered detail, so no test reuses another's load.
+  useReadReceiptStore.getState().clearAll();
 });
 
 test("flag-off detail keeps receipt state absent", async () => {
@@ -106,4 +108,87 @@ test("anonymous summaryChanged refreshes canonical detail without learning ident
     { seq: 12, count: 1 },
   ]);
   assert.equal(JSON.stringify(scope).includes("peerId"), false);
+});
+
+test("re-opening a loaded scope inside the fresh window does not fetch it again; a reconnect or summaryChanged does", async () => {
+  setCurrentServer();
+  let calls = 0;
+  api.get = (async () => {
+    calls += 1;
+    return { data: { peerReadStates: [{ peerKind: "human", peerId: "user-2", maxReadSeq: 8 }] } };
+  }) as typeof api.get;
+  const store = useReadReceiptStore.getState();
+  await store.hydrateScope("thread-fresh");
+  await store.hydrateScope("thread-fresh");
+  assert.equal(calls, 1, "a re-open reuses the loaded scope (scope events keep it current)");
+
+  store.forgetFreshness();
+  await store.hydrateScope("thread-fresh");
+  assert.equal(calls, 2, "after a reconnect the next open loads again");
+
+  await store.hydrateScope("thread-fresh", { force: true });
+  assert.equal(calls, 3, "force (summaryChanged) always loads");
+
+  store.clearScope("thread-fresh");
+  await store.hydrateScope("thread-fresh");
+  assert.equal(calls, 4, "a cleared scope loads again");
+
+  store.forgetScopeFreshness("thread-fresh");
+  await store.hydrateScope("thread-fresh");
+  assert.equal(calls, 5, "a thread that left its room (closed) loads again on its next open");
+});
+
+test("a scope without receipts is fresh too: re-opening it does not ask again", async () => {
+  setCurrentServer();
+  let calls = 0;
+  api.get = (async () => {
+    calls += 1;
+    return { data: { id: "thread-under-all" } };
+  }) as typeof api.get;
+  const store = useReadReceiptStore.getState();
+  await store.hydrateScope("thread-under-all");
+  await store.hydrateScope("thread-under-all");
+  assert.equal(calls, 1);
+  assert.deepEqual(useReadReceiptStore.getState().scopes, {});
+});
+
+test("the detail ensureChannel just loaded is taken instead of asking again, unless forced or old", async () => {
+  setCurrentServer();
+  let calls = 0;
+  api.get = (async () => {
+    calls += 1;
+    return { data: { peerReadStates: [{ peerKind: "human", peerId: "user-2", maxReadSeq: 9 }] } };
+  }) as typeof api.get;
+  const store = useReadReceiptStore.getState();
+  const detail = { peerReadStates: [{ peerKind: "human", peerId: "user-2", maxReadSeq: 8 }] };
+
+  store.offerChannelDetail("channel-offered", detail);
+  await store.hydrateScope("channel-offered");
+  assert.equal(calls, 0, "the offered answer is used");
+  assert.ok(useReadReceiptStore.getState().scopes["channel-offered"]);
+
+  store.forgetFreshness();
+  store.offerChannelDetail("channel-offered", detail);
+  await store.hydrateScope("channel-offered", { force: true });
+  assert.equal(calls, 1, "summaryChanged asks the server");
+
+  store.forgetFreshness();
+  store.offerChannelDetail("channel-offered", detail);
+  const now = Date.now();
+  vi.spyOn(Date, "now").mockReturnValue(now + SHARED_DETAIL_MS + 1);
+  await store.hydrateScope("channel-offered");
+  assert.equal(calls, 2, "an offer older than SHARED_DETAIL_MS is not used");
+});
+
+test("detail requests say why they were made", async () => {
+  setCurrentServer();
+  const reasons: unknown[] = [];
+  api.get = (async (_url: string, config?: { headers?: Record<string, unknown> }) => {
+    reasons.push(config?.headers?.[CHANNEL_DETAIL_REASON_HEADER]);
+    return { data: { peerReadStates: [] } };
+  }) as typeof api.get;
+  const store = useReadReceiptStore.getState();
+  await store.hydrateScope("channel-reason");
+  await store.hydrateScope("channel-reason", { force: true });
+  assert.deepEqual(reasons, ["receipts", "summary_changed"]);
 });

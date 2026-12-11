@@ -1,5 +1,6 @@
 import {
   formatInboxScopeCorruptionLine,
+  messageCountsAsUnreadActivity,
   makeInboxScopeReadFrontier,
   type InboxScopeCursorCorruption,
   type InboxScopeCursorRow,
@@ -27,6 +28,15 @@ export type InboxPolicyMessage = {
   content?: string;
   senderType: InboxPolicyActorType;
   senderId: string;
+  /** Absent: a chat message. */
+  messageType?: "chat" | "system";
+  /** A system message's subtype; a noise subtype (shared ACTIVITY_UNCOUNTED_SYSTEM_SUBTYPES) never counts. */
+  systemSubtype?: string | null;
+  /** `messages.counts_unread`; false never counts (shared messageCountsAsUnreadActivity). Absent: true. */
+  countsUnread?: boolean;
+  /** Who caused a system message: the receiver's own never counts for them. */
+  causalActorType?: string | null;
+  causalActorId?: string | null;
 };
 
 export type InboxPolicyMentionFact = {
@@ -138,6 +148,12 @@ export type InboxPolicyNotificationFact = {
   activityAt: Date | number | string;
   personalMention: boolean;
   unreadEligible?: boolean;
+  /**
+   * Written past the receiver's mute (a personal mention piercing it): the row
+   * keeps its latest earlier fact as its Activity anchor and moves to this one
+   * only when it has no fact before the mute (receiverActivityMessages).
+   */
+  pastMute?: boolean;
 };
 
 export type InboxPolicyServingRow = InboxPolicySqlRow & {
@@ -181,7 +197,10 @@ export type InboxPolicyApiItem =
       /** SSOT per-scope read state (#632); same field name as the other exits. */
       readState: InboxScopeReadFrontier;
     }
-  | {
+  | InboxPolicyThreadApiItem
+  | InboxPolicyTaskApiItem;
+
+export type InboxPolicyThreadApiItem = {
       kind: "thread";
       threadChannelId: string;
       parentMessageId: string;
@@ -212,6 +231,26 @@ export type InboxPolicyApiItem =
       /** SSOT per-scope read state (#632); same field name as the other exits. */
       readState: InboxScopeReadFrontier;
     };
+
+/**
+ * Task v2: a task conversation (channels.type = 'task') row. Thread-shaped
+ * (it is a sub-conversation, followed and read like a thread), keyed by its
+ * LOCAL conversation channel (`threadChannelId`), with no parent message: its
+ * parent is the task (`taskId`, `taskNumber`, `taskTitle`) in the channel
+ * `parentChannelId`. parentMessageId is null, parentMessagePreview is the task
+ * title and the parent sender fields are empty.
+ */
+export type InboxPolicyTaskApiItem = Omit<InboxPolicyThreadApiItem, "kind" | "parentMessageId"> & {
+  kind: "task";
+  parentMessageId: null;
+  taskId: string | null;
+  taskTitle: string | null;
+};
+
+/** A sub-conversation row kind: a thread or a task conversation. */
+export function isSubConversationInboxKind(kind: unknown): kind is "thread" | "task" {
+  return kind === "thread" || kind === "task";
+}
 
 export type InboxPolicySqlRow = Record<string, unknown> & {
   kind?: string | null;
@@ -293,7 +332,7 @@ function asTime(value: unknown): number {
 
 function sqlRowKey(row: InboxPolicySqlRow): string {
   const kind = asString(row.kind);
-  if (kind === "thread") return `thread:${asString(row.threadChannelId)}`;
+  if (isSubConversationInboxKind(kind)) return `${kind}:${asString(row.threadChannelId)}`;
   return `${kind}:${asString(row.channelId)}`;
 }
 
@@ -347,6 +386,8 @@ export function projectInboxServingRowsFromNotificationFacts(opts: {
     const orderedFacts = [...facts].sort((a, b) => a.seq - b.seq || asTime(a.activityAt) - asTime(b.activityAt));
     const latest = orderedFacts[orderedFacts.length - 1];
     if (!latest) return [];
+    const preMuteFacts = orderedFacts.filter((fact) => fact.pastMute !== true);
+    const anchor = preMuteFacts[preMuteFacts.length - 1] ?? latest;
     const readSeq = opts.lastReadSeqByChannel[latest.sourceChannelId] ?? 0;
     const unread = orderedFacts.filter((fact) => fact.seq > readSeq && fact.unreadEligible !== false);
     const personalMentions = orderedFacts.filter((fact) => fact.personalMention);
@@ -357,8 +398,8 @@ export function projectInboxServingRowsFromNotificationFacts(opts: {
       sourceChannelId: latest.sourceChannelId,
       channelId: latest.kind === "thread" ? undefined : latest.sourceChannelId,
       threadChannelId: latest.kind === "thread" ? latest.sourceChannelId : undefined,
-      activityAt: latest.activityAt,
-      latestMessageId: latest.messageId,
+      activityAt: anchor.activityAt,
+      latestMessageId: anchor.messageId,
       firstUnreadMessageId: unread[0]?.messageId ?? null,
       firstMentionMessageId: unreadMentions[0]?.messageId ?? null,
       latestNotifiedSeq: latest.seq,
@@ -410,7 +451,42 @@ export function mapInboxPolicyRowsToItems(
   onCorrupt?: (scopeId: string, corruption: InboxScopeCursorCorruption) => void | PromiseLike<void>,
   frontierSource: InboxReadStateFrontierSource = "servingPair",
 ): InboxPolicyApiItem[] {
-  return rows.map((row) => {
+  return rows.map((row): InboxPolicyApiItem => {
+    if (row.kind === "task") {
+      const threadChannelId = asString(row.threadChannelId);
+      return {
+        kind: "task",
+        threadChannelId,
+        parentMessageId: null,
+        parentChannelId: asString(row.parentChannelId),
+        parentChannelName: asString(row.parentChannelName),
+        parentChannelType: asString(row.parentChannelType),
+        // No parent message: the task's title stands in for its preview.
+        parentMessagePreview: truncatePreview(row.taskTitle, 100),
+        parentMessageSenderType: "",
+        parentMessageSenderId: "",
+        latestActivityPreview: truncatePreview(row.latestActivityPreview, 140),
+        latestActivitySenderType: asString(row.latestActivitySenderType),
+        latestActivitySenderId: asString(row.latestActivitySenderId),
+        latestActivitySenderName: asNullableString(row.latestActivitySenderName),
+        latestActivityMessageId: asString(row.latestActivityMessageId),
+        latestActivitySeq: asNullableString(row.latestActivitySeq),
+        doneFrontierSeq: doneFrontierSeqFromRow(row, frontierSource),
+        firstUnreadMessageId: asNullableString(row.firstUnreadMessageId),
+        firstMentionMessageId: asNullableString(row.firstMentionMessageId),
+        lastActivityAt: asString(row.lastActivityAt),
+        lastReplyAt: asNullableString(row.lastReplyAt),
+        replyCount: asNumber(row.replyCount),
+        unreadCount: asNumber(row.unreadCount),
+        hasMention: row.hasMention === true,
+        taskId: asNullableString(row.taskId),
+        taskNumber: typeof row.taskNumber === "number" ? row.taskNumber : null,
+        taskTitle: asNullableString(row.taskTitle),
+        taskStatus: asNullableString(row.taskStatus),
+        taskClaimedByName: asNullableString(row.taskClaimedByName),
+        readState: buildReadState(row, threadChannelId, onCorrupt, frontierSource),
+      };
+    }
     if (row.kind === "thread") {
       const parentMessagePreview = asString(row.parentMessagePreview);
       const latestActivityPreview = asString(row.latestActivityPreview) || parentMessagePreview;
@@ -545,6 +621,8 @@ function inboxScopeCursorFromRow(
     maxReadSeq: row.maxReadSeq as string,
     latestActivityMessageId,
     latestActivitySeq,
+    // Stamped from Postgres on both paths (the RW serving views do not carry it).
+    markedUnread: row.markedUnread === true,
   };
 }
 
@@ -582,13 +660,24 @@ function channelMessages(model: InboxPolicyModel, channelId: string): InboxPolic
     .sort((a, b) => a.seq - b.seq || a.id.localeCompare(b.id));
 }
 
-function unreadMessages(model: InboxPolicyModel, channelId: string): InboxPolicyMessage[] {
-  const cursor = lastReadSeq(model, channelId);
+/**
+ * Does a message past the cursor count as unread for the receiver? Not their
+ * own, not a system message they caused, not a noise subtype: the agreed
+ * Activity rule (shared activityUnreadPredicate.ts, contract cases
+ * predicate_*_own_caused_system / *_subtype; RisingWave `unread_count`).
+ */
+function countsForReceiver(model: InboxPolicyModel, message: InboxPolicyMessage): boolean {
   const currentReceiverType = receiverType(model);
   const currentReceiverId = receiverId(model);
-  return channelMessages(model, channelId).filter((message) =>
-    message.seq > cursor && !(message.senderType === currentReceiverType && message.senderId === currentReceiverId)
-  );
+  if (message.senderType === currentReceiverType && message.senderId === currentReceiverId) return false;
+  if (message.messageType !== "system") return true;
+  if (message.causalActorType === currentReceiverType && message.causalActorId === currentReceiverId) return false;
+  return messageCountsAsUnreadActivity(message, currentReceiverType);
+}
+
+function unreadMessages(model: InboxPolicyModel, channelId: string): InboxPolicyMessage[] {
+  const cursor = lastReadSeq(model, channelId);
+  return channelMessages(model, channelId).filter((message) => message.seq > cursor && countsForReceiver(model, message));
 }
 
 function isVisibleMentionForReceiver(model: InboxPolicyModel, mention: InboxPolicyMentionFact): boolean {
@@ -637,21 +726,32 @@ function unreadVisibleMentionMessages(model: InboxPolicyModel, sourceChannelId: 
   return visibleMentionMessages(model, sourceChannelId).filter((message) => message.seq > cursor);
 }
 
+/**
+ * The messages a channel or DM row's latest activity is taken from, as
+ * legacyChatLatestActivityMessageSql and rw_inbox_serving_v9: unmuted, every
+ * message; muted, the messages before the mute, so a personal mention past the
+ * mute lights the @ without moving the row. Only a muted row with no message
+ * before the mute falls back to its personal mentions past the mute.
+ */
 function receiverActivityMessages(model: InboxPolicyModel, sourceChannelId: string): InboxPolicyMessage[] {
   const muteStartSeq = receiverMuteStartSeq(model, sourceChannelId);
   if (muteStartSeq == null) return channelMessages(model, sourceChannelId);
-  const mentionSeqs = new Set(visibleMentionMessages(model, sourceChannelId).map((message) => message.seq));
-  return channelMessages(model, sourceChannelId).filter((message) =>
-    message.seq < muteStartSeq || mentionSeqs.has(message.seq)
-  );
+  const preMute = channelMessages(model, sourceChannelId).filter((message) => message.seq < muteStartSeq);
+  if (preMute.length > 0) return preMute;
+  return visibleMentionMessages(model, sourceChannelId).filter((message) => message.seq >= muteStartSeq);
 }
 
+/**
+ * The unread of a channel or DM row: past the cursor, counted for the
+ * receiver, and before the mute. A mention past the mute lists the row and
+ * lights its @ (receiverActivityMessages, hasUnreadMention) but does not count
+ * (contract case predicate_muted_channel_mention; RisingWave muted prefix).
+ */
 function unreadReceiverActivityMessages(model: InboxPolicyModel, sourceChannelId: string): InboxPolicyMessage[] {
   const cursor = lastReadSeq(model, sourceChannelId);
-  const currentReceiverType = receiverType(model);
-  const currentReceiverId = receiverId(model);
-  return receiverActivityMessages(model, sourceChannelId).filter((message) =>
-    message.seq > cursor && !(message.senderType === currentReceiverType && message.senderId === currentReceiverId)
+  const muteStartSeq = receiverMuteStartSeq(model, sourceChannelId);
+  return channelMessages(model, sourceChannelId).filter((message) =>
+    message.seq > cursor && (muteStartSeq == null || message.seq < muteStartSeq) && countsForReceiver(model, message)
   );
 }
 

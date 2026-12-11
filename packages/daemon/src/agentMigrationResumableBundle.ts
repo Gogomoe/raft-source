@@ -31,6 +31,7 @@ import {
   AGENT_MIGRATION_MIN_CHUNK_BYTES,
   AGENT_MIGRATION_CAPABILITY,
   AGENT_MIGRATION_RESUMABLE_PROTOCOL,
+  MAX_AGENT_MIGRATION_TRANSFER_BYTES,
   agentMigrationTransferSummarySchema,
   currentDate,
   type AgentMigrationControlChunk,
@@ -48,8 +49,15 @@ import {
   agentMigrationTopLevelPath,
   isNotesPath,
   listAgentMigrationWorkspace,
+  startMeasuringAgentMigrationIgnoredEntries,
+  AgentMigrationKeyPathUnreadableError,
+  isKeyWorkspacePath,
+  isPermissionError,
   summarizeAgentMigrationTransfer,
+  type AgentMigrationExcludedIgnoredEntry,
   type AgentMigrationExportProgress,
+  type AgentMigrationIgnoredMeasurement,
+  type AgentMigrationIgnoreLineNotApplied,
 } from "./agentMigrationExport";
 import {
   assertAgentMigrationObjectStoreEntryLimit,
@@ -71,6 +79,37 @@ export {
 };
 
 const ARCHIVE_WORKSPACE_PREFIX = "workspace/";
+const MIGRATION_METADATA_DIRECTORY = ".raft-migration";
+/**
+ * Directory permissions ride in the bundle as one ordinary file entry, the
+ * last one, so no reader, validator or capability has to change: an older
+ * target just extracts it as a file under `.raft-migration/` (directories
+ * then get its default modes, as before). A target that knows it keeps it out
+ * of the workspace and restores the modes after every file is written.
+ */
+export const AGENT_MIGRATION_DIRECTORY_MODES_PATH = `${MIGRATION_METADATA_DIRECTORY}/directory-modes-v1.json`;
+const DIRECTORY_MODES_SCHEMA_VERSION = "agent-migration-directory-modes/v1";
+/** Far above any real workspace's list (about 60 bytes a directory); a bigger sidecar fails the import. */
+const DIRECTORY_MODES_MAX_BYTES = 256 * 1024 * 1024;
+
+export interface AgentMigrationDirectoryMode {
+  /** Workspace-relative POSIX path, never the root or `.raft-migration`. */
+  path: string;
+  /** Permission bits (`& 0o777`). */
+  mode: number;
+}
+
+interface AgentMigrationDirectoryModes {
+  schemaVersion: typeof DIRECTORY_MODES_SCHEMA_VERSION;
+  /**
+   * The migration that packed this list. A target applies only a list whose id
+   * matches its control's: an older target writes the list into the workspace
+   * as a plain file, and an older daemon moving that workspace on packs it
+   * again, stale. Not the generation: a resumed rebuild must keep chunk bytes.
+   */
+  migrationId: string;
+  directories: AgentMigrationDirectoryMode[];
+}
 const CONTROL_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
 
 export type AgentMigrationTargetResidueClass =
@@ -167,11 +206,43 @@ export interface StreamAgentMigrationResumableBundleInput {
   maxBytes: number;
   /** Test seam; defaults to AGENT_MIGRATION_MAX_ARCHIVE_ENTRIES. */
   maxEntries?: number;
+  /** Test seam; defaults to MAX_AGENT_MIGRATION_TRANSFER_BYTES, the summary's uncompressed cap. */
+  maxExpandedBytes?: number;
   chunkSizeBytes?: number;
   /** Chunks uploading at once; each one holds its bytes in memory. */
   uploadConcurrency?: number;
   signal?: AbortSignal;
   onProgress?: (progress: AgentMigrationExportProgress) => void;
+  /**
+   * The Server advertised SERVER_CAPABILITY_MIGRATION_BACKUP_IGNORE_SOURCES_V1,
+   * so the transfer summary may carry `excludedIgnoredBySource`. Read when the
+   * summary is built, after the walk, so a reconnect meanwhile is followed.
+   */
+  reportIgnoredBySource?: () => boolean;
+  /**
+   * Both ends accept SERVER_CAPABILITY_MIGRATION_IGNORED_PARTIAL_V1, so a
+   * summary whose ignored totals are a lower bound may say so
+   * (`excludedIgnoredPartial`). Read when the summary is built, like
+   * reportIgnoredBySource.
+   */
+  reportIgnoredPartial?: () => boolean;
+  /**
+   * Both ends accept SERVER_CAPABILITY_MIGRATION_SKIPPED_UNREADABLE_V1, so the
+   * summary may name the paths left behind because they could not be read
+   * (`skippedUnreadable`). They are skipped either way. Read when the summary
+   * is built, like reportIgnoredBySource.
+   */
+  reportSkippedUnreadable?: () => boolean;
+  /**
+   * Both ends accept SERVER_CAPABILITY_MIGRATION_IGNORE_LINES_NOT_APPLIED_V1,
+   * so the summary may name the ignore-file lines that were not applied
+   * (`ignoreLinesNotApplied`). They are not applied either way, and are
+   * returned for the log. Read when the summary is built, like
+   * reportIgnoredBySource.
+   */
+  reportIgnoreLinesNotApplied?: () => boolean;
+  /** Tests only: a smaller bound than the summary's for sizing ignored files. */
+  ignoredFileMeasureLimit?: number;
   /** Uploads one sealed chunk (retrying is up to the caller); a rejection fails the bundle. */
   uploadChunk(chunk: AgentMigrationControlChunk, bytes: Buffer): Promise<void>;
 }
@@ -183,6 +254,8 @@ export interface StreamedAgentMigrationResumableBundle {
   /** Files whose size changed while packing (first few); each was cut or zero-padded to its listed size. */
   resizedEntries: string[];
   resizedEntryCount: number;
+  /** Ignore-file lines that were not applied, whether or not the summary names them. */
+  ignoreLinesNotApplied: AgentMigrationIgnoreLineNotApplied[];
 }
 
 const STREAMED_UPLOAD_CONCURRENCY = 3;
@@ -191,6 +264,8 @@ const READ_AHEAD_ENTRIES = 16;
 const READ_AHEAD_MAX_FILE_BYTES = 1024 * 1024;
 const RESIZED_ENTRIES_REPORTED = 20;
 const SCAN_PROGRESS_EVERY_ENTRIES = 1_000;
+/** How long a finished bundle waits for the ignored paths' sizes (finishMeasuringIgnored). */
+const IGNORED_MEASURE_GRACE_MS = 2_000;
 
 /**
  * Builds the bundle in one pass and uploads it as it goes: no temp file and no
@@ -212,22 +287,16 @@ export async function streamAgentMigrationResumableBundle(
   const workspacePath = path.resolve(input.workspacePath);
 
   let listedEntries = 0;
-  let measuredIgnoredEntries = 0;
   const countByTopLevelPath = new Map<string, number>();
-  const reportScan = () => input.onProgress?.({
-    phase: "scanning",
-    files: listedEntries + measuredIgnoredEntries,
-    bytes: 0,
-  });
+  const reportScan = () => input.onProgress?.({ phase: "scanning", files: listedEntries, bytes: 0 });
+  // Ignored paths are passed over here, not sized: sizing them is only for the
+  // summary, and goes on beside the packing below.
   const listing = await listAgentMigrationWorkspace({
     workspacePath,
-    onProgress(progress) {
-      measuredIgnoredEntries = progress.files;
-      reportScan();
-    },
+    measureIgnored: false,
     onEntry(relativePath) {
       input.signal?.throwIfAborted();
-      if (relativePath === AGENT_MIGRATION_COMMIT_MARKER_PATH) return;
+      if (isReservedMigrationPath(relativePath)) return;
       listedEntries += 1;
       const topLevelPath = agentMigrationTopLevelPath(relativePath);
       countByTopLevelPath.set(topLevelPath, (countByTopLevelPath.get(topLevelPath) ?? 0) + 1);
@@ -237,6 +306,17 @@ export async function streamAgentMigrationResumableBundle(
   assertAgentMigrationObjectStoreEntryLimit([], maxEntries, {
     entryCount: listedEntries,
     countByTopLevelPath,
+  });
+
+  // The summary's "skipped" sizes, measured while the bundle packs and uploads.
+  // A finished bundle waits for them at most IGNORED_MEASURE_GRACE_MS; then
+  // measuring stops and the totals so far (a lower bound) are reported.
+  const stopMeasuringIgnored = new AbortController();
+  const measuringIgnored = startMeasuringAgentMigrationIgnoredEntries({
+    workspacePath,
+    excludedIgnored: listing.excludedIgnored,
+    signal: stopMeasuringIgnored.signal,
+    ignoredFileMeasureLimit: input.ignoredFileMeasureLimit,
   });
 
   const chunkWriter = new StreamedChunkWriter(
@@ -254,6 +334,8 @@ export async function streamAgentMigrationResumableBundle(
   const totals = { entries: 0, bytes: 0, maxEntryBytes: 0, memoryMdPresent: false, notesPresent: false };
   const resizedEntries: string[] = [];
   let resizedEntryCount = 0;
+  // Files no permission lets us read (EACCES/EPERM): left behind, not a failed move.
+  const unreadableFiles: string[] = [];
   let stopped = false;
   // Small files are read a few entries ahead of the tar writer; they are still
   // written in walk order, so the bundle bytes do not depend on read timing.
@@ -262,9 +344,14 @@ export async function streamAgentMigrationResumableBundle(
     const next = readAhead.shift()!;
     const prepared = await next.prepared;
     if (!prepared) return;
-    const packed = await writePreparedWorkspaceEntry(tarPack, prepared);
-    if (!packed) return;
     const relativePath = next.relativePath;
+    const packed = await writePreparedWorkspaceEntry(tarPack, prepared);
+    if (packed === "unreadable") {
+      if (isKeyWorkspacePath(relativePath)) throw new AgentMigrationKeyPathUnreadableError(relativePath);
+      unreadableFiles.push(relativePath);
+      return;
+    }
+    if (!packed) return;
     totals.entries += 1;
     // The workspace grew between the two walks.
     if (totals.entries > maxEntries) {
@@ -283,14 +370,21 @@ export async function streamAgentMigrationResumableBundle(
     }
     input.onProgress?.({ phase: "packing", files: totals.entries, bytes: totals.bytes });
   };
+  // Windows has no POSIX directory modes to keep.
+  const directoryModes: AgentMigrationDirectoryMode[] | null = process.platform === "win32" ? null : [];
   const packing = (async () => {
-    await listAgentMigrationWorkspace({
+    const packedListing = await listAgentMigrationWorkspace({
       workspacePath,
       measureIgnored: false,
+      async onDirectory(relativePath) {
+        if (!directoryModes || isMigrationMetadataPath(relativePath)) return;
+        const directoryStat = await lstat(path.join(workspacePath, ...relativePath.split("/"))).catch(() => null);
+        if (directoryStat?.isDirectory()) directoryModes.push({ path: relativePath, mode: archiveMode(directoryStat.mode) });
+      },
       async onEntry(relativePath) {
         if (stopped) throw new Error("MIGRATION_OBJECT_STORE_BUNDLE_ABORTED");
         input.signal?.throwIfAborted();
-        if (relativePath === AGENT_MIGRATION_COMMIT_MARKER_PATH) return;
+        if (isReservedMigrationPath(relativePath)) return;
         const prepared = prepareWorkspaceEntry(workspacePath, relativePath);
         // Awaited later, in order; this only keeps an early failure from going unhandled.
         prepared.catch(() => undefined);
@@ -299,14 +393,37 @@ export async function streamAgentMigrationResumableBundle(
       },
     });
     while (readAhead.length > 0) await writeNext();
+    if (directoryModes && directoryModes.length > 0) {
+      const bytes = Buffer.from(JSON.stringify({
+        schemaVersion: DIRECTORY_MODES_SCHEMA_VERSION,
+        migrationId: input.migrationId,
+        directories: directoryModes,
+      } satisfies AgentMigrationDirectoryModes), "utf8");
+      totals.entries += 1;
+      if (totals.entries > maxEntries) {
+        assertAgentMigrationObjectStoreEntryLimit([], maxEntries, { entryCount: totals.entries, countByTopLevelPath });
+      }
+      await writeBufferedEntry(tarPack, {
+        name: `${ARCHIVE_WORKSPACE_PREFIX}${AGENT_MIGRATION_DIRECTORY_MODES_PATH}`,
+        type: "file",
+        size: bytes.byteLength,
+        mode: 0o600,
+        mtime: archiveMtime(undefined),
+      }, bytes);
+      totals.bytes += bytes.byteLength;
+      totals.maxEntryBytes = Math.max(totals.maxEntryBytes, bytes.byteLength);
+    }
     tarPack.finalize();
+    return packedListing;
   })();
   packing.catch((error: unknown) => {
     tarPack.destroy(error instanceof Error ? error : new Error(String(error)));
   });
+  let packedListing: Awaited<typeof packing>;
   try {
-    await Promise.all([archiveWrite, packing]);
+    [, packedListing] = await Promise.all([archiveWrite, packing]);
   } catch (error) {
+    stopMeasuringIgnored.abort();
     if (error instanceof AgentMigrationBundleTooLargeError) {
       // Packing stopped partway, so walk the whole tree again (stat only) to
       // name the largest paths, not just the ones packed before the limit.
@@ -319,6 +436,26 @@ export async function streamAgentMigrationResumableBundle(
     stopped = true;
   }
 
+  // The transfer summary caps the uncompressed total too. A workspace over it
+  // that still compressed under the byte limit would otherwise fail the
+  // summary's validation with raw validator output; report it as the same
+  // too-large error, with the largest paths, so it can be explained.
+  const maxExpandedBytes = input.maxExpandedBytes ?? MAX_AGENT_MIGRATION_TRANSFER_BYTES;
+  if (totals.bytes > maxExpandedBytes) {
+    stopMeasuringIgnored.abort();
+    const tooLarge = `MIGRATION_OBJECT_STORE_BUNDLE_TOO_LARGE:actualBytes=${totals.bytes}:maxBytes=${maxExpandedBytes}`;
+    const bytesByTopLevelPath = await measureWorkspaceBytesByTopLevelPath(workspacePath).catch(() => null);
+    throw new Error(bytesByTopLevelPath ? `${tooLarge}:topEntries=${bundleTooLargeTopEntries(bytesByTopLevelPath)}` : tooLarge);
+  }
+
+  const ignored = await finishMeasuringIgnored(measuringIgnored, stopMeasuringIgnored, IGNORED_MEASURE_GRACE_MS);
+  // Directories the packing walk had no permission to list, and files it could not open.
+  const unreadablePaths = [
+    ...packedListing.unreachable
+      .filter((entry) => entry.detail === "EACCES" || entry.detail === "EPERM")
+      .map((entry) => `${entry.path}/`),
+    ...unreadableFiles,
+  ].sort((a, b) => a.localeCompare(b));
   const control = buildControlManifest(input, {
     bundle: {
       totalBytes: chunkWriter.totalBytes,
@@ -333,16 +470,55 @@ export async function streamAgentMigrationResumableBundle(
       memoryMdPresent: totals.memoryMdPresent,
       notesPresent: totals.notesPresent,
       excludedRegenerable: listing.excludedRegenerable,
-      excludedIgnored: listing.excludedIgnored,
+      excludedIgnored: ignored.entries,
+      reportIgnoredBySource: input.reportIgnoredBySource?.() === true,
+      ignoredPartial: !ignored.complete && input.reportIgnoredPartial?.() === true,
+      ...(input.reportSkippedUnreadable?.() === true
+        ? { skippedUnreadable: { count: unreadablePaths.length, paths: unreadablePaths } }
+        : {}),
+      ...(input.reportIgnoreLinesNotApplied?.() === true
+        ? { ignoreLinesNotApplied: listing.ignoreLinesNotApplied }
+        : {}),
     }),
   });
   const { sha256: controlSha256, bytes: controlBytes } = validateAgentMigrationControlManifest(control);
-  return { control, controlSha256, controlBytes, resizedEntries, resizedEntryCount };
+  return {
+    control,
+    controlSha256,
+    controlBytes,
+    resizedEntries,
+    resizedEntryCount,
+    ignoreLinesNotApplied: listing.ignoreLinesNotApplied,
+  };
+}
+
+/**
+ * Waits up to `graceMs` for the ignored sizes, then stops measuring and takes
+ * what is counted so far, without waiting for a file-system call still under
+ * way (a hung network mount under an ignored path cannot hold the move).
+ */
+async function finishMeasuringIgnored(
+  measuring: AgentMigrationIgnoredMeasurement,
+  stop: AbortController,
+  graceMs: number,
+): Promise<{ entries: AgentMigrationExcludedIgnoredEntry[]; complete: boolean }> {
+  let timer: NodeJS.Timeout | undefined;
+  const graceOver = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, graceMs);
+  });
+  try {
+    await Promise.race([measuring.finished, graceOver]);
+  } finally {
+    clearTimeout(timer);
+    stop.abort();
+  }
+  return measuring.snapshot();
 }
 
 type PreparedWorkspaceEntry =
   | { kind: "buffered"; header: Headers; bytes: Buffer; resized: boolean }
-  | { kind: "streamed"; header: Headers; sourcePath: string; sizeBytes: number };
+  | { kind: "streamed"; header: Headers; sourcePath: string; sizeBytes: number }
+  | { kind: "unreadable" };
 
 /**
  * Stats one listed workspace path and reads it if it is small. Returns null
@@ -378,20 +554,22 @@ async function prepareWorkspaceEntry(
   const header: Headers = { name, type: "file", size: sizeBytes, mode, mtime };
   if (sizeBytes > READ_AHEAD_MAX_FILE_BYTES) return { kind: "streamed", header, sourcePath, sizeBytes };
   const read = await readFileExactly(sourcePath, sizeBytes);
+  if (read === "unreadable") return { kind: "unreadable" };
   return read ? { kind: "buffered", header, ...read } : null;
 }
 
 async function writePreparedWorkspaceEntry(
   tarPack: Pack,
   prepared: PreparedWorkspaceEntry,
-): Promise<{ sizeBytes: number; resized: boolean } | null> {
+): Promise<{ sizeBytes: number; resized: boolean } | "unreadable" | null> {
+  if (prepared.kind === "unreadable") return "unreadable";
   if (prepared.kind === "buffered") {
     await writeBufferedEntry(tarPack, prepared.header, prepared.bytes);
     return { sizeBytes: prepared.bytes.byteLength, resized: prepared.resized };
   }
   // Open before the tar entry exists, so a file that vanished is skipped like a small one.
   const handle = await openIfPresent(prepared.sourcePath);
-  if (!handle) return null;
+  if (!handle || handle === "unreadable") return handle;
   try {
     const { readBytes, sizeAfterRead } = await pipeFileExactly(
       handle,
@@ -407,26 +585,32 @@ async function writePreparedWorkspaceEntry(
   }
 }
 
-/** Null if the file vanished after it was listed. */
-async function openIfPresent(sourcePath: string): Promise<FileHandle | null> {
+/**
+ * Null if the file vanished after it was listed; "unreadable" if no
+ * permission lets us open it (EACCES/EPERM), so it is left behind. On Windows
+ * a file another process holds locked reports EBUSY, which still fails the move.
+ */
+async function openIfPresent(sourcePath: string): Promise<FileHandle | "unreadable" | null> {
   try {
     return await open(sourcePath, "r");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    if (isPermissionError(error)) return "unreadable";
     throw error;
   }
 }
 
 /**
  * Reads exactly `sizeBytes` (zero-padded if the file shrank, cut if it grew).
- * Returns null if the file vanished after it was listed.
+ * Returns null if the file vanished after it was listed, "unreadable" if no
+ * permission lets us open it.
  */
 export async function readFileExactly(
   sourcePath: string,
   sizeBytes: number,
-): Promise<{ bytes: Buffer; resized: boolean } | null> {
+): Promise<{ bytes: Buffer; resized: boolean } | "unreadable" | null> {
   const handle = await openIfPresent(sourcePath);
-  if (!handle) return null;
+  if (!handle || handle === "unreadable") return handle;
   try {
     const bytes = Buffer.alloc(sizeBytes);
     let readBytes = 0;
@@ -938,13 +1122,22 @@ async function extractVerifiedArchive(input: {
   stagingWorkspacePath: string;
 }): Promise<{ entries: number; bytes: number }> {
   const chunksDirectory = path.resolve(input.chunksDirectory);
-  return await readAgentMigrationBundle({
+  let directoryModes: Buffer | null = null;
+  const extracted = await readAgentMigrationBundle({
     control: input.control,
     chunks: readVerifiedAgentMigrationChunks(
       input.control,
       (chunk) => createReadStream(path.join(chunksDirectory, `${chunk.index}.chunk`)),
     ),
     onEntry: async (entry) => {
+      if (entry.type === "file" && entry.relativePath === AGENT_MIGRATION_DIRECTORY_MODES_PATH) {
+        // Kept out of the workspace; applied once every file is in place.
+        if (entry.sizeBytes > DIRECTORY_MODES_MAX_BYTES) throw new Error("MIGRATION_DIRECTORY_MODES_INVALID");
+        const parts: Buffer[] = [];
+        for await (const part of entry.stream) parts.push(Buffer.from(part as Uint8Array));
+        directoryModes = Buffer.concat(parts);
+        return;
+      }
       const targetPath = path.join(input.stagingWorkspacePath, ...entry.relativePath.split("/"));
       await mkdir(path.dirname(targetPath), { recursive: true });
       if (entry.type === "symlink") {
@@ -955,6 +1148,106 @@ async function extractVerifiedArchive(input: {
       await chmod(targetPath, entry.mode);
     },
   });
+  if (directoryModes && process.platform !== "win32") {
+    const directories = parseDirectoryModes(directoryModes, input.control.identity.migrationId);
+    // Another migration's list (stale, carried by an older daemon): as if absent.
+    if (directories) await restoreAgentMigrationDirectoryModes(input.stagingWorkspacePath, directories);
+  }
+  return extracted;
+}
+
+function parseDirectoryModes(bytes: Buffer, migrationId: string): AgentMigrationDirectoryMode[] | null {
+  let parsed: Partial<AgentMigrationDirectoryModes>;
+  try {
+    parsed = JSON.parse(bytes.toString("utf8")) as Partial<AgentMigrationDirectoryModes>;
+  } catch {
+    throw new Error("MIGRATION_DIRECTORY_MODES_INVALID");
+  }
+  if (parsed?.schemaVersion !== DIRECTORY_MODES_SCHEMA_VERSION || !Array.isArray(parsed.directories)) {
+    throw new Error("MIGRATION_DIRECTORY_MODES_INVALID");
+  }
+  if (parsed.migrationId !== migrationId) return null;
+  return parsed.directories.map((directory) => {
+    if (
+      !directory
+      || typeof directory.path !== "string"
+      || !Number.isSafeInteger(directory.mode)
+      || directory.mode < 0
+      || directory.mode > 0o777
+    ) {
+      throw new Error("MIGRATION_DIRECTORY_MODES_INVALID");
+    }
+    let normalized: string;
+    try {
+      normalized = normalizeAgentMigrationArchiveRelativePath(directory.path);
+    } catch {
+      throw new Error("MIGRATION_DIRECTORY_MODES_INVALID");
+    }
+    if (normalized !== directory.path) throw new Error("MIGRATION_DIRECTORY_MODES_INVALID");
+    return { path: normalized, mode: directory.mode };
+  });
+}
+
+/**
+ * Creates any listed directory the files did not (an empty one on the
+ * source), then sets every listed directory's mode, deepest first, so a
+ * restrictive parent never blocks a child. The owner bits are always rwx.
+ * A path or ancestor that is not a real directory in the staging tree (a
+ * symlink or file got there first) is left alone: nothing is created or
+ * changed through a symlink.
+ */
+export async function restoreAgentMigrationDirectoryModes(
+  workspacePath: string,
+  directories: readonly AgentMigrationDirectoryMode[],
+): Promise<void> {
+  const realDirectories = new Map<string, boolean>([["", true]]);
+  const ensureRealDirectory = async (relativePath: string): Promise<boolean> => {
+    const known = realDirectories.get(relativePath);
+    if (known !== undefined) return known;
+    const slash = relativePath.lastIndexOf("/");
+    let real = await ensureRealDirectory(slash === -1 ? "" : relativePath.slice(0, slash));
+    if (real) {
+      const absolutePath = path.join(workspacePath, ...relativePath.split("/"));
+      const existing = await lstat(absolutePath).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (existing) {
+        real = existing.isDirectory();
+      } else {
+        await mkdir(absolutePath);
+      }
+    }
+    realDirectories.set(relativePath, real);
+    return real;
+  };
+  const toRestore: AgentMigrationDirectoryMode[] = [];
+  for (const directory of directories) {
+    if (isMigrationMetadataPath(directory.path)) continue;
+    if (await ensureRealDirectory(directory.path)) toRestore.push(directory);
+  }
+  toRestore.sort((a, b) => pathDepth(b.path) - pathDepth(a.path));
+  for (const directory of toRestore) {
+    // The owner always keeps rwx: a 500/000 directory would otherwise block the
+    // daemon's own later writes and the rm -rf of a rollback or backup prune.
+    // Group/other bits (what keeps a 700 credentials directory private) are kept.
+    await chmod(path.join(workspacePath, ...directory.path.split("/")), directory.mode | 0o700);
+  }
+}
+
+function pathDepth(relativePath: string): number {
+  let depth = 0;
+  for (let index = relativePath.indexOf("/"); index !== -1; index = relativePath.indexOf("/", index + 1)) depth += 1;
+  return depth;
+}
+
+function isMigrationMetadataPath(relativePath: string): boolean {
+  return relativePath === MIGRATION_METADATA_DIRECTORY || relativePath.startsWith(`${MIGRATION_METADATA_DIRECTORY}/`);
+}
+
+/** Paths a source never packs from its workspace: the migration writes its own. */
+function isReservedMigrationPath(relativePath: string): boolean {
+  return relativePath === AGENT_MIGRATION_COMMIT_MARKER_PATH || relativePath === AGENT_MIGRATION_DIRECTORY_MODES_PATH;
 }
 
 function assertIdentityFields(input: {
@@ -998,19 +1291,113 @@ class AgentMigrationBundleTooLargeError extends Error {}
 
 /** Uncompressed bytes of the files a migration would move, per top-level path. */
 async function measureWorkspaceBytesByTopLevelPath(workspacePath: string): Promise<Map<string, number>> {
-  const bytesByTopLevelPath = new Map<string, number>();
+  return (await measureAgentMigrationWorkspace(workspacePath)).bytesByTopLevelPath;
+}
+
+interface AgentMigrationWorkspaceMeasure {
+  /** Entries the bundle would carry (files, symlinks), as the packing walk counts them. */
+  entries: number;
+  /** Uncompressed bytes of the regular files among them. */
+  bytes: number;
+  bytesByTopLevelPath: Map<string, number>;
+  countByTopLevelPath: Map<string, number>;
+}
+
+/**
+ * The packing walk (same ignore and regenerable rules), listing and lstat
+ * only: what the bundle would carry, by count and uncompressed size. Counted
+ * as the packing counts: every listed entry toward the entry limit (as the
+ * check after the first listing does), and bytes only for regular files (a
+ * symlink is packed with size 0; a hard link is packed, and counted, once per
+ * path). Unreadable directories are passed over by the same walk. An
+ * unreadable file is found only when the packer opens it, so it is counted
+ * here and skipped there: the estimate may be over by its size, which the
+ * early check's margin absorbs unless it is huge; no file is opened here.
+ */
+async function measureAgentMigrationWorkspace(
+  workspacePath: string,
+  signal?: AbortSignal,
+): Promise<AgentMigrationWorkspaceMeasure> {
+  const workspace = path.resolve(workspacePath);
+  const measure: AgentMigrationWorkspaceMeasure = {
+    entries: 0,
+    bytes: 0,
+    bytesByTopLevelPath: new Map(),
+    countByTopLevelPath: new Map(),
+  };
   await listAgentMigrationWorkspace({
-    workspacePath,
+    workspacePath: workspace,
     measureIgnored: false,
     async onEntry(relativePath) {
-      if (relativePath === AGENT_MIGRATION_COMMIT_MARKER_PATH) return;
-      const entryStat = await lstat(path.join(workspacePath, relativePath)).catch(() => null);
-      if (!entryStat?.isFile()) return;
+      signal?.throwIfAborted();
+      if (isReservedMigrationPath(relativePath)) return;
       const topLevelPath = agentMigrationTopLevelPath(relativePath);
-      bytesByTopLevelPath.set(topLevelPath, (bytesByTopLevelPath.get(topLevelPath) ?? 0) + entryStat.size);
+      measure.entries += 1;
+      measure.countByTopLevelPath.set(topLevelPath, (measure.countByTopLevelPath.get(topLevelPath) ?? 0) + 1);
+      const entryStat = await lstat(path.join(workspace, relativePath)).catch(() => null);
+      if (!entryStat?.isFile()) return;
+      measure.bytes += entryStat.size;
+      measure.bytesByTopLevelPath.set(topLevelPath, (measure.bytesByTopLevelPath.get(topLevelPath) ?? 0) + entryStat.size);
     },
   });
-  return bytesByTopLevelPath;
+  return measure;
+}
+
+/**
+ * How far over a cap the estimate must be before the move fails without
+ * packing. The estimate is taken while the agent still runs, and it may delete
+ * files before the pack; a workspace between the cap and the margin is packed
+ * and meets the exact checks as before.
+ */
+export const AGENT_MIGRATION_EARLY_TOO_LARGE_MARGIN = 0.05;
+
+/**
+ * Fails a move that cannot fit, before the source agent is stopped: a cheap
+ * walk (listing and lstat, nothing read) of what the bundle would carry, after
+ * the ignore and regenerable exclusions. Only the caps that measure what the
+ * walk sees are applied: the entry limit and the uncompressed cap
+ * (`maxExpandedBytes`). The compressed cap (the lease's `maxBytes`) is never
+ * applied here, since no compression ratio is safe to assume; a workspace that
+ * might compress under it is packed as before. Throws the same errors, in the
+ * same wire format, as the checks during and after packing, so every Server
+ * and client reads them unchanged. Null when the walk itself failed: that is
+ * left to the packing walk, which fails the same way it always did.
+ */
+export async function assertAgentMigrationWorkspaceMayFit(input: {
+  workspacePath: string;
+  /** Test seam; defaults to AGENT_MIGRATION_MAX_ARCHIVE_ENTRIES. */
+  maxEntries?: number;
+  /** Test seam; defaults to MAX_AGENT_MIGRATION_TRANSFER_BYTES. */
+  maxExpandedBytes?: number;
+  signal?: AbortSignal;
+}): Promise<{ entries: number; bytes: number } | null> {
+  const maxEntries = input.maxEntries ?? AGENT_MIGRATION_MAX_ARCHIVE_ENTRIES;
+  assertPositiveSafeInteger(maxEntries, "MIGRATION_OBJECT_STORE_MAX_ENTRIES_INVALID");
+  const maxExpandedBytes = input.maxExpandedBytes ?? MAX_AGENT_MIGRATION_TRANSFER_BYTES;
+  assertPositiveSafeInteger(maxExpandedBytes, "MIGRATION_OBJECT_STORE_MAX_BYTES_INVALID");
+  let measure: AgentMigrationWorkspaceMeasure;
+  try {
+    measure = await measureAgentMigrationWorkspace(input.workspacePath, input.signal);
+  } catch {
+    input.signal?.throwIfAborted();
+    // Not a size answer (a missing workspace, an unreadable key path, EIO):
+    // the move goes on as before, and packing meets it and fails as it did.
+    return null;
+  }
+  const overMargin = (value: number, cap: number) => value > cap * (1 + AGENT_MIGRATION_EARLY_TOO_LARGE_MARGIN);
+  if (overMargin(measure.entries, maxEntries)) {
+    assertAgentMigrationObjectStoreEntryLimit([], maxEntries, {
+      entryCount: measure.entries,
+      countByTopLevelPath: measure.countByTopLevelPath,
+    });
+  }
+  if (overMargin(measure.bytes, maxExpandedBytes)) {
+    throw new Error(
+      `MIGRATION_OBJECT_STORE_BUNDLE_TOO_LARGE:actualBytes=${measure.bytes}:maxBytes=${maxExpandedBytes}`
+      + `:topEntries=${bundleTooLargeTopEntries(measure.bytesByTopLevelPath)}`,
+    );
+  }
+  return { entries: measure.entries, bytes: measure.bytes };
 }
 
 /** Packing stops here, so `actualBytes` is where it stopped, not the full size. */

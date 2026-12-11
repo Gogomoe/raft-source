@@ -1,12 +1,14 @@
-import { MessageSquare, Pencil } from "lucide-react";
+import type { MouseEvent } from "react";
+import { Pencil } from "lucide-react";
 import { useIntl } from "react-intl";
 import { Badge } from "@botiverse/raft-ui";
+import { ThreadIcon } from "@botiverse/ricons";
 
 interface ThreadRepliesBadgeProps {
   replyCount: number;
   unreadCount: number;
   hasDraft: boolean;
-  onClick: () => void;
+  onClick: (event: MouseEvent<HTMLButtonElement>) => void;
 }
 
 export function ThreadRepliesBadge({
@@ -29,11 +31,10 @@ export function ThreadRepliesBadge({
       onClick={onClick}
       appearance={hasUnreadReplies ? "soft" : "solid"}
       variant={hasUnreadReplies ? "information" : "default"}
-      className="transition-colors"
     >
       {hasReplies ? (
         <>
-          <MessageSquare size={12} className="shrink-0" />
+          <ThreadIcon width={12} height={12} className="shrink-0" />
           {formatMessage({ id: "message.inlineThreadReplies.replyCount" }, { count: replyCount })}
         </>
       ) : (

@@ -1,5 +1,8 @@
+import { DmPeerNotMemberError } from "../services/dmSendPolicy";
 import { Router, type NextFunction, type Request, type Response, type Router as RouterType } from "express";
 import { UUID_RE } from "../lib/messageId";
+import { signAttachmentDownloadToken } from "../middleware/auth";
+import { refuse, type RefusalInput } from "../lib/refusal";
 import {
   createAttachmentPreviewBridgeTransform,
 } from "../services/attachmentPreviewBridge";
@@ -8,19 +11,23 @@ import multer from "multer";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import sharp, { type Sharp } from "sharp";
+import { withImageDecodeSlot } from "../lib/imageDecodeLimit";
 import { eq, inArray, and, isNull, isNotNull } from "drizzle-orm";
 import {
+  replaceAgentLineBreaks,
   FREE_SINGLE_FILE_UPLOAD_LIMIT_BYTES,
   PRO_SINGLE_FILE_UPLOAD_LIMIT_BYTES,
   type AttachmentPreviewResponse,
+  summarizeAttachmentPreviewResponse,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { attachments, messages } from "../db/schema";
+import { attachmentUploadReservations, attachments, messages } from "../db/schema";
 import * as channelService from "../services/channelService";
 import * as userService from "../services/userService";
 import * as attachmentCommentService from "../services/attachmentCommentService";
 import { parseStructuredMentions } from "./messages";
-import { isChannelReadOnlyByBillingFeature, isChannelReadOnlyByQuota } from "../services/planService";
+import { channelBillingReadOnlyBody, getChannelBillingReadOnly, isChannelReadOnlyByBillingFeature, isChannelReadOnlyByQuota } from "../services/planService";
+import { noteFreePlanPaywallHit, notePaywallHit } from "./paywallHit";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
 import { getAttachmentPreviewProvider } from "../services/attachmentPreviews/registry";
 import { getAttachmentPreviewWithCache, type AttachmentPreviewCacheOutcome } from "../services/attachmentPreviews/previewCache";
@@ -35,7 +42,7 @@ import {
   buildFileUploadQuotaExceededResponse,
   getFileUploadQuotaSummary,
 } from "../services/fileUploadQuotaService";
-import { getWebFrameAncestorOrigins } from "../config/appUrl";
+import { getFramedByOrigins, getWebFrameAncestorOrigins } from "../config/appUrl";
 import {
   getAttachmentsForMessagesWithExecutor,
 } from "../services/attachmentLinkingService";
@@ -44,6 +51,15 @@ import {
   getLegacyAttachmentFileSizeLimitBytes,
 } from "../services/attachmentUploadPolicy";
 import { resolveReadableAttachmentAuthorityContext } from "../services/attachmentAuthorityService";
+import {
+  type AttachmentObjectMetadata,
+  type ResolvedAttachment,
+  withAttachmentObjectMetadata,
+} from "../services/attachmentRecord";
+import { getRequestHistoryWindow, isAttachmentBehindWindow } from "../services/historyWindow";
+import { terminateAttachmentReservationWithExecutor, resolveAttachmentLifecycleDatabaseNow } from "../services/attachmentLifecycleService";
+import { assertChannelWritableOrConversionDrainInTransaction } from "../services/channelConversionFenceService";
+import { reconcileConversionUploadBlocker } from "../services/channelConversionUploadReconciliation";
 import { uploadAttachmentBuffers } from "../services/attachmentUploadWriterService";
 import { buildSvgRasterTransferKey } from "../services/attachmentTransferIntentService";
 import { sendJsonServerError } from "./errorResponse";
@@ -60,6 +76,12 @@ const SVG_RASTER_PREVIEW_QUALITY = 85;
 const SVG_RASTER_DENSITY = 192;
 const SVG_RASTER_MAX_PIXELS = 4096 * 4096;
 const HEIC_DECODE_MAX_PIXELS = 64 * 1024 * 1024;
+/**
+ * The pixel cap for a direct upload's thumbnail (task #57): sharp reads the
+ * dimensions from the header and refuses a larger image before decoding its
+ * pixels, the same bound HEIC uses.
+ */
+export const DIRECT_UPLOAD_THUMBNAIL_MAX_PIXELS = HEIC_DECODE_MAX_PIXELS;
 const HTML_PREVIEW_TOKEN_TTL_SECONDS = 300;
 export const ATTACHMENT_PRESIGNED_URL_TTL_SECONDS = 300;
 // Inline video/audio previews use the presigned URL as a long-lived
@@ -140,20 +162,97 @@ async function createImageSharp(buffer: Buffer, mimeType?: string | null): Promi
     : sharp(buffer).rotate();
 }
 
-/** Generate a WebP thumbnail from an image buffer. SVG input is rasterized first. */
-export async function generateThumbnail(buffer: Buffer, mimeType?: string | null): Promise<Buffer> {
+/**
+ * Budgets for an animated GIF thumbnail (#triage:#139). Decoding costs the
+ * input's width x height x frames; encoding costs the output's, and sets the
+ * thumbnail's size. Over either, too many frames, an output over the byte cap,
+ * or a frame that fails to decode, and the GIF keeps a still first-frame
+ * thumbnail; the lightbox still plays the original.
+ */
+export const ANIMATED_GIF_THUMBNAIL_MAX_PIXELS = 16 * 1024 * 1024;
+export const ANIMATED_GIF_THUMBNAIL_MAX_OUTPUT_PIXELS = 4 * 1024 * 1024;
+export const ANIMATED_GIF_THUMBNAIL_MAX_FRAMES = 120;
+export const ANIMATED_GIF_THUMBNAIL_MAX_BYTES = 1024 * 1024;
+
+function isGifMimeType(mimeType?: string | null): boolean {
+  return mimeType?.toLowerCase() === "image/gif";
+}
+
+/**
+ * A GIF's thumbnail animates, like Slack's and Discord's previews: all frames
+ * resized to the thumbnail width, as an animated WebP. Null when it is a single
+ * frame or over a budget, so the caller renders the still thumbnail.
+ */
+async function renderAnimatedGifThumbnail(buffer: Buffer): Promise<Buffer | null> {
+  try {
+    const { pages, width, pageHeight, height } = await sharp(buffer).metadata();
+    const frames = pages ?? 1;
+    const frameHeight = pageHeight ?? height ?? 0;
+    if (frames < 2 || frames > ANIMATED_GIF_THUMBNAIL_MAX_FRAMES || !width || !frameHeight) return null;
+    if (width * frameHeight * frames > ANIMATED_GIF_THUMBNAIL_MAX_PIXELS) return null;
+    const outWidth = Math.min(width, THUMBNAIL_MAX_WIDTH);
+    const outHeight = Math.ceil(frameHeight * outWidth / width);
+    if (outWidth * outHeight * frames > ANIMATED_GIF_THUMBNAIL_MAX_OUTPUT_PIXELS) return null;
+    const thumbnail = await sharp(buffer, { animated: true, limitInputPixels: ANIMATED_GIF_THUMBNAIL_MAX_PIXELS })
+      .resize(THUMBNAIL_MAX_WIDTH, undefined, { withoutEnlargement: true })
+      .webp({ quality: THUMBNAIL_QUALITY, effort: 2 })
+      .toBuffer();
+    return thumbnail.byteLength > ANIMATED_GIF_THUMBNAIL_MAX_BYTES ? null : thumbnail;
+  } catch {
+    // A frame browsers still play may fail to decode here: the still thumbnail
+    // (first frame) is what the GIF had before, not a missing one.
+    return null;
+  }
+}
+
+/** The animated GIF thumbnail, or null for the caller's still one. */
+async function renderGifThumbnailIfAnimated(buffer: Buffer, mimeType?: string | null): Promise<Buffer | null> {
+  return isGifMimeType(mimeType) ? renderAnimatedGifThumbnail(buffer) : null;
+}
+
+async function renderThumbnail(buffer: Buffer, mimeType?: string | null): Promise<Buffer> {
+  const animated = await renderGifThumbnailIfAnimated(buffer, mimeType);
+  if (animated) return animated;
   return (await createImageSharp(buffer, mimeType))
     .resize(THUMBNAIL_MAX_WIDTH, undefined, { withoutEnlargement: true })
     .webp({ quality: THUMBNAIL_QUALITY })
     .toBuffer();
 }
 
-/** Generate the larger safe bitmap used by the image lightbox for SVG attachments. */
+/** Generate a WebP thumbnail from an image buffer, in an image-decode slot. SVG input is rasterized first. */
+export async function generateThumbnail(buffer: Buffer, mimeType?: string | null): Promise<Buffer> {
+  return withImageDecodeSlot(() => renderThumbnail(buffer, mimeType));
+}
+
+/**
+ * A direct upload's thumbnail (task #57): the multipart thumbnail, with the
+ * raster formats also held to DIRECT_UPLOAD_THUMBNAIL_MAX_PIXELS (HEIC and SVG
+ * already carry their own caps). The caller bounds the bytes it reads.
+ */
+export async function generateDirectUploadThumbnail(buffer: Buffer, mimeType: string): Promise<Buffer> {
+  return withImageDecodeSlot(async () => {
+    if (isHeicAttachmentMimeType(mimeType) || isSvgAttachmentMimeType(mimeType)) return renderThumbnail(buffer, mimeType);
+    const animated = await renderGifThumbnailIfAnimated(buffer, mimeType);
+    if (animated) return animated;
+    return sharp(buffer, { limitInputPixels: DIRECT_UPLOAD_THUMBNAIL_MAX_PIXELS }).rotate()
+      .resize(THUMBNAIL_MAX_WIDTH, undefined, { withoutEnlargement: true })
+      .webp({ quality: THUMBNAIL_QUALITY })
+      .toBuffer();
+  });
+}
+
+/** Whether a thumbnail failure is the image itself being over the pixel caps (no retry helps). */
+export function isThumbnailPixelLimitError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /pixel limit|dimensions exceed preview limit/i.test(message);
+}
+
+/** Generate the larger safe bitmap used by the image lightbox for SVG attachments, in an image-decode slot. */
 export async function generateSvgRasterPreview(buffer: Buffer): Promise<Buffer> {
-  return (await createImageSharp(buffer, "image/svg+xml"))
+  return withImageDecodeSlot(async () => (await createImageSharp(buffer, "image/svg+xml"))
     .resize(SVG_RASTER_PREVIEW_MAX_WIDTH, SVG_RASTER_PREVIEW_MAX_WIDTH, { fit: "inside", withoutEnlargement: true })
     .webp({ quality: SVG_RASTER_PREVIEW_QUALITY })
-    .toBuffer();
+    .toBuffer());
 }
 
 export const attachmentRouter: RouterType = Router();
@@ -223,13 +322,37 @@ export function isAttachmentUploadEnabled(): boolean {
   return process.env.ATTACHMENT_UPLOAD_ENABLED !== "false";
 }
 
-export function getAttachmentTooLargeMessage(limitBytes = MAX_ATTACHMENT_FILE_SIZE_BYTES): string {
+function attachmentSizeLabel(limitBytes: number): string {
   const mebibyte = 1024 * 1024;
-  const label = limitBytes % mebibyte === 0
+  return limitBytes % mebibyte === 0
     ? `${limitBytes / mebibyte}MB`
     : `${limitBytes} bytes`;
-  return `Max ${label} per file`;
 }
+
+export function getAttachmentTooLargeMessage(limitBytes = MAX_ATTACHMENT_FILE_SIZE_BYTES): string {
+  return `Max ${attachmentSizeLabel(limitBytes)} per file`;
+}
+
+/**
+ * The agent routes' multipart upload refusal for a file over the plan's limit
+ * (413 `ATTACHMENT_TOO_LARGE`, through refuse()): the limit is in the
+ * sentence (no agent client read the former `maxBytes`).
+ */
+export function attachmentTooLargeRefusal(limitBytes: number): { code: "ATTACHMENT_TOO_LARGE"; error: string } {
+  return {
+    code: "ATTACHMENT_TOO_LARGE",
+    error: `That file is over this server's upload limit of ${attachmentSizeLabel(limitBytes)} per file: upload a smaller file.`,
+  };
+}
+
+/**
+ * An attachment that isn't there, and one the caller can't read (another
+ * server's, a channel they can't see, behind the history window, an object
+ * storage has lost): one answer for all of them, so an id is no existence
+ * oracle. The code is the agent routes' and the comment service's for the
+ * same sentence (internalAgentApi.ts, attachmentCommentService.ts).
+ */
+const ATTACHMENT_NOT_FOUND_REFUSAL: RefusalInput = { code: "attachment_not_found", error: "Attachment not found" };
 
 export function buildAttachmentTooLargeResponse(limitBytes = MAX_ATTACHMENT_FILE_SIZE_BYTES): {
   error: string;
@@ -276,11 +399,14 @@ export function runSingleAttachmentUpload(req: Request, res: Response, next: Nex
   void resolveRequestAttachmentFileSizeLimitBytes(req).then((limitBytes) => {
     createAttachmentUpload(limitBytes).single("file")(req, res, (err: unknown) => {
       if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
-        res.status(413).json(buildAttachmentTooLargeResponse(limitBytes));
+        void noteFreePlanPaywallHit(req, "upload_file_size");
+        // Only the agent routes upload one file at a time: they answer the
+        // same refusal as their own size check after multer.
+        refuse(res, 413, attachmentTooLargeRefusal(limitBytes));
         return;
       }
       if (err) {
-        res.status(400).json({ error: err instanceof Error ? err.message : "Upload failed" });
+        refuse(res, 400, { code: "invalid_request", error: err instanceof Error ? err.message : "Upload failed" });
         return;
       }
       next();
@@ -300,11 +426,13 @@ function runAttachmentUpload(req: Request, res: Response, next: NextFunction): v
   void resolveRequestLegacyAttachmentFileSizeLimitBytes(req).then((limitBytes) => {
     createAttachmentUpload(limitBytes).array("files", MAX_ATTACHMENT_UPLOAD_FILES)(req, res, (err: unknown) => {
       if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
+        void noteFreePlanPaywallHit(req, "upload_file_size");
+        // refusal-ok: top-level maxBytes beside error and errorCode (buildAttachmentTooLargeResponse; attachments.api.test.ts pins the body); refuse() writes no top-level fields
         res.status(413).json(buildAttachmentTooLargeResponse(limitBytes));
         return;
       }
       if (err) {
-        res.status(400).json({ error: err instanceof Error ? err.message : "Upload failed" });
+        refuse(res, 400, { code: "invalid_request", error: err instanceof Error ? err.message : "Upload failed" });
         return;
       }
       next();
@@ -455,7 +583,12 @@ export function normalizeUploadedMimeType(
     || "application/octet-stream";
 }
 
+/** A stored or uploaded filename as shown: mojibake repaired, and no line break (it lands on a message's header line). */
 export function normalizeAttachmentFilename(filename: string): string {
+  return replaceAgentLineBreaks(repairAttachmentFilenameEncoding(filename), " ");
+}
+
+function repairAttachmentFilenameEncoding(filename: string): string {
   if (!/[^\x00-\x7F]/.test(filename)) return filename;
 
   const repaired = Buffer.from(filename, "latin1").toString("utf8");
@@ -618,8 +751,15 @@ const DESKTOP_APP_FRAME_ANCESTOR = "app://raft";
 // (an origin identifier, not an application identity); attachment ACL / token
 // checks still run before the stream, and every other origin stays refused.
 // CORS and the web-side frame policy are untouched.
-function getPreviewFrameAncestorOrigins(raw = process.env.CORS_ORIGIN): string[] {
-  return [...getWebFrameAncestorOrigins(raw), DESKTOP_APP_FRAME_ANCESTOR];
+//
+// Then FRAMED_BY_ORIGINS (getFramedByOrigins): a page that frames the Raft app
+// itself (Deck). frame-ancestors names every ancestor, so a preview the app
+// frames inside Deck is blocked unless Deck is listed too. An ancestor only:
+// it is not a CORS origin, not a redirect target, and nothing here takes a
+// message from it; the preview's parent is still the app. Unset: none.
+function getPreviewFrameAncestorOrigins(raw = process.env.CORS_ORIGIN, framedBy = process.env.FRAMED_BY_ORIGINS): string[] {
+  const origins = [...getWebFrameAncestorOrigins(raw), DESKTOP_APP_FRAME_ANCESTOR];
+  return [...origins, ...getFramedByOrigins(framedBy).filter((origin) => !origins.includes(origin))];
 }
 
 export function buildAttachmentInlinePreviewContentSecurityPolicy(frameAncestorOrigins = getPreviewFrameAncestorOrigins()): string {
@@ -680,7 +820,7 @@ function logAttachmentAccessError(
   operation: "url" | "serve" | "preview",
   attachmentId: string | undefined,
   err: unknown,
-  attachment?: typeof attachments.$inferSelect | null,
+  attachment?: (typeof attachments.$inferSelect & Partial<AttachmentObjectMetadata>) | null,
 ): void {
   console.error(`[Attachments] Failed to ${operation} attachment`, {
     attachmentId: attachment?.id ?? attachmentId ?? null,
@@ -693,84 +833,35 @@ function logAttachmentAccessError(
   }, err);
 }
 
-async function canAccessLinkedJointAttachment(
-  attachment: typeof attachments.$inferSelect,
-  req: Request,
-): Promise<boolean> {
-  // Message-child resource access seam.
-  //
-  // Linked attachments inherit visibility from their message, not from the
-  // attachment's storage server alone. For joint channels the message is stored
-  // in canonical storage, while the caller's permission lives on their local
-  // projection channel. Keep this resolver shape aligned with reaction access
-  // in routes/messages.ts. If another message-child resource is added (read
-  // receipts, saved/pinned state, translations, shares, previews, etc.),
-  // extract a shared resolveMessageResourceAccess({ messageId, serverId, actor })
-  // helper instead of copying a new one-off joint-channel authorization branch.
-  if (!attachment.messageId || !req.userId || !req.serverId) return false;
-
-  const db = getDb();
-  const [message] = await db
-    .select({ channelId: messages.channelId })
-    .from(messages)
-    .where(eq(messages.id, attachment.messageId))
-    .limit(1);
-  if (!message) return false;
-
-  const projections = await channelService.getActiveJointChannelProjectionsByLocalChannel(message.channelId);
-  const localProjection = projections.find((projection) => projection.serverId === req.serverId);
-  if (!localProjection) return false;
-
-  return channelService.canUserAccessChannel(localProjection.localChannelId, req.userId, req.serverId);
-}
-
-async function verifyAttachmentAccess(
-  attachment: typeof attachments.$inferSelect,
-  req: Request,
-): Promise<boolean> {
-  let authorityChannelId = attachment.channelId;
-  if (attachment.messageId) {
-    const [message] = await getDb().select({ channelId: messages.channelId }).from(messages)
-      .where(eq(messages.id, attachment.messageId)).limit(1);
-    if (!message) return false;
-    authorityChannelId = message.channelId;
-  }
-  if (req.userId) {
-    if (await channelService.canUserAccessChannel(authorityChannelId, req.userId, req.serverId!)) {
-      return true;
-    }
-    return canAccessLinkedJointAttachment(attachment, req);
-  }
-  if (req.machineId) {
-    const channel = await channelService.getChannel(authorityChannelId);
-    if (channel?.serverId === req.serverId) return true;
-    // A joint message lives in canonical storage; the machine's server holds a
-    // projection of that channel.
-    if (!attachment.messageId) return false;
-    const projections = await channelService.getActiveJointChannelProjectionsByLocalChannel(authorityChannelId);
-    return projections.some((projection) => projection.serverId === req.serverId);
-  }
-  return false;
-}
-
 async function resolveReadableAttachmentForRequest(
   projection: typeof attachments.$inferSelect,
   req: Request,
   principalOverride?: { type: "user" | "machine"; id: string },
-): Promise<typeof attachments.$inferSelect | null> {
-  // Legacy null-object projections remain readable during the rolling window.
-  // Once bound, the typed RFC 049 resolver owns both authorization and the
-  // immutable physical read model; it never falls back to projection copies.
-  if (!projection.objectId) {
-    if (principalOverride) return projection;
-    return await verifyAttachmentAccess(projection, req) ? projection : null;
-  }
+): Promise<ResolvedAttachment | null> {
+  const readable = await resolveReadableAttachmentAccess(projection, req, principalOverride);
+  if (!readable) return null;
+  // A file posted in a message behind the plan's history window is behind it
+  // too (services/historyWindow.ts); the web never shows that message. The
+  // window is read once per request (batch routes resolve many files), and a
+  // bound file's message time comes from the access check's own row.
+  const historyWindow = await getRequestHistoryWindow(req, req.serverId!);
+  const behind = await isAttachmentBehindWindow(
+    { messageId: readable.attachment.messageId, messageCreatedAt: readable.messageCreatedAt },
+    historyWindow,
+  );
+  return behind ? null : readable.attachment;
+}
+
+async function resolveReadableAttachmentAccess(
+  projection: typeof attachments.$inferSelect,
+  req: Request,
+  principalOverride?: { type: "user" | "machine"; id: string },
+): Promise<{ attachment: ResolvedAttachment; messageCreatedAt: Date | null } | null> {
+  // The typed RFC 049 resolver owns both authorization and the immutable
+  // physical read model (attachment_objects).
   if (!req.serverId) return null;
-  const principal = principalOverride ?? (req.userId
-    ? { type: "user" as const, id: req.userId }
-    : req.machineId
-      ? { type: "machine" as const, id: req.machineId }
-      : null);
+  // Machine credentials do not read attachments (#proj-raft-computer:8e6a4629).
+  const principal = principalOverride ?? (req.userId ? { type: "user" as const, id: req.userId } : null);
   if (!principal) return null;
   const context = await resolveReadableAttachmentAuthorityContext({
     projectionId: projection.id,
@@ -779,22 +870,18 @@ async function resolveReadableAttachmentForRequest(
   });
   if (!context) return null;
   return {
-    ...context.projection,
-    channelId: context.localHostChannel.id,
-    uploaderId: context.object.uploaderId,
-    uploaderType: context.object.uploaderType,
-    mimeType: context.object.mimeType,
-    sizeBytes: context.object.sizeBytes,
-    storageKey: context.object.storageKey,
-    thumbnailKey: context.object.thumbnailKey,
-    contentHash: context.object.contentHash,
-    width: context.object.width,
-    height: context.object.height,
+    attachment: withAttachmentObjectMetadata({
+      ...context.projection,
+      channelId: context.localHostChannel.id,
+      uploaderId: context.object.uploaderId,
+      uploaderType: context.object.uploaderType,
+    }, context.object),
+    messageCreatedAt: context.canonicalMessage.createdAt,
   };
 }
 
 function signHtmlPreviewToken(
-  attachment: typeof attachments.$inferSelect,
+  attachment: ResolvedAttachment,
   req: Request,
 ): { token: string; expiresAt: string } {
   const nowMs = Date.now();
@@ -853,23 +940,7 @@ function verifyHtmlPreviewToken(
   }
 }
 
-function buildAuthenticatedAttachmentUrl(req: Request, pathSuffix = ""): URL {
-  const serverUrl = process.env.SERVER_URL || `${req.protocol}://${req.get("host")}`;
-  const url = new URL(`${serverUrl}/api/attachments/${req.params.id}${pathSuffix}`);
-  const authHeader = req.headers.authorization;
-  const queryToken = typeof req.query.token === "string" ? req.query.token : null;
-  if (authHeader?.startsWith("Bearer ")) {
-    url.searchParams.set("token", authHeader.slice(7));
-  } else if (queryToken) {
-    url.searchParams.set("token", queryToken);
-  }
-  if (req.serverId) {
-    url.searchParams.set("serverId", req.serverId);
-  }
-  return url;
-}
-
-function buildHtmlPreviewUrl(req: Request, attachment: typeof attachments.$inferSelect): {
+function buildHtmlPreviewUrl(req: Request, attachment: ResolvedAttachment): {
   url: URL;
   expiresAt: string;
 } {
@@ -891,44 +962,48 @@ attachmentRouter.post(
     try {
       const files = req.files as Express.Multer.File[];
       if (!files || files.length === 0) {
-        res.status(400).json({ error: "No files provided" });
+        refuse(res, 400, { code: "invalid_input", error: "No files provided" });
         return;
       }
       if (files.some(isEmptyUploadedFile)) {
-        res.status(400).json({ error: "Empty files are not allowed" });
+        refuse(res, 400, { code: "invalid_input", error: "Empty files are not allowed" });
         return;
       }
       const tooLargeResponse = await getRequestAttachmentTooLargeResponse(req);
       if (files.some((file) => isOversizedUploadedFile(file, tooLargeResponse.maxBytes))) {
+        void noteFreePlanPaywallHit(req, "upload_file_size");
+        // refusal-ok: top-level maxBytes beside error and errorCode (buildAttachmentTooLargeResponse; attachments.api.test.ts pins the body); refuse() writes no top-level fields
         res.status(413).json(tooLargeResponse);
         return;
       }
 
       const channelId = req.body.channelId;
       if (!channelId) {
-        res.status(400).json({ error: "channelId is required" });
+        refuse(res, 400, { code: "channel_id_required", error: "channelId is required" });
         return;
       }
 
       // Verify channel access
       const canAccess = await channelService.canUserAccessChannel(channelId, req.userId!, req.serverId!);
       if (!canAccess || !await channelService.canUserPostToChannel(channelId, req.userId!)) {
-        res.status(403).json({ error: "You do not have access to this channel" });
+        refuse(res, 403, { code: "forbidden", error: "You do not have access to this channel" });
         return;
       }
 
       // Archive gate: no new attachments on an archived channel.
       if (await channelService.isChannelArchived(channelId)) {
-        res.status(409).json({ error: "This channel is archived", code: "channel_archived" });
+        refuse(res, 409, { code: "channel_archived", error: "This channel is archived" });
         return;
       }
-      if (await isChannelReadOnlyByBillingFeature(channelId, req.serverId!)) {
-        res.status(403).json({ error: "This joint channel is read-only because it has more than 2 free servers. It becomes writable again when a server upgrades or a free server leaves." });
+      const billingReadOnly = await getChannelBillingReadOnly(channelId, req.serverId!);
+      if (billingReadOnly) {
+        // refusal-ok: top-level externalFreezeAt, as POST /messages answers (planService channelBillingReadOnlyBody); refuse() writes no top-level fields
+        res.status(403).json(channelBillingReadOnlyBody(billingReadOnly));
         return;
       }
 
       if (await isChannelReadOnlyByQuota(channelId, req.serverId!)) {
-        res.status(403).json({ error: "This channel is read-only because its quota was exceeded" });
+        refuse(res, 403, { code: "channel_read_only", error: "This channel is read-only because its quota was exceeded" });
         return;
       }
 
@@ -972,13 +1047,48 @@ attachmentRouter.post(
         return;
       }
       if (err instanceof FileUploadQuotaExceededError) {
-        res.status(err.status).json(await buildFileUploadQuotaExceededResponse(req.serverId!, err));
+        notePaywallHit(req, "upload_monthly_quota", { requestedBytes: err.requestedBytes, monthUsedBytes: err.summary.usedBytes });
+        res.status(err.status).json(await buildFileUploadQuotaExceededResponse(req.serverId!, err, "human"));
         return;
       }
       res.status(500).json({ error: "Failed to upload files" });
     }
   }
 );
+
+// Both multipart and direct uploads hand the composer a reservation ID on completion.
+attachmentRouter.delete("/:id/draft", async (req, res) => {
+  const { id } = req.params;
+  if (!UUID_RE.test(id)) {
+    refuse(res, 400, { code: "invalid_input", error: "Invalid attachment ID." });
+    return;
+  }
+  const reservation = await getDb().transaction(async (tx) => {
+    const [owned] = await tx.select({ channelId: attachmentUploadReservations.channelId })
+      .from(attachmentUploadReservations)
+      .where(and(
+        eq(attachmentUploadReservations.id, id),
+        eq(attachmentUploadReservations.originServerId, req.serverId!),
+        eq(attachmentUploadReservations.creatorId, req.userId!),
+        eq(attachmentUploadReservations.creatorType, "user"),
+      ));
+    if (!owned) return null;
+    await assertChannelWritableOrConversionDrainInTransaction(tx, owned.channelId, { kind: "reservation", id });
+    return terminateAttachmentReservationWithExecutor(
+      tx, id, "canceled", "Removed from the draft.", await resolveAttachmentLifecycleDatabaseNow(tx), {}, true,
+    );
+  });
+  if (!reservation) {
+    refuse(res, 404, { code: "attachment_not_found", error: "Draft attachment not found." });
+    return;
+  }
+  if (reservation.state === "consumed") {
+    refuse(res, 409, { code: "attachment_already_consumed", error: "This attachment has already been sent." });
+    return;
+  }
+  await reconcileConversionUploadBlocker(reservation.channelId);
+  res.sendStatus(204);
+});
 
 // --- Attachment comments (attachment-comments MVP spec §4) ---------------
 // A comment is a normal message in the attachment's parent-message thread,
@@ -990,16 +1100,10 @@ attachmentRouter.post(
 // for clarity; only attachments the caller can access are included.
 attachmentRouter.get("/comments/counts", async (req, res) => {
   try {
-    // Feature flag gate: outside the enabled server the feature does not
-    // exist — consistent 403, not an empty result.
-    if (!(await attachmentCommentService.attachmentCommentsEnabledForServer(req.serverId!, req.userId!))) {
-      res.status(403).json({ error: "Attachment comments are not enabled on this server", code: "attachment_comments_disabled" });
-      return;
-    }
     const idsParam = typeof req.query.ids === "string" ? req.query.ids : "";
     const ids = idsParam.split(",").map((s) => s.trim()).filter(Boolean);
     if (ids.length === 0 || ids.length > 100) {
-      res.status(400).json({ error: "ids must contain 1-100 attachment ids" });
+      refuse(res, 400, { code: "invalid_input", error: "ids must contain 1-100 attachment ids" });
       return;
     }
     const db = getDb();
@@ -1019,13 +1123,6 @@ attachmentRouter.get("/comments/counts", async (req, res) => {
 // List comments scoped to one attachment (thread messages joined via refs).
 attachmentRouter.get("/:id/comments", async (req, res) => {
   try {
-    if (!(await attachmentCommentService.attachmentCommentsEnabledForServer(req.serverId!, req.userId!))) {
-      res.status(403).json({ error: "Attachment comments are not enabled on this server", code: "attachment_comments_disabled" });
-      return;
-    }
-    // Deliberately AFTER the feature-flag gate, for the ordering reason spelled
-    // out on the POST sibling: a pre-gate 400 would leak that the feature
-    // exists to a server that has it disabled.
     if (rejectMalformedAttachmentId(req, res)) return;
     const db = getDb();
     const [projection] = await db
@@ -1037,7 +1134,7 @@ attachmentRouter.get("/:id/comments", async (req, res) => {
       ? await resolveReadableAttachmentForRequest(projection, req)
       : null;
     if (!attachment) {
-      res.status(404).json({ error: "Attachment not found" });
+      refuse(res, 404, ATTACHMENT_NOT_FOUND_REFUSAL);
       return;
     }
     const limit = typeof req.query.limit === "string" ? Number(req.query.limit) : undefined;
@@ -1070,16 +1167,6 @@ attachmentRouter.get("/:id/comments", async (req, res) => {
 // member + not read-only); the service owns mechanics and state validation.
 attachmentRouter.post("/:id/comments", async (req, res) => {
   try {
-    // Feature flag gate answers before ANY body validation: a non-enabled
-    // server must see one uniform 403 for every payload — a pre-gate 400
-    // (e.g. mentions_invalid) would leak that the feature exists and which
-    // inputs it parses. The service checks again (agent transport shares that
-    // pipeline); this route-level check only owns ordering.
-    if (!(await attachmentCommentService.attachmentCommentsEnabledForServer(req.serverId!, req.userId!))) {
-      res.status(403).json({ error: "Attachment comments are not enabled on this server", code: "attachment_comments_disabled" });
-      return;
-    }
-    // Same ordering rule as the flag gate above: this 400 must not precede it.
     if (rejectMalformedAttachmentId(req, res)) return;
     const db = getDb();
     const [projection] = await db
@@ -1091,13 +1178,13 @@ attachmentRouter.post("/:id/comments", async (req, res) => {
       ? await resolveReadableAttachmentForRequest(projection, req)
       : null;
     if (!attachment) {
-      res.status(404).json({ error: "Attachment not found" });
+      refuse(res, 404, ATTACHMENT_NOT_FOUND_REFUSAL);
       return;
     }
     const content = req.body?.content;
     const mentions = parseStructuredMentions(req.body?.mentions);
     if (mentions === "invalid") {
-      res.status(400).json({ error: "Invalid mentions payload", code: "mentions_invalid" });
+      refuse(res, 400, { code: "mentions_invalid", error: "Invalid mentions payload" });
       return;
     }
     const userId = req.userId!;
@@ -1134,6 +1221,10 @@ attachmentRouter.post("/:id/comments", async (req, res) => {
       res.status(err.status).json({ error: err.message, code: err.code });
       return;
     }
+    if (err instanceof DmPeerNotMemberError) {
+      res.status(err.status).json({ error: err.message, code: err.code });
+      return;
+    }
     sendJsonServerError(req, res, { error: "Failed to create comment", logPrefix: "Comment create error:", err });
   }
 });
@@ -1159,10 +1250,7 @@ const ATTACHMENT_UUID_RE = UUID_RE;
 function rejectMalformedAttachmentId(req: Request, res: Response): boolean {
   const id = req.params.id;
   if (typeof id === "string" && ATTACHMENT_UUID_RE.test(id)) return false;
-  res.status(400).json({
-    error: "A valid attachment id is required",
-    code: "invalid_attachment_id",
-  });
+  refuse(res, 400, { code: "invalid_attachment_id", error: "A valid attachment id is required" });
   return true;
 }
 
@@ -1181,12 +1269,12 @@ attachmentPublicRouter.post("/urls", async (req, res) => {
   try {
     const rawIds = (req.body as { attachmentIds?: unknown })?.attachmentIds;
     if (!Array.isArray(rawIds) || rawIds.length === 0) {
-      res.status(400).json({ error: "attachmentIds is required" });
+      refuse(res, 400, { code: "invalid_input", error: "attachmentIds is required" });
       return;
     }
     const ids = [...new Set(rawIds.filter((id): id is string => typeof id === "string" && ATTACHMENT_UUID_RE.test(id)))];
     if (ids.length === 0 || ids.length > MAX_ATTACHMENT_URL_BATCH) {
-      res.status(400).json({ error: `attachmentIds must hold 1..${MAX_ATTACHMENT_URL_BATCH} valid ids` });
+      refuse(res, 400, { code: "invalid_input", error: `attachmentIds must hold 1..${MAX_ATTACHMENT_URL_BATCH} valid ids` });
       return;
     }
 
@@ -1214,15 +1302,24 @@ attachmentPublicRouter.post("/urls", async (req, res) => {
         // this route free of an ambient clock read.
         return { id: attachment.id, url, expiresAt: null };
       }
+      if (!req.userId || !req.sessionFamilyId || !req.serverId) return null;
       const serverUrl = getAttachmentStreamingBaseUrl(req);
       const url = new URL(`${serverUrl}/api/attachments/${attachment.id}`);
-      const authHeader = req.headers.authorization;
-      const queryToken = typeof req.query.token === "string" ? req.query.token : null;
-      if (authHeader?.startsWith("Bearer ")) url.searchParams.set("token", authHeader.slice(7));
-      else if (queryToken) url.searchParams.set("token", queryToken);
-      if (req.serverId) url.searchParams.set("serverId", req.serverId);
+      const resolvedMimeType = resolveAttachmentMimeType(attachment.filename, attachment.mimeType);
+      const ttlSeconds = isVideoPreviewAttachmentMimeType(resolvedMimeType) || isAudioPreviewAttachmentMimeType(resolvedMimeType)
+        ? ATTACHMENT_MEDIA_PREVIEW_PRESIGNED_URL_TTL_SECONDS
+        : ATTACHMENT_PRESIGNED_URL_TTL_SECONDS;
+      const { token: downloadToken, expiresAt } = signAttachmentDownloadToken({
+        userId: req.userId,
+        familyId: req.sessionFamilyId,
+        attachmentId: attachment.id,
+        serverId: req.serverId,
+        ttlSeconds,
+      });
+      url.searchParams.set("downloadToken", downloadToken);
+      url.searchParams.set("serverId", req.serverId);
       url.searchParams.set("disposition", "inline");
-      return { id: attachment.id, url: url.toString(), expiresAt: null };
+      return { id: attachment.id, url: url.toString(), expiresAt };
     }));
 
     res.json({ urls: results.filter((r): r is NonNullable<typeof r> => r !== null) });
@@ -1242,12 +1339,12 @@ attachmentPublicRouter.get("/:id/url", async (req, res) => {
       .limit(1);
 
     if (!projection) {
-      res.status(404).json({ error: "Attachment not found" });
+      refuse(res, 404, ATTACHMENT_NOT_FOUND_REFUSAL);
       return;
     }
     const attachment = await resolveReadableAttachmentForRequest(projection, req);
     if (!attachment) {
-      res.status(404).json({ error: "Attachment not found" });
+      refuse(res, 404, ATTACHMENT_NOT_FOUND_REFUSAL);
       return;
     }
 
@@ -1271,32 +1368,35 @@ attachmentPublicRouter.get("/:id/url", async (req, res) => {
       return;
     }
 
-    // Local storage fallback: build absolute URL to the streaming endpoint.
-    // `<img src>` / new-tab downloads cannot set headers, so embed both
-    // token and serverId as query params. `requireServerForFlex` accepts
-    // `serverId` from the query for exactly this path, and `requireFlexAuth`
-    // accepts the token from the query — so when the caller ITSELF reached
-    // this endpoint via `?token=...&serverId=...` (two-hop fresh-tab flow),
-    // propagate the query token rather than dropping it. Spotted by @Cody
-    // in PR #945 review.
+    // Local storage fallback: build absolute URL to the streaming endpoint
+    // carrying a short-lived, single-attachment `downloadToken` JWT bound to
+    // this attachment, server, user, and session family (#proj-desktop:#54).
+    // `<img src>` / new-tab downloads cannot set headers, and general access
+    // tokens are never placed in URLs. Inline video/audio previews get the
+    // same 1-hour TTL as S3 presigned media URLs so range-request seeking
+    // stays intact while still checking live session/account/SSO validity.
+    if (!req.userId || !req.sessionFamilyId || !req.serverId) {
+      refuse(res, 401, { code: "session_required", error: "Authentication required" });
+      return;
+    }
     const serverUrl = getAttachmentStreamingBaseUrl(req);
     const url = new URL(`${serverUrl}/api/attachments/${attachment.id}`);
-    const authHeader = req.headers.authorization;
-    const queryToken = typeof req.query.token === "string" ? req.query.token : null;
-    if (authHeader?.startsWith("Bearer ")) {
-      url.searchParams.set("token", authHeader.slice(7));
-    } else if (queryToken) {
-      url.searchParams.set("token", queryToken);
-    }
-    if (req.serverId) {
-      url.searchParams.set("serverId", req.serverId);
-    }
+    const ttlSeconds = attachmentUrlTtlSecondsForRequest(req, attachment.filename, attachment.mimeType);
+    const { token: downloadToken, expiresAt } = signAttachmentDownloadToken({
+      userId: req.userId,
+      familyId: req.sessionFamilyId,
+      attachmentId: attachment.id,
+      serverId: req.serverId,
+      ttlSeconds,
+    });
+    url.searchParams.set("downloadToken", downloadToken);
+    url.searchParams.set("serverId", req.serverId);
     if (shouldUseDownloadDisposition(req)) {
       url.searchParams.set("disposition", "attachment");
     } else if (shouldUseInlinePreviewDisposition(req, attachment.filename, attachment.mimeType)) {
       url.searchParams.set("disposition", "inline");
     }
-    res.json({ url: url.toString(), expiresAt: null });
+    res.json({ url: url.toString(), expiresAt });
   } catch (err) {
     sendJsonServerError(req, res, { error: "Failed to get attachment URL", logPrefix: "[Attachments] Failed to url attachment", err });
   }
@@ -1327,12 +1427,12 @@ attachmentPublicRouter.get("/:id/preview", async (req, res) => {
       .limit(1);
 
     if (!projection) {
-      res.status(404).json({ error: "Attachment not found" });
+      refuse(res, 404, ATTACHMENT_NOT_FOUND_REFUSAL);
       return;
     }
     const attachment = await resolveReadableAttachmentForRequest(projection, req);
     if (!attachment) {
-      res.status(404).json({ error: "Attachment not found" });
+      refuse(res, 404, ATTACHMENT_NOT_FOUND_REFUSAL);
       return;
     }
 
@@ -1353,13 +1453,15 @@ attachmentPublicRouter.get("/:id/preview", async (req, res) => {
         }),
       },
     );
-    res.json(result.response);
+    // `?view=summary` is the attachment card's read (task #164): the kind and
+    // stats line only, never the document body. Same build and cache.
+    res.json(req.query.view === "summary" ? summarizeAttachmentPreviewResponse(result.response) : result.response);
   } catch (err) {
     // A missing storage object is a 404, not a server fault: the attachment
     // row outlived its object (lifecycle sweep, manual bucket edit, staging
     // residue). Mirrors the "Attachment not found" branches above.
     if (isStorageNotFoundError(err)) {
-      res.status(404).json({ error: "Attachment not found" });
+      refuse(res, 404, ATTACHMENT_NOT_FOUND_REFUSAL);
       return;
     }
     sendJsonServerError(req, res, { error: "Failed to build attachment preview", logPrefix: "[Attachments] Failed to preview attachment", err });
@@ -1383,17 +1485,17 @@ attachmentPublicRouter.get("/:id/html-preview-url", async (req, res) => {
       .limit(1);
 
     if (!projection) {
-      res.status(404).json({ error: "Attachment not found" });
+      refuse(res, 404, ATTACHMENT_NOT_FOUND_REFUSAL);
       return;
     }
     const attachment = await resolveReadableAttachmentForRequest(projection, req);
     if (!attachment) {
-      res.status(404).json({ error: "Attachment not found" });
+      refuse(res, 404, ATTACHMENT_NOT_FOUND_REFUSAL);
       return;
     }
 
     if (!isHtmlAttachmentMimeType(resolveAttachmentMimeType(attachment.filename, attachment.mimeType))) {
-      res.status(415).json({ error: "Attachment is not previewable HTML" });
+      refuse(res, 415, { code: "not_previewable", error: "Attachment is not previewable HTML" });
       return;
     }
 
@@ -1409,7 +1511,7 @@ attachmentPublicRouter.get("/:id/html-preview-url", async (req, res) => {
 // downloads intentionally still use `attachment` disposition.
 attachmentPublicRouter.get("/:id/html-preview", async (req, res) => {
   if (rejectMalformedAttachmentId(req, res)) return;
-  let attachmentForLog: typeof attachments.$inferSelect | null = null;
+  let attachmentForLog: (typeof attachments.$inferSelect & Partial<AttachmentObjectMetadata>) | null = null;
   let streamFailureLogged = false;
   try {
     const db = getDb();
@@ -1421,7 +1523,7 @@ attachmentPublicRouter.get("/:id/html-preview", async (req, res) => {
     attachmentForLog = projection ?? null;
 
     if (!projection) {
-      res.status(404).json({ error: "Attachment not found" });
+      refuse(res, 404, ATTACHMENT_NOT_FOUND_REFUSAL);
       return;
     }
 
@@ -1436,27 +1538,22 @@ attachmentPublicRouter.get("/:id/html-preview", async (req, res) => {
       tokenClaims ? { type: tokenClaims.actorType, id: tokenClaims.actorId } : undefined,
     );
     if (!attachment) {
-      res.status(404).json({ error: "Attachment not found" });
+      refuse(res, 404, ATTACHMENT_NOT_FOUND_REFUSAL);
       return;
     }
+    attachmentForLog = attachment;
 
-    // Resolve visibility before returning token-shape errors. Otherwise an
-    // authenticated caller can add an invalid previewToken (or a user bearer
-    // query token) and distinguish an existing inaccessible UUID from a
-    // nonexistent UUID by 403 versus 404.
+    // Resolve visibility before returning previewToken shape errors. Otherwise
+    // an authenticated caller can add an invalid previewToken and distinguish
+    // an existing inaccessible UUID from a nonexistent UUID by 403 versus 404.
     if (previewToken && !tokenClaims) {
-      res.status(403).json({ error: "Invalid attachment preview token" });
-      return;
-    }
-
-    if (!previewToken && typeof req.query.token === "string") {
-      res.status(403).json({ error: "User bearer query tokens cannot authorize HTML preview" });
+      refuse(res, 403, { code: "forbidden", error: "Invalid attachment preview token" });
       return;
     }
 
     const resolvedMimeType = resolveAttachmentMimeType(attachment.filename, attachment.mimeType);
     if (!isHtmlAttachmentMimeType(resolvedMimeType)) {
-      res.status(415).json({ error: "Attachment is not previewable HTML" });
+      refuse(res, 415, { code: "not_previewable", error: "Attachment is not previewable HTML" });
       return;
     }
 
@@ -1499,7 +1596,7 @@ attachmentPublicRouter.get("/:id/html-preview", async (req, res) => {
     }
     if (res.destroyed || res.headersSent) return;
     if (isStorageNotFoundError(err)) {
-      res.status(404).json({ error: "Attachment not found" });
+      refuse(res, 404, ATTACHMENT_NOT_FOUND_REFUSAL);
       return;
     }
     res.status(500).json({ error: "Failed to serve HTML preview" });
@@ -1509,7 +1606,7 @@ attachmentPublicRouter.get("/:id/html-preview", async (req, res) => {
 // Serve an attachment by UUID (requires auth via requireFlexAuth)
 attachmentPublicRouter.get("/:id", async (req, res) => {
   if (rejectMalformedAttachmentId(req, res)) return;
-  let attachmentForLog: typeof attachments.$inferSelect | null = null;
+  let attachmentForLog: (typeof attachments.$inferSelect & Partial<AttachmentObjectMetadata>) | null = null;
   try {
     const db = getDb();
     const [projection] = await db
@@ -1520,14 +1617,15 @@ attachmentPublicRouter.get("/:id", async (req, res) => {
     attachmentForLog = projection ?? null;
 
     if (!projection) {
-      res.status(404).json({ error: "Attachment not found" });
+      refuse(res, 404, ATTACHMENT_NOT_FOUND_REFUSAL);
       return;
     }
     const attachment = await resolveReadableAttachmentForRequest(projection, req);
     if (!attachment) {
-      res.status(404).json({ error: "Attachment not found" });
+      refuse(res, 404, ATTACHMENT_NOT_FOUND_REFUSAL);
       return;
     }
+    attachmentForLog = attachment;
 
     const storage = getStorage();
     if (!storage) {
@@ -1560,6 +1658,7 @@ attachmentPublicRouter.get("/:id", async (req, res) => {
       if (contentLength) {
         res.setHeader("Content-Range", `bytes */${contentLength}`);
       }
+      // refusal-ok: HTTP's own range answer (Content-Range above, no body), read by browsers and media players, not a refusal sentence
       res.status(416).end();
       return;
     }
@@ -1588,13 +1687,23 @@ attachmentPublicRouter.get("/:id", async (req, res) => {
       res.setHeader("Content-Security-Policy", buildAttachmentInlinePreviewContentSecurityPolicy());
       res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
       res.setHeader("Referrer-Policy", "no-referrer");
+    } else if (
+      !shouldUseDownloadDisposition(req)
+      && isPreviewableImageMimeType(resolveAttachmentMimeType(attachment.filename, attachment.mimeType))
+    ) {
+      // An inline image is an <img> in the web app, which a self-hosted
+      // deployment may serve from another origin or site than this API.
+      // Helmet's same-origin CORP would block it there (presigned storage
+      // URLs carry no CORP). The URL is still token/ACL scoped, as for the
+      // inline previews above; downloads keep the default.
+      res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
     }
     await streamStorageResponse(stream, res);
   } catch (err) {
     if (res.destroyed || res.headersSent) return;
     logAttachmentAccessError("serve", req.params.id, err, attachmentForLog);
     if (isStorageNotFoundError(err)) {
-      res.status(404).json({ error: "Attachment not found" });
+      refuse(res, 404, ATTACHMENT_NOT_FOUND_REFUSAL);
       return;
     }
     res.status(500).json({ error: "Failed to serve attachment" });
@@ -1607,6 +1716,6 @@ attachmentPublicRouter.get("/:id", async (req, res) => {
  */
 export async function getAttachmentsForMessages(
   messageIds: string[]
-): Promise<Map<string, typeof attachments.$inferSelect[]>> {
+): Promise<Map<string, ResolvedAttachment[]>> {
   return getAttachmentsForMessagesWithExecutor(getDb(), messageIds);
 }

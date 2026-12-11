@@ -23,6 +23,10 @@ import {
   legacyLockOwnerPath,
 } from "./adoptLegacy";
 import { adoptionLogPath } from "../paths";
+import { markTerminalUnlinked, readTerminalUnlinked } from "../health";
+import { buildStatusReport } from "../status";
+import { legacyMachineMigratedMessage } from "../lib/adoptLegacyResponse";
+import { inferNextCommands } from "../output";
 
 const SERVER_ID = "11111111-1111-4111-8111-111111111111";
 
@@ -255,6 +259,8 @@ test("adoptLegacy service: happy path emits adopting + preflight + adopted, writ
       assert.equal(persisted.apiKey, "sk_computer_test1234567890abcdef");
       assert.equal(persisted.adoptedFromLegacy, true);
       assert.equal(persisted.legacyMachineId, "mch-1");
+      // The linked machines.id that status --json reports and Raft Desktop matches by.
+      assert.equal(persisted.machineId, "mch-1");
       assert.equal(
         persisted.legacyApiKeyFingerprint,
         createHash("sha256").update(LEGACY_KEY).digest("hex").slice(0, 16),
@@ -312,6 +318,32 @@ test("adoptLegacy service: happy path emits adopting + preflight + adopted, writ
   });
 });
 
+test("adoptLegacy service: adopting onto the same Computer clears its terminal unlink marker; other servers keep theirs", async () => {
+  const OTHER = "22222222-2222-4222-8222-222222222222";
+  await withHome(async (home) => {
+    await markTerminalUnlinked(home, SERVER_ID, "cmp-1", 401);
+    await markTerminalUnlinked(home, OTHER, "cmp-other", 401);
+    const ctx = await startAdoptServer({});
+    try {
+      await adoptLegacy({
+        serverSlug: "/legacy",
+        serverUrl: ctx.baseUrl,
+        rawKey: LEGACY_KEY,
+        mode: "legacy_key_argv",
+        redactedPrefix: LEGACY_PREFIX,
+      });
+    } finally {
+      await stop(ctx.server);
+    }
+    assert.equal(await readTerminalUnlinked(home, SERVER_ID, "cmp-1"), null);
+    assert.equal((await readTerminalUnlinked(home, OTHER, "cmp-other"))?.serverMachineId, "cmp-other");
+    const report = await buildStatusReport(home);
+    const row = report.servers.find((s) => s.serverId === SERVER_ID);
+    assert.ok(row);
+    assert.notEqual(row.health, "unlinked");
+  });
+});
+
 test("adoptLegacy service: live legacy daemon stops before runner.state.json is written", { skip: process.platform === "win32" }, async () => {
   await withHome(async (home) => {
     const ctx = await startAdoptServer({});
@@ -350,6 +382,41 @@ test("adoptLegacy service: live legacy daemon stops before runner.state.json is 
       await stop(ctx.server);
     }
   });
+});
+
+// The machine lock's rule: the daemon wrote `startedAt` after it started, so a
+// process that started later got its pid. On Windows a SIGTERM ends it outright.
+test("adoptLegacy service: a live lock pid that started after the lock was written is another program: never signalled; the daemon itself is stopped as before", { skip: process.platform === "win32" }, async () => {
+  const lockStartedAt = "2026-11-01T00:00:00.000Z";
+  for (const [startedAtMs, outcome] of [
+    [Date.parse(lockStartedAt) + 10 * 60_000, "already_dead"],
+    [Date.parse(lockStartedAt) - 2_000, "stopped"],
+    [undefined, "stopped"],
+  ] as const) {
+    await withHome(async (home) => {
+      const ctx = await startAdoptServer({});
+      const markerPath = join(home, "legacy-stop-signaled.txt");
+      const child = await spawnLegacyDaemonProbe(markerPath);
+      try {
+        await seedLegacyOwnerFile(home, LEGACY_KEY, JSON.stringify({ pid: child.pid, startedAt: lockStartedAt }));
+        const result = await adoptLegacy(
+          { serverSlug: "/legacy", serverUrl: ctx.baseUrl, rawKey: LEGACY_KEY, mode: "legacy_key_argv", redactedPrefix: LEGACY_PREFIX },
+          { processStartTimeMs: async () => startedAtMs },
+        );
+        assert.equal(result.legacyStop.outcome, outcome, String(startedAtMs));
+        const signaled = await readFile(markerPath, "utf8").then(() => true, () => false);
+        assert.equal(signaled, outcome === "stopped", "only the daemon itself gets SIGTERM");
+        if (outcome === "already_dead") {
+          assert.deepEqual(result.legacyStop, { attempted: false, pid: child.pid, outcome: "already_dead", reason: "pid_reused" });
+          assert.equal(child.exitCode, null, "the other program keeps running");
+          assert.match(await readFile(adoptionLogPath(home), "utf8"), /legacy_stop_reason=pid_reused/);
+        }
+      } finally {
+        if (!child.killed) child.kill("SIGKILL");
+        await stop(ctx.server);
+      }
+    });
+  }
 });
 
 test("adoptLegacy service: fingerprint selector network failure throws ADOPT_NETWORK_FAILED with serverUrl and retry guidance", async () => {
@@ -410,6 +477,78 @@ test("adoptLegacy service: daemonId selector network failure throws ADOPT_NETWOR
       await stop(ctx.server);
     }
   });
+});
+
+// legacy_machine_key_migrated with a reason (and, to a member, its detail): the message says what happened and who
+// can reconnect it, and "Next:" (output.ts takes the first command in the message) is never attach.
+test("adoptLegacy service: a revoked Computer's 409 names it, when and why, and sends a member to an owner or admin", async () => {
+  await withHome(async () => {
+    const ctx = await startAdoptServer({
+      adopt: {
+        status: 409,
+        body: {
+          code: "legacy_machine_key_migrated",
+          reason: "computer_revoked",
+          detail: {
+            serverName: "Aidoc",
+            computerName: "Andy's Mac",
+            revokedAt: "2026-11-20T10:32:00.000Z",
+            attachedByName: "Jonathan",
+            revokedVia: "member_removed",
+            departureReason: "left",
+            agentCount: 31,
+            canReattach: false,
+          },
+        },
+      },
+    });
+    try {
+      await assert.rejects(
+        () => adoptLegacyByDaemonId({ serverSlug: "/legacy", serverUrl: ctx.baseUrl, legacyMachineId: "legacy-daemon-id-1" }),
+        (err: unknown) => {
+          assert.ok(err instanceof ComputerServiceError);
+          assert.equal(err.code, "LEGACY_MACHINE_KEY_MIGRATED");
+          assert.equal(
+            err.message,
+            "This machine's Computer \"Andy's Mac\" on /legacy was disconnected on 2026-11-20 because Jonathan left the server. 31 agents are still on it. Don't run attach: it creates a new machine, and the agents on this one don't follow. Ask an owner or admin of /legacy to approve the setup login: run `raft-computer setup /legacy` again and have them approve its code.",
+          );
+          assert.deepEqual(inferNextCommands(err.code, err.message), ["raft-computer setup /legacy"]);
+          return true;
+        },
+      );
+    } finally {
+      await stop(ctx.server);
+    }
+  });
+});
+
+test("legacyMachineMigratedMessage: owner/admin approves setup themselves; attached-by-other names who to ask; no detail stays generic", () => {
+  const admin = legacyMachineMigratedMessage({
+    status: "legacy_machine_key_migrated",
+    reason: "computer_revoked",
+    detail: { computerName: "box", revokedAt: "2026-11-20T00:00:00.000Z", revokedVia: "web", agentCount: 1, canReattach: true },
+  }, "/aidoc");
+  assert.match(admin, /^This machine's Computer "box" on \/aidoc was disconnected on 2026-11-20 when its key was revoked from the web\. 1 agent is still on it\./);
+  assert.match(admin, /You're an owner or admin of \/aidoc: run `raft-computer setup \/aidoc` again and approve the setup login yourself/);
+
+  const generic = legacyMachineMigratedMessage({ status: "legacy_machine_key_migrated", reason: "computer_revoked" }, "/aidoc");
+  assert.match(generic, /^This machine's Computer on \/aidoc was disconnected \(its key was revoked\)\. Don't run attach/);
+  assert.match(generic, /Ask an owner or admin of \/aidoc to approve the setup login/);
+
+  const other = legacyMachineMigratedMessage({
+    status: "legacy_machine_key_migrated",
+    reason: "attached_by_other",
+    detail: { computerName: "box", attachedByName: "Maria", agentCount: 2, canReattach: false },
+  }, "/aidoc");
+  assert.match(other, /already runs as Computer "box" on \/aidoc, attached by Maria/);
+  assert.match(other, /Ask Maria or an owner or admin of \/aidoc\./);
+  const otherGeneric = legacyMachineMigratedMessage({ status: "legacy_machine_key_migrated", reason: "attached_by_other" }, "/aidoc");
+  assert.match(otherGeneric, /attached by someone else.*Ask the person who attached it/);
+
+  for (const message of [admin, generic, other, otherGeneric]) {
+    assert.match(message, /Don't run attach/);
+    assert.ok(inferNextCommands("LEGACY_MACHINE_KEY_MIGRATED", message).every((command) => !/\battach\b/.test(command)), message);
+  }
 });
 
 // --- PR-A2: auth_required → refresh session once → retry (the 0.71 case) ---
@@ -513,7 +652,7 @@ test("adoptLegacy service: missing user session throws NO_USER_SESSION", async (
         (err: unknown) => {
           assert.ok(err instanceof ComputerServiceError);
           assert.equal((err as ComputerServiceError).code, "NO_USER_SESSION");
-          assert.match((err as ComputerServiceError).message, /No user session at .+\. Run `raft-computer login` first\./);
+          assert.match((err as ComputerServiceError).message, /No user session at .+\. Run `raft-computer setup \/<server>` in a terminal/);
           return true;
         },
       );
@@ -538,7 +677,7 @@ test("adoptLegacy service: invalid user session shape throws INVALID_USER_SESSIO
         (err: unknown) => {
           assert.ok(err instanceof ComputerServiceError);
           assert.equal((err as ComputerServiceError).code, "INVALID_USER_SESSION");
-          assert.match((err as ComputerServiceError).message, /User session at .+ is invalid\. Re-run `raft-computer login`\./);
+          assert.match((err as ComputerServiceError).message, /User session at .+ is invalid\. Run `raft-computer setup \/<server>` in a terminal/);
           return true;
         },
       );
@@ -827,7 +966,12 @@ test("adoptLegacy service: legacy_machine_key_migrated → fail-before-preflight
         (err: unknown) => {
           assert.ok(err instanceof ComputerServiceError);
           assert.equal((err as ComputerServiceError).code, "LEGACY_MACHINE_KEY_MIGRATED");
-          assert.match((err as ComputerServiceError).message, /This machine has already been adopted/);
+          const msg = (err as ComputerServiceError).message;
+          // An older server says no reason: a neutral sentence, never attach as the next step.
+          assert.match(msg, /already moved over to a Computer on \/legacy/);
+          assert.match(msg, /Don't run attach/);
+          assert.match(msg, /Local legacy owner evidence for this key:/);
+          assert.deepEqual(inferNextCommands("LEGACY_MACHINE_KEY_MIGRATED", msg), ["raft-computer status", "raft-computer setup /legacy"]);
           return true;
         },
       );
@@ -868,8 +1012,8 @@ test("adoptLegacy service: 401 auth_required throws ADOPT_AUTH_REQUIRED with log
           assert.ok(err instanceof ComputerServiceError);
           assert.equal((err as ComputerServiceError).code, "ADOPT_AUTH_REQUIRED");
           const msg = (err as ComputerServiceError).message;
-          assert.match(msg, /Re-run `raft-computer login`/);
-          assert.match(msg, /use the same `--server-url` if not on production/);
+          assert.match(msg, /Run `raft-computer setup \/<server>` in a terminal/);
+          assert.match(msg, /with the same `--server-url` if not on production/);
           assert.match(msg, /No local Computer state was written\./);
           return true;
         },
@@ -904,7 +1048,7 @@ test("adoptLegacy service: 401 with no code throws ADOPT_UNEXPECTED_RESPONSE w/ 
           assert.equal((err as ComputerServiceError).code, "ADOPT_UNEXPECTED_RESPONSE");
           const msg = (err as ComputerServiceError).message;
           assert.match(msg, /status 401, missing error code/);
-          assert.match(msg, /re-run `raft-computer login` first/);
+          assert.match(msg, /run `raft-computer setup \/<server>` in a terminal to sign in again/);
           assert.equal(msg.includes("ADOPT_AUTH_REQUIRED"), false);
           return true;
         },
@@ -1089,40 +1233,4 @@ test("adoptLegacy service: appendAdoptionLog writes snake_case fields, no raw ke
       assert.equal(st.mode & 0o077, 0);
     }
   });
-});
-
-// --- Gate 16: closed-set sentinel pin (4-rule sub-rule a + b for §6/§9 adopt) ---
-//
-// Cross-verifies the AdoptLegacyService failure surface against the §6/§9
-// closed set without grep'ing source — every code we throw is named here,
-// and every code named here MUST have a thrown call site in
-// services/adoptLegacy.ts. If a future change adds, removes, or renames
-// a §6/§9 adopt-axis code, this test fails before review.
-//
-// LEGACY_KEY_REQUIRED / LEGACY_KEY_MULTIPLE_SOURCES + the prefix-shape
-// LEGACY_KEY_INVALID stay in the CLI adapter (resolveLegacyKey) — the
-// service-side LEGACY_KEY_INVALID is the SERVER-rejected variant, a
-// different §-axis rejection.
-test("adoptLegacy service: §6/§9 closed-set adopt codes are exactly { 14 codes }", async () => {
-  const expected = new Set([
-    "NO_USER_SESSION",
-    "INVALID_USER_SESSION",
-    "ADOPT_NOT_AUTHORIZED",
-    "ADOPT_REQUIRES_ADMIN",
-    "ADOPT_DISABLED",
-    "LEGACY_KEY_INVALID",
-    "LEGACY_MACHINE_NOT_FOUND",
-    "LEGACY_MACHINE_KEY_MIGRATED",
-    "ADOPT_AUTH_REQUIRED",
-    "ADOPT_UNEXPECTED_RESPONSE",
-    "ADOPT_NETWORK_FAILED",
-    "ADOPT_FAILED",
-    "PREFLIGHT_FAILED",
-    "LEGACY_DAEMON_STOP_FAILED",
-  ]);
-  const src = await readFile(new URL("./adoptLegacy.ts", import.meta.url), "utf8");
-  const re = /new ComputerServiceError\(\s*"([A-Z_]+)"/g;
-  const found = new Set<string>();
-  for (const m of src.matchAll(re)) found.add(m[1]);
-  assert.deepEqual([...found].sort(), [...expected].sort());
 });

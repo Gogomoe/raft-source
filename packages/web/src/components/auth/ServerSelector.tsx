@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ChangeEvent, FormEvent } from "react";
+import type { FormEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { clearClockTimeout, setClockTimeout } from "@botiverse/raft-shared";
 import { useServerStore } from "../../store/serverStore";
 import type { Server } from "../../store/serverStore";
 import { useAuthStore } from "../../store/authStore";
 import Banner from "../ui/Banner";
-import TextLink from "../ui/TextLink";
-import { Input, Button, ListRowGroup } from "@botiverse/raft-ui";
+import { Input, Button, helperText, ListRowGroup, TextLink } from "@botiverse/raft-ui";
 import CenteredCardFrame from "./CenteredCardFrame";
 import { AuthPageIntro } from "./AuthPageFrame";
 import FormField from "../ui/FormField";
@@ -16,16 +15,18 @@ import OnboardingCreateShell from "./OnboardingCreateShell";
 import ServerCreatePreview from "./ServerCreatePreview";
 import SignedInAs from "./SignedInAs";
 import { requestHostedOnboardingServerSwitch } from "../../embed/hostBridge";
+import { getServerViewsBridge } from "../../host/serverViews";
 import { ServerOptionCard } from "./ServerOptionCard";
+import { useServerNameAndSlug } from "./useServerNameAndSlug";
+import { DeploymentUserLimitText } from "../ui/DeploymentUserLimitText";
+import { isDeploymentUserLimitRefusal } from "../../utils/deploymentUserLimit";
 
 interface ServerSelectorProps {
   onSelect: (server: Server) => void;
+  onDelegatedCreate?: () => void;
 }
 
-const toSlug = (value: string) =>
-  value.toLowerCase().replace(/[^a-z0-9-]/g, "-");
-
-export default function ServerSelector({ onSelect }: ServerSelectorProps) {
+export default function ServerSelector({ onSelect, onDelegatedCreate }: ServerSelectorProps) {
   const { formatMessage } = useIntl();
   const servers = useServerStore((s) => s.servers);
   const createServer = useServerStore((s) => s.createServer);
@@ -47,10 +48,11 @@ export default function ServerSelector({ onSelect }: ServerSelectorProps) {
   useEffect(() => {
     if (!hasServers) setView("create");
   }, [hasServers]);
-  const [name, setName] = useState("");
-  const [slug, setSlug] = useState("");
-  const [slugTouched, setSlugTouched] = useState(false);
+  const { name, slug, handleNameChange, handleSlugChange, reset: resetNameAndSlug } = useServerNameAndSlug();
   const [error, setError] = useState("");
+  // Creating it refused at the Raft License's user limit: its sentence has a mail link, so it is not a string.
+  const [userLimitRefused, setUserLimitRefused] = useState(false);
+  const shownError: ReactNode = userLimitRefused ? <DeploymentUserLimitText /> : error;
   const [switchPending, setSwitchPending] = useState(false);
   const switchTimeoutRef = useRef<ReturnType<typeof setClockTimeout> | null>(null);
 
@@ -77,23 +79,12 @@ export default function ServerSelector({ onSelect }: ServerSelectorProps) {
     }, 5000);
   }, [onSelect, formatMessage]);
 
-  const handleNameChange = useCallback((e: ChangeEvent<HTMLInputElement>) => {
-    setName(e.target.value);
-    if (!slugTouched) setSlug(toSlug(e.target.value));
-  }, [slugTouched]);
-
-  const handleSlugChange = useCallback((e: ChangeEvent<HTMLInputElement>) => {
-    setSlugTouched(true);
-    setSlug(toSlug(e.target.value));
-  }, []);
-
   const handleCancelCreate = useCallback(() => {
     setView("choose");
-    setName("");
-    setSlug("");
-    setSlugTouched(false);
+    resetNameAndSlug();
     setError("");
-  }, []);
+    setUserLimitRefused(false);
+  }, [resetNameAndSlug]);
 
   const handleShowCreate = useCallback(() => {
     setView("create");
@@ -106,10 +97,19 @@ export default function ServerSelector({ onSelect }: ServerSelectorProps) {
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
     setError("");
+    setUserLimitRefused(false);
     try {
       const server = await createServer(name, slug);
+      if (getServerViewsBridge() && useServerStore.getState().current?.id !== server.id) {
+        onDelegatedCreate?.();
+        return;
+      }
       onSelect(server);
     } catch (err: any) {
+      if (isDeploymentUserLimitRefusal(err)) {
+        setUserLimitRefused(true);
+        return;
+      }
       setError(err.response?.data?.error || formatMessage({ id: "pages.serverSelector.createFailed" }));
     }
   };
@@ -149,14 +149,14 @@ export default function ServerSelector({ onSelect }: ServerSelectorProps) {
               </p>
             </div>
             <form onSubmit={handleCreate} className="flex flex-col gap-3">
-              {error && (
+              {shownError && (
                 <Banner intent="warning">
-                  {error}
+                  {shownError}
                 </Banner>
               )}
               <FormField
                 label={formatMessage({ id: "pages.serverSelector.serverNameLabel" })}
-                hint={formatMessage({ id: "pages.serverSelector.serverNameHelp" })}
+                hint={helperText(formatMessage({ id: "pages.serverSelector.serverNameHelp" }), { why: "audience", about: "server name" })}
                 htmlFor="server-create-name"
               >
                 <Input
@@ -171,7 +171,6 @@ export default function ServerSelector({ onSelect }: ServerSelectorProps) {
               </FormField>
               <FormField
                 label={formatMessage({ id: "pages.serverSelector.serverUrlLabel" })}
-                hint={formatMessage({ id: "pages.serverSelector.serverUrlHelp" })}
                 htmlFor="server-create-slug"
               >
                 <SlugInput
@@ -210,10 +209,10 @@ export default function ServerSelector({ onSelect }: ServerSelectorProps) {
             title={formatMessage({ id: "pages.serverSelector.createHeadingB" })}
           />
 
-          <form onSubmit={handleCreate} className="space-y-3">
-            {error && (
+          <form onSubmit={handleCreate} className="stack-y-3">
+            {shownError && (
               <Banner intent="warning">
-                {error}
+                {shownError}
               </Banner>
             )}
             <FormField label={formatMessage({ id: "pages.serverSelector.serverNameLabel" })}>
@@ -239,7 +238,7 @@ export default function ServerSelector({ onSelect }: ServerSelectorProps) {
               {hasServers && (
                 <Button
                   type="button"
-                  variant="ghost"
+                  variant="default"
                   size="lg"
                   className="flex-1"
                   onClick={handleCancelCreate}

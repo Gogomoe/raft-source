@@ -10,8 +10,7 @@
 // projection writer.
 //
 // Source discussion: #proj-runtime:4dbe9aa7.
-import { legacyActivityStateProjection } from "./legacyActivityStateInference";
-import type { AgentActivityDetailKind, AgentActivityKind, AgentStatus, DaemonTrajectoryEntry, TrajectoryEntry } from "@botiverse/raft-shared";
+import type { AgentActivityDetailKind, AgentActivityKind, AgentRuntimeErrorState, AgentStatus, DaemonTrajectoryEntry, TrajectoryEntry } from "@botiverse/raft-shared";
 import type {
   AgentLifecycleEvent,
   AgentLifecycleEventType,
@@ -136,7 +135,12 @@ export type LifecycleRuntimeState =
   | "crashed"
   | "stalled"
   | "unknown";
-export type LifecycleControlGate = "open" | "runtime_profile_migration" | "reset_window" | "zen_migrating";
+/**
+ * `delivery_held`: the agent's Computer holds its deliveries (credential or
+ * provider limit, agentDeliveryHold.ts); the server keeps them in its inbox
+ * and starts nothing until the hold ends.
+ */
+export type LifecycleControlGate = "open" | "runtime_profile_migration" | "reset_window" | "zen_migrating" | "delivery_held";
 export type RuntimeProfileControlGate = Extract<LifecycleControlGate, "open" | "runtime_profile_migration">;
 
 export interface AgentLifecycleStateSnapshot {
@@ -201,7 +205,7 @@ function stateWakeBlockReason(state: AgentLifecycleStateSnapshot): LifecycleWake
   if (state.controlGate === "reset_window" || state.resetMode) {
     return "reset_window";
   }
-  if (state.controlGate === "runtime_profile_migration" || state.controlGate === "zen_migrating") {
+  if (state.controlGate === "runtime_profile_migration" || state.controlGate === "zen_migrating" || state.controlGate === "delivery_held") {
     return "control_gate";
   }
   if (state.machineReachability === "unreachable") {
@@ -217,6 +221,8 @@ export interface WakePlanInput {
 export type WakePlanAction =
   | "attempt-wake"
   | "suppress-control-gate"
+  /** Held by the Computer: a message stays in the server inbox (an ephemeral one is dropped); no start. */
+  | "suppress-delivery-hold"
   | "suppress-stopped"
   | "suppress-reset"
   | "deliver-directly";
@@ -224,6 +230,11 @@ export type WakePlanAction =
 export function planWakeAction(input: WakePlanInput): WakePlanAction {
   if (input.state.controlGate === "runtime_profile_migration" || input.state.controlGate === "zen_migrating") {
     return "suppress-control-gate";
+  }
+  // A stopped agent stays stopped (its own suppression); any other is not
+  // started or delivered to while its Computer holds its deliveries.
+  if (input.state.controlGate === "delivery_held" && input.state.dbStatus !== "stopped") {
+    return "suppress-delivery-hold";
   }
   if (input.state.dbStatus === "inactive") {
     return input.state.controlGate === "reset_window" || input.state.resetMode ? "suppress-reset" : "attempt-wake";
@@ -345,12 +356,6 @@ export function reduceStartLifecycle(input: StartProjectionInput): AgentLifecycl
 }
 
 export interface DaemonActivityProjectionInput {
-  /**
-   * RFC 069 §8: false when the sending daemon reports agent state on its
-   * sequenced `agent:status` channel; activity then never changes state.
-   * Omitted (legacy daemons) means true.
-   */
-  activityDrivesInstanceState?: boolean;
   action: ActivitySignalPlanAction;
   activity: AgentActivityKind;
   detail: string;
@@ -398,6 +403,7 @@ export const CANONICAL_DAEMON_ACTIVITY_BY_DETAIL_KIND = {
   runtime_reconnecting: "working",
   runtime_error: "error",
   runtime_crashed: "offline",
+  claude_root_privileges: "offline",
   runtime_unavailable: "offline",
   runtime_stalled: "error",
   stalled_recovery: "working",
@@ -412,9 +418,10 @@ export const CANONICAL_DAEMON_ACTIVITY_BY_DETAIL_KIND = {
   synthetic_repair: "online",
   system_message: "working",
   runtime_progress: "working",
-  // task #1116: daemon observation "deliveries written, runtime not consuming".
-  // Carried with a typed DeliveryConsumptionActivityDiagnostic; the process is
-  // alive and idle from the server's point of view, so it projects as online.
+  // task #1116: daemon observation "deliveries written, runtime not consuming",
+  // carried with a typed DeliveryConsumptionActivityDiagnostic. A diagnostic,
+  // not a state: reduceDaemonActivitySignal keeps the activity the daemon sent
+  // (#triage:eedc43fe: an agent mid-turn read as Idle); online only if it sent none.
   delivery_unconsumed: "online",
   // task #1119: the server paused automatic wakes after consecutive early exits.
   wake_crash_loop_blocked: "offline",
@@ -471,6 +478,9 @@ export function reduceDaemonActivitySignal(input: {
       source: "legacy_detail_kind_missing",
     };
   }
+  if (input.detailKind === "delivery_unconsumed") {
+    return { activity: input.legacyActivity ?? "online", detailKind: input.detailKind, source: "canonical" };
+  }
   if (input.detailKind in CANONICAL_DAEMON_ACTIVITY_BY_DETAIL_KIND) {
     const detailKind = input.detailKind as CanonicalDaemonActivityDetailKind;
     return {
@@ -492,7 +502,7 @@ export function rewriteDaemonActivityEntries(
   return entries.map((entry): TrajectoryEntry => {
     if (entry.kind !== "status") return entry;
     const { activityKind: _activityKind, activity: _activity, ...fact } = entry;
-    const entryActivity = fact.detailKind && fact.detailKind in CANONICAL_DAEMON_ACTIVITY_BY_DETAIL_KIND
+    const entryActivity = fact.detailKind && fact.detailKind !== "delivery_unconsumed" && fact.detailKind in CANONICAL_DAEMON_ACTIVITY_BY_DETAIL_KIND
       ? CANONICAL_DAEMON_ACTIVITY_BY_DETAIL_KIND[fact.detailKind as CanonicalDaemonActivityDetailKind]
       : signal.activity;
     return {
@@ -528,9 +538,72 @@ const RUNTIME_ERROR_CLEAR_DETAIL_KINDS = new Set<CanonicalDaemonActivityDetailKi
   "subagent_activity",
 ]);
 
+/**
+ * Detail kinds that prove the provider served a request again: text, thinking
+ * and the model's own tool calls, as the daemon's rate-limit delivery backoff
+ * counts them (task #379). Not `model_request_started` (the daemon reports it
+ * when it hands the model a message, including the turn that hits the same
+ * quota or empty balance again), not `runtime_progress` (turn-start
+ * bookkeeping), `tool_end` (a tool started before the error finishing late) or
+ * `subagent_activity` (a subagent may run on another model).
+ */
+const MODEL_OUTPUT_ERROR_CLEAR_DETAIL_KINDS = new Set<CanonicalDaemonActivityDetailKind>([
+  "model_response_started",
+  "thinking_started",
+  "tool_started",
+  "running_command",
+  "checking_messages",
+]);
+
+/**
+ * The stored runtime error is one only evidence that the provider served a
+ * request again may clear (MODEL_OUTPUT_ERROR_CLEAR_DETAIL_KINDS). A start, a
+ * session report or `model_request_started` never clears it: each wake into the
+ * same limit would otherwise flip the agent back to online until the provider
+ * refused again.
+ * - RateLimitError: a provider limit (a used-up quota or a rate limit); the
+ *   daemon's typed carrier names every runtime-declared provider limit so
+ *   (Grace, #proj-runtime:af29bda9).
+ * - BillingError: the provider refused for an exhausted balance (HTTP 402,
+ *   `billing_exhausted`; task #1351, the agent page's billing banner).
+ * Display state only: wake, delivery and retry decisions do not read the
+ * stored error.
+ */
+export function runtimeErrorClearsOnlyOnModelOutput(error: Pick<AgentRuntimeErrorState, "errorClass"> | null | undefined): boolean {
+  return error?.errorClass === "RateLimitError" || error?.errorClass === "BillingError";
+}
+
+/**
+ * task #1351: a frame that may prove a stored BillingError recovered: a
+ * canonical, non-heartbeat model-output frame. Text and thinking count only
+ * with a non-empty `text` / `thinking` entry of their own: the process-manager
+ * daemon also sends an empty `thinking_started` / `model_response_started` as
+ * turn-start bookkeeping, before the provider has served anything, and may
+ * prepend earlier turns' `turn_summary` entries to any frame, so "has entries"
+ * proves nothing. Tool frames are the model's own tool calls. The proof itself
+ * is the database's (agentService.clearAgentBillingErrorOnRecovery).
+ */
+export function isModelOutputRecoveryFrame(input: { signal: DaemonActivitySignalReduction; isHeartbeat?: boolean; entries: readonly unknown[] | null | undefined }): boolean {
+  if (input.signal.source !== "canonical" || input.isHeartbeat !== false) return false;
+  const detailKind = input.signal.detailKind as CanonicalDaemonActivityDetailKind;
+  if (!MODEL_OUTPUT_ERROR_CLEAR_DETAIL_KINDS.has(detailKind)) return false;
+  if (detailKind === "thinking_started" || detailKind === "model_response_started") return hasModelOutputText(input.entries);
+  return true;
+}
+
+function hasModelOutputText(entries: readonly unknown[] | null | undefined): boolean {
+  return (entries ?? []).some((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const { kind, text } = entry as { kind?: unknown; text?: unknown };
+    return (kind === "text" || kind === "thinking") && typeof text === "string" && text.trim() !== "";
+  });
+}
+
 export function reduceRuntimeErrorActivityAction(input: {
   signal: DaemonActivitySignalReduction;
   currentErrorPresent: boolean;
+  /** Only model output clears the current error (runtimeErrorClearsOnlyOnModelOutput). */
+  currentErrorClearsOnlyOnModelOutput?: boolean;
   isHeartbeat?: boolean;
   /** #688(b): a valid typed RuntimeErrorActivityDiagnostic carrier rode this
    * signal (already normalized server-side). Only that may let `runtime_crashed`
@@ -540,7 +613,7 @@ export function reduceRuntimeErrorActivityAction(input: {
 }): RuntimeErrorActivityAction {
   if (input.signal.source === "canonical") {
     const detailKind = input.signal.detailKind as CanonicalDaemonActivityDetailKind;
-    if (detailKind === "runtime_crashed") {
+    if (detailKind === "runtime_crashed" || detailKind === "claude_root_privileges") {
       // Crash is only an authority when a valid typed carrier proves the fact;
       // otherwise it is a weak offline signal that must not establish/clear.
       return input.typedRuntimeCarrierPresent ? "set" : "preserve";
@@ -549,7 +622,7 @@ export function reduceRuntimeErrorActivityAction(input: {
     if (
       input.currentErrorPresent
       && input.isHeartbeat === false
-      && RUNTIME_ERROR_CLEAR_DETAIL_KINDS.has(detailKind)
+      && (input.currentErrorClearsOnlyOnModelOutput ? MODEL_OUTPUT_ERROR_CLEAR_DETAIL_KINDS : RUNTIME_ERROR_CLEAR_DETAIL_KINDS).has(detailKind)
     ) {
       return "clear";
     }
@@ -612,13 +685,9 @@ export function reduceDaemonActivityLifecycle(input: DaemonActivityProjectionInp
   }
 
   const apmSourceFactAttrs = apmProducerFactTraceAttrs(input.entries);
-  // RFC 069 §8: a daemon that reports status on its own sequenced channel owns
-  // the agent's state, so its activity only changes what is displayed. Older
-  // daemons still get their state inferred from activity (legacy, #1819).
-  const legacyState = input.activityDrivesInstanceState !== false
-    ? legacyActivityStateProjection({ activity: input.activity, state: input.state })
-    : null;
-  const dbStatus: LifecycleDbStatusProjection = legacyState?.dbStatus ?? {
+  // RFC 069 §8: the daemon reports status on its own sequenced channel and owns
+  // the agent's state, so activity only changes what is displayed.
+  const dbStatus: LifecycleDbStatusProjection = {
     kind: "skip",
     skippedReason: "status_reported_on_sequenced_channel",
     attrs: { activity_status: input.activity },
@@ -626,7 +695,6 @@ export function reduceDaemonActivityLifecycle(input: DaemonActivityProjectionInp
 
   return {
     event: input.event,
-    ...(legacyState ? { sideEffects: legacyState.sideEffects } : {}),
     dbStatus,
     wakeEligibility: { eligible: true },
     liveActivity: {
@@ -1992,4 +2060,45 @@ export function classifyDaemonActivityObservation(input: {
   if (input.incoming.hasEntries) return "observed";
   if (!input.lastAccepted) return "observed";
   return contentUnchanged ? "replayed" : "observed";
+}
+
+// #oar-raft:#22: liveness refresh, the one write a replayed heartbeat may make.
+// A daemon re-sends its unchanged activity every 60 s while it is busy (legacy
+// ACTIVITY_HEARTBEAT_MS, OAR HEARTBEAT_INTERVAL_MS), and stops when the runtime
+// stops or stalls. Such a heartbeat is no new observation (prop5: a replay never
+// advances the kernel's observed clock, and a server receive time must never
+// order daemon-clocked facts), but it does prove the stored state is still
+// current. So it may refresh ONLY a separate liveness stamp beside the snapshot,
+// at the server's receive time: no projection change, no activity log row, no
+// broadcast of its own, under either arbitration mode. The read path and the
+// stale sweep age a snapshot by the later of its observed time and this stamp.
+// Only the declared bit qualifies (never content guessing), only a replay of
+// exactly the stored activity, and only from the agent's current launch: a
+// heartbeat with changed content keeps the ordinary path, and a stale launch's
+// heartbeat proves nothing about the current one.
+export type ActivityLivenessRefreshDecision =
+  | { action: "liveness_refresh"; reason: "replayed_heartbeat_same_content" }
+  | {
+      action: "none";
+      reason: "not_declared_heartbeat" | "not_replayed" | "stale_launch" | "no_current_snapshot" | "content_changed";
+    };
+
+export function planActivityLivenessRefresh(input: {
+  /** Producer-declared heartbeat bit (`isHeartbeat === true`). */
+  declaredHeartbeat: boolean;
+  observationClass: LifecycleObservationClass;
+  /** The frame's launch is known to differ from the agent's current launch. */
+  staleLaunch: boolean;
+  incoming: Pick<LifecycleObservationIdentity, "activity" | "detail" | "detailKind">;
+  current?: Pick<LifecycleObservationIdentity, "activity" | "detail" | "detailKind">;
+}): ActivityLivenessRefreshDecision {
+  if (!input.declaredHeartbeat) return { action: "none", reason: "not_declared_heartbeat" };
+  if (input.observationClass !== "replayed") return { action: "none", reason: "not_replayed" };
+  if (input.staleLaunch) return { action: "none", reason: "stale_launch" };
+  if (!input.current) return { action: "none", reason: "no_current_snapshot" };
+  const sameContent = input.incoming.activity === input.current.activity
+    && input.incoming.detail === input.current.detail
+    && input.incoming.detailKind === input.current.detailKind;
+  if (!sameContent) return { action: "none", reason: "content_changed" };
+  return { action: "liveness_refresh", reason: "replayed_heartbeat_same_content" };
 }

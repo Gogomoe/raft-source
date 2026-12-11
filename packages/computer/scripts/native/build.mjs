@@ -31,7 +31,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, readFileSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, readFileSync, realpathSync } from "node:fs";
 import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -43,13 +43,16 @@ import { createGzip } from "node:zlib";
 import { assertBuildOutputFresh } from "./dependency-freshness.mjs";
 import {
   SEA_ASSET_CLI,
+  SEA_ASSET_BEDROCK,
   SEA_ASSET_CLI_UNDICI,
+  SEA_ASSET_CURSOR_CHILD,
   SEA_ASSET_FULL,
   SEA_ASSET_KIMI,
   SEA_ASSET_LITE,
   SEA_CLI_LAZY_ASSETS,
   SEA_LAZY_ASSETS,
   SEA_LITE_EXTERNAL,
+  assertCursorChildBundle,
   seaLoaderSource,
 } from "./seaEntries.mjs";
 import {
@@ -294,6 +297,47 @@ async function bundleCliUndiciCjs({ workDir }) {
   return outfile;
 }
 
+// The Cursor SDK child (`__cursor-child`, seaEntries.mjs SEA_CURSOR_CHILD_ENTRY):
+// the daemon's cursorChildEntry.ts and OAR's runCursorChild alone, so a
+// session child does not hold the Computer bundle. OAR's child imports the
+// SDK with `import(specifier)` from a variable (the SDK's file URL on disk);
+// in CJS output esbuild could lower that to `require`, which in a SEA resolves
+// built-ins only, so dynamic import is declared supported and
+// assertCursorChildBundle checks the emitted source still has a native
+// `import(` and no `@cursor/sdk` import or require of its own.
+async function bundleCursorChildCjs({ workDir, minify = true }) {
+  const { build } = await import("esbuild");
+  const outfile = join(workDir, "cursor-child-bundle.cjs");
+  const result = await build({
+    stdin: {
+      contents: `import { runCursorChildEntry } from "./src/cursorChildEntry.ts";\nrunCursorChildEntry();\n`,
+      resolveDir: DAEMON_ROOT,
+      sourcefile: "cursor-child-entry.ts",
+      loader: "ts",
+    },
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    target: "node20",
+    supported: { "dynamic-import": true },
+    outfile,
+    metafile: true,
+    define: { "import.meta.url": "__slockImportMetaUrl" },
+    banner: { js: `const __slockImportMetaUrl = require("node:url").pathToFileURL(process.execPath).href;` },
+    alias: { "@cursor/sdk": SEA_UNREACHABLE_ALIASES["@cursor/sdk"] },
+    minifyWhitespace: minify,
+    logLevel: "info",
+  });
+  const foreign = bundledInputs(result).filter((input) => /^packages\//.test(input) && !/^packages\/daemon\/(src\/cursorChild(Entry|Argv)\.ts|cursor-child-entry\.ts)$/.test(input));
+  if (foreign.length > 0) {
+    throw new Error(`${SEA_ASSET_CURSOR_CHILD} pulled in Raft code beyond the child entry: ${foreign.slice(0, 5).join(", ")}`);
+  }
+  const source = await readFile(outfile, "utf8");
+  assertCursorChildBundle(source, SEA_ASSET_CURSOR_CHILD);
+  if (minify) await finalizeSeaBundleSource(outfile, SEA_ASSET_CURSOR_CHILD);
+  return outfile;
+}
+
 // Every SEA bundle stays resident as one V8 source string. Make it Latin-1 so
 // V8 stores it one byte per character (latin1Source.mjs), and fail the build
 // if anything above U+00FF is left. The compile check runs the escaped source
@@ -308,6 +352,7 @@ async function finalizeSeaBundleSource(outfile, label) {
       : insideRanges(regexLiteralRanges(original, createRequire(join(COMPUTER_ROOT, "package.json"))("typescript")));
   const { source, escaped } = escapeNonLatin1(original, label, mayRewrite);
   assertLatin1Source(source, label);
+  assertNoRelativeRequire(source, label);
   vm.compileFunction(source, ["exports", "require", "module", "__filename", "__dirname"], { filename: label });
   if (escaped > 0) await writeFile(outfile, source);
   console.log(`[build] ${label}: ${source.length} chars, Latin-1 (${escaped} escaped)`);
@@ -334,6 +379,7 @@ const SEA_SOURCE_ALIASES = {
   "@botiverse/raft-daemon/core": join(DAEMON_ROOT, "src", "core.ts"),
   "@botiverse/raft-daemon/bundled-cli": join(DAEMON_ROOT, "src", "bundledRaftCli.ts"),
   "@botiverse/raft-daemon/runtime-detection-child": join(DAEMON_ROOT, "src", "runtimeDetectionChild.ts"),
+  "@botiverse/raft-daemon/context-view-restore-child": join(DAEMON_ROOT, "src", "agentContextView", "contextViewRestoreChild.ts"),
   "@botiverse/raft/dist/index.js": join(CLI_ROOT, "src", "index.ts"),
 };
 
@@ -344,7 +390,47 @@ const SEA_SOURCE_ALIASES = {
 // languages only".
 const SEA_UNREACHABLE_ALIASES = {
   "highlight.js/lib/index.js": join(HERE, "sea-empty-module.cjs"),
+  // #oar-raft:#10: the SEA does not ship the SDK (no node_modules for its
+  // native binaries). The daemon never imports it; OAR's child (here the
+  // `__cursor-child` asset) imports it from a file URL at run time. This keeps
+  // a future import from pulling it into a bundle.
+  "@cursor/sdk": join(HERE, "sea-empty-module.cjs"),
 };
+
+// Packages whose `main` is a UMD wrapper: the factory takes `require` as a
+// parameter, so esbuild cannot follow its relative requires and leaves them in
+// the bundle, where a SEA's `require` resolves only built-ins and throws "No
+// such built-in module: ./impl/format" when the code first runs
+// (#proj-raft-computer:#151: OAR's opencode launch fell back on 1.25.10-1.25.15).
+// Bundle their ESM entry (`module`) instead. assertNoRelativeRequire catches
+// the next such package at build time.
+function seaUmdEsmAliases() {
+  // OAR's package exports don't list package.json; its directory (real path,
+  // so pnpm's sibling node_modules resolve) is where jsonc-parser is found.
+  const fromOar = createRequire(join(realpathSync(join(DAEMON_ROOT, "node_modules", "@botiverse", "oar")), "package.json"));
+  const jsoncDir = dirname(fromOar.resolve("jsonc-parser/package.json"));
+  const { module: esmEntry } = JSON.parse(readFileSync(join(jsoncDir, "package.json"), "utf8"));
+  if (!esmEntry) throw new Error("jsonc-parser has no ESM entry (package.json `module`) to bundle instead of its UMD main");
+  return { "jsonc-parser": join(jsoncDir, esmEntry) };
+}
+
+// A relative `require` left in a SEA bundle can never resolve (the SEA has no
+// module tree), so it fails only when that code path first runs on a user's
+// Computer. esbuild renames a shadowed `require` (`require4`), hence `\d*`.
+function assertNoRelativeRequire(source, label) {
+  for (const match of source.matchAll(/\b(require\d*)\(\s*["'`](\.\.?\/[^"'`]*)["'`]\s*\)/g)) {
+    const [call, name] = match;
+    // A `require` made by createRequire(<url>) resolves against that URL at
+    // runtime (and the call sites guard a SEA), so it is not a leftover.
+    const before = source.slice(Math.max(0, match.index - 400), match.index);
+    if (new RegExp(`\\b${name}\\s*=\\s*(?:\\(0,\\s*)?[\\w$.]*createRequire\\)?\\(`).test(before)) continue;
+    throw new Error(
+      `${label}: unresolvable relative require left in the SEA bundle: ${call} ` +
+        `(near: ${before.slice(-120).replace(/\s+/g, " ")}). ` +
+        `Usually a UMD package main; bundle its ESM entry (seaUmdEsmAliases).`,
+    );
+  }
+}
 
 // Each lazily loaded package (seaEntries.mjs SEA_LAZY_ASSETS) is replaced in
 // computer.cjs by a shim that fetches it from its own asset on first use. A
@@ -353,33 +439,108 @@ const SEA_UNREACHABLE_ALIASES = {
 // cannot find a bare package name in a single binary.
 const SEA_LAZY_ASSET_SHIMS = {
   "@botiverse/kimi-code-sdk": join(HERE, "sea-lazy-kimi.cjs"),
+  "@aws-sdk/client-bedrock-runtime": join(HERE, "sea-lazy-bedrock.cjs"),
+  // pi-ai 1.6.1's Bedrock stream resolves an AWS SSO profile through
+  // `defaultProvider` (upstream #12353), so the credential chain
+  // (credential-provider-node -> credential-provider-http / nested-clients)
+  // travels with the Bedrock stream instead of sitting in the main bundle and
+  // reaching back into this asset for `@smithy/node-http-handler`.
+  "@aws-sdk/credential-provider-node": join(HERE, "sea-lazy-bedrock.cjs"),
+  "@smithy/node-http-handler": join(HERE, "sea-lazy-bedrock.cjs"),
+};
+// What each of those assets bundles, and where its packages resolve from: the
+// directory of the package that imports them, so the asset gets the copy
+// computer.cjs would have inlined. An asset with several packages exports the
+// names of all of them (bundleLazyAssetCjs checks they do not collide).
+// `importers`, when set, are the only modules allowed to import the asset's
+// packages (assertLazyShimImporters).
+const SEA_LAZY_ASSET_PACKAGES = {
+  [SEA_ASSET_KIMI]: { packages: ["@botiverse/kimi-code-sdk"], resolveFrom: () => DAEMON_ROOT },
+  [SEA_ASSET_BEDROCK]: {
+    packages: ["@aws-sdk/client-bedrock-runtime", "@aws-sdk/credential-provider-node", "@smithy/node-http-handler"],
+    resolveFrom: () => realpath(join(DAEMON_ROOT, "node_modules", "@earendil-works", "pi-ai")),
+    // The alias sends every import of these (common) packages to this asset,
+    // built from pi-ai's copies: another importer, even a dynamic one, would
+    // load the whole Bedrock asset and get pi-ai's version instead of its own.
+    importers: [/\/node_modules\/@earendil-works\/pi-ai\/dist\/api\/bedrock-converse-stream\.js$/],
+  },
 };
 // The same for cli.cjs (seaEntries.mjs SEA_CLI_LAZY_ASSETS).
 const SEA_CLI_LAZY_ASSET_SHIMS = {
   undici: join(HERE, "sea-lazy-undici.cjs"),
 };
 
-// The alias catches every import of a lazy package, so a static one would
-// quietly require the shim at startup and load the asset in every process of
-// that bundle. Only dynamic imports may reach a shim.
+// The alias catches every import of a lazy package, so a static import from
+// code that runs at startup would quietly require the shim and load the asset
+// in every process of that bundle. A shim may only be reached through a dynamic
+// import: directly, or from a module that is itself only imported dynamically
+// (esbuild evaluates such a module, and its static imports, on that import()).
+// Walking the static imports from the entry finds every module evaluated at
+// startup; no shim may be among them.
 function assertLazyShimsDynamicOnly(result, shims, where) {
-  const shimPaths = new Set(Object.values(shims).map((shim) => relative(REPO_ROOT, shim).replaceAll("\\", "/")));
-  const eagerShimImports = Object.entries(result.metafile.inputs).flatMap(([importer, input]) =>
-    input.imports
-      .filter((record) => shimPaths.has(relative(REPO_ROOT, resolve(record.path)).replaceAll("\\", "/")) && record.kind !== "dynamic-import")
-      .map((record) => `${importer} (${record.kind} of ${record.original ?? record.path})`),
-  );
-  if (eagerShimImports.length > 0) {
+  const norm = (path) => relative(REPO_ROOT, resolve(path)).replaceAll("\\", "/");
+  const shimPaths = new Set(Object.values(shims).map(norm));
+  const inputs = new Map(Object.entries(result.metafile.inputs).map(([path, input]) => [norm(path), input]));
+  const entries = Object.values(result.metafile.outputs).flatMap((output) => (output.entryPoint ? [norm(output.entryPoint)] : []));
+  if (entries.length === 0) throw new Error(`${where}: the bundle's metafile names no entry point to walk from`);
+  const via = new Map(entries.map((entry) => [entry, null]));
+  const queue = [...entries];
+  while (queue.length > 0) {
+    const importer = queue.shift();
+    for (const record of inputs.get(importer)?.imports ?? []) {
+      if (record.kind === "dynamic-import" || record.external) continue;
+      const imported = norm(record.path);
+      if (via.has(imported)) continue;
+      via.set(imported, importer);
+      queue.push(imported);
+    }
+  }
+  const eager = [...shimPaths].filter((shim) => via.has(shim)).map((shim) => {
+    const chain = [];
+    for (let at = shim; at !== null; at = via.get(at)) chain.unshift(at);
+    return chain.join(" -> ");
+  });
+  if (eager.length > 0) {
     throw new Error(
-      `a lazily loaded SEA package is imported eagerly, which would load its asset in ${where}: ${eagerShimImports.join(", ")}; use a dynamic import()`,
+      `a lazily loaded SEA package is imported eagerly, which would load its asset in ${where}: ${eager.join("; ")}; reach it through a dynamic import()`,
     );
   }
 }
 
+// A lazy asset that lists `importers` (SEA_LAZY_ASSET_PACKAGES) may be imported,
+// in any way, only by those modules.
+function assertLazyShimImporters(result) {
+  const norm = (path) => relative(REPO_ROOT, resolve(path)).replaceAll("\\", "/");
+  const unexpected = [];
+  for (const { packages, importers } of Object.values(SEA_LAZY_ASSET_PACKAGES)) {
+    if (!importers) continue;
+    const shims = new Set(packages.map((name) => norm(SEA_LAZY_ASSET_SHIMS[name])));
+    for (const [importer, input] of Object.entries(result.metafile.inputs)) {
+      for (const record of input.imports) {
+        if (record.external || !shims.has(norm(record.path))) continue;
+        const from = norm(importer);
+        if (!importers.some((pattern) => pattern.test(`/${from}`))) unexpected.push(`${from} (${record.kind} of ${record.original ?? record.path})`);
+      }
+    }
+  }
+  if (unexpected.length > 0) {
+    throw new Error(
+      `a lazily loaded SEA package is imported by a module its asset was not built for: ${unexpected.join(", ")}; ` +
+        `it would load the whole asset and get another package's copy (SEA_LAZY_ASSET_PACKAGES importers)`,
+    );
+  }
+}
+
+// Inputs of a bundle that come from inside a lazily loaded package.
+function lazyPackageInputs(result, packages) {
+  return bundledInputs(result).filter((input) => packages.some((name) => input.includes(`node_modules/${name}/`)));
+}
+const SEA_LAZY_PACKAGE_NAMES = Object.values(SEA_LAZY_ASSET_PACKAGES).flatMap((asset) => asset.packages);
+
 // esbuild options both Computer bundles share. Each bundle function spells out
 // its entry, `bundle` and `packages` itself: carrier-version-closure-gate reads
 // them from bundleCjs's own body.
-function computerBundleOptions({ version, daemonVersion, cliVersion, minify }) {
+function computerBundleOptions({ version, daemonVersion, cliVersion, buildSha, minify }) {
   return {
     platform: "node",
     format: "cjs",
@@ -389,6 +550,8 @@ function computerBundleOptions({ version, daemonVersion, cliVersion, minify }) {
       __RAFT_COMPUTER_VERSION__: JSON.stringify(version),
       __RAFT_DAEMON_VERSION__: JSON.stringify(daemonVersion),
       __RAFT_CLI_VERSION__: JSON.stringify(cliVersion),
+      // Absent on local builds, so the identifier stays undefined at runtime.
+      ...(buildSha ? { __RAFT_COMPUTER_BUILD_SHA__: JSON.stringify(buildSha) } : {}),
       // The source is ESM and uses `import.meta.url` (e.g. service.ts's
       // top-level `createRequire(import.meta.url)` for SEA detection). In CJS
       // output esbuild lowers `import.meta.url` to `undefined`, so
@@ -423,20 +586,21 @@ function bundledInputs(result) {
 // with the daemon and the agent CLI left external, so none of their source is
 // resident in those processes; the SEA loader turns a stray daemon import into
 // a routing error.
-async function bundleLiteCjs({ version, daemonVersion, cliVersion, workDir, minify = true }) {
+async function bundleLiteCjs({ version, daemonVersion, cliVersion, buildSha, workDir, minify = true }) {
   const { build } = await import("esbuild");
   const outfile = join(workDir, "computer-lite-bundle.cjs");
   const result = await build({
-    ...computerBundleOptions({ version, daemonVersion, cliVersion, minify }),
+    ...computerBundleOptions({ version, daemonVersion, cliVersion, buildSha, minify }),
     entryPoints: [join(COMPUTER_ROOT, "src", "index.ts")],
     bundle: true,
     packages: undefined,
     outfile,
     external: SEA_LITE_EXTERNAL,
   });
-  const runnerInputs = bundledInputs(result).filter((input) =>
-    /^packages\/(daemon|cli)\//.test(input) || input.includes("node_modules/@botiverse/kimi-code-sdk/"),
-  );
+  const runnerInputs = [
+    ...bundledInputs(result).filter((input) => /^packages\/(daemon|cli)\//.test(input)),
+    ...lazyPackageInputs(result, SEA_LAZY_PACKAGE_NAMES),
+  ];
   if (runnerInputs.length > 0) {
     throw new Error(`Computer lite bundle pulled in runner code: ${runnerInputs.slice(0, 5).join(", ")}`);
   }
@@ -444,15 +608,24 @@ async function bundleLiteCjs({ version, daemonVersion, cliVersion, workDir, mini
   return outfile;
 }
 
-// The kimi SDK on its own (asset kimi.cjs), evaluated by the SEA loader the
-// first time a runner requires it. It must expose exactly the package's
-// exports, or a Kimi launch would fail only once a user starts one.
-async function bundleKimiCjs({ workDir, minify = true }) {
+// A lazily loaded package set on its own (SEA_LAZY_ASSET_PACKAGES: kimi.cjs,
+// bedrock.cjs), evaluated by the SEA loader the first time a runner requires
+// it. It must expose exactly the packages' exports, or a launch would fail
+// only once a user starts one.
+async function bundleLazyAssetCjs({ asset, workDir, minify = true }) {
   const { build } = await import("esbuild");
-  const outfile = join(workDir, "kimi-bundle.cjs");
-  const specifier = Object.keys(SEA_LAZY_ASSETS).find((id) => SEA_LAZY_ASSETS[id] === SEA_ASSET_KIMI);
+  const { packages, resolveFrom } = SEA_LAZY_ASSET_PACKAGES[asset];
+  if (!Object.values(SEA_LAZY_ASSETS).includes(asset) || !packages.every((name) => SEA_LAZY_ASSET_SHIMS[name])) {
+    throw new Error(`${asset}: every package needs a shim (SEA_LAZY_ASSET_SHIMS) and the asset a hook id (seaEntries.mjs SEA_LAZY_ASSETS)`);
+  }
+  const resolveDir = await resolveFrom();
+  const outfile = join(workDir, asset.replace(/\.cjs$/, "-bundle.cjs"));
   await build({
-    stdin: { contents: `export * from ${JSON.stringify(specifier)};`, resolveDir: DAEMON_ROOT, sourcefile: "kimi-entry.mjs" },
+    stdin: {
+      contents: packages.map((name) => `export * from ${JSON.stringify(name)};`).join("\n"),
+      resolveDir,
+      sourcefile: asset.replace(/\.cjs$/, "-entry.mjs"),
+    },
     bundle: true,
     platform: "node",
     format: "cjs",
@@ -463,45 +636,52 @@ async function bundleKimiCjs({ workDir, minify = true }) {
     minifyWhitespace: minify,
     logLevel: "info",
   });
+  // Node names a CommonJS package's whole exports "module.exports" (and
+  // "default") in its ESM namespace; neither is a name the importers use.
   const check = spawnSync(
     process.execPath,
     [
       "--input-type=module",
       "-e",
       `import { createRequire } from "node:module";
-       const bundled = Object.keys(createRequire(import.meta.url)(${JSON.stringify(outfile)})).filter((k) => k !== "__esModule").sort();
-       const pkg = Object.keys(await import(${JSON.stringify(specifier)})).filter((k) => k !== "default").sort();
+       const own = (keys) => keys.filter((k) => k !== "__esModule" && k !== "default" && k !== "module.exports").sort();
+       const bundled = own(Object.keys(createRequire(import.meta.url)(${JSON.stringify(outfile)})));
+       const each = [];
+       for (const name of ${JSON.stringify(packages)}) each.push(...own(Object.keys(await import(name))));
+       const pkg = [...new Set(each)].sort();
+       if (pkg.length !== each.length) { console.error("export names collide: " + each.filter((k, i) => each.indexOf(k) !== i).join(", ")); process.exit(1); }
        if (JSON.stringify(bundled) !== JSON.stringify(pkg)) { console.error(JSON.stringify({ bundled, pkg })); process.exit(1); }`,
     ],
-    { cwd: DAEMON_ROOT, encoding: "utf8" },
+    { cwd: resolveDir, encoding: "utf8" },
   );
   if (check.status !== 0) {
-    throw new Error(`${SEA_ASSET_KIMI} does not expose the kimi SDK's exports: ${check.stderr.slice(0, 2000)}`);
+    throw new Error(`${asset} does not expose the exports of ${packages.join(" + ")}: ${check.stderr.slice(0, 2000)}`);
   }
-  if (minify) await finalizeSeaBundleSource(outfile, SEA_ASSET_KIMI);
+  if (minify) await finalizeSeaBundleSource(outfile, asset);
   return outfile;
 }
 
 // The full bundle: the runner (`__run`) and the other hidden entries that run
 // daemon code (seaEntries.mjs SEA_RUNNER_ENTRIES).
-async function bundleCjs({ version, daemonVersion, cliVersion, workDir, minify = true }) {
+async function bundleCjs({ version, daemonVersion, cliVersion, buildSha, workDir, minify = true }) {
   const { build } = await import("esbuild");
   const outfile = join(workDir, "computer-bundle.cjs");
   const result = await build({
-    ...computerBundleOptions({ version, daemonVersion, cliVersion, minify }),
+    ...computerBundleOptions({ version, daemonVersion, cliVersion, buildSha, minify }),
     entryPoints: [join(COMPUTER_ROOT, "src", "index.ts")],
     bundle: true,
     // SEA has no node_modules — inline EVERYTHING including @botiverse/raft-daemon.
     // Leave node: builtins external (the runtime provides them).
     packages: undefined,
     outfile,
-    alias: { ...SEA_SOURCE_ALIASES, ...SEA_UNREACHABLE_ALIASES, ...SEA_LAZY_ASSET_SHIMS },
+    alias: { ...SEA_SOURCE_ALIASES, ...SEA_UNREACHABLE_ALIASES, ...SEA_LAZY_ASSET_SHIMS, ...seaUmdEsmAliases() },
   });
-  const lazyInputs = bundledInputs(result).filter((input) => input.includes("node_modules/@botiverse/kimi-code-sdk/"));
+  const lazyInputs = lazyPackageInputs(result, SEA_LAZY_PACKAGE_NAMES);
   if (lazyInputs.length > 0) {
-    throw new Error(`Computer SEA bundle inlined the kimi SDK, which must load from ${SEA_ASSET_KIMI}: ${lazyInputs[0]}`);
+    throw new Error(`Computer SEA bundle inlined a lazily loaded package, which must load from its own asset (SEA_LAZY_ASSET_PACKAGES): ${lazyInputs[0]}`);
   }
   assertLazyShimsDynamicOnly(result, SEA_LAZY_ASSET_SHIMS, "every runner");
+  assertLazyShimImporters(result);
   const distInputs = bundledInputs(result).filter((input) => /^packages\/[^/]+\/dist\//.test(input));
   if (distInputs.length > 0) {
     throw new Error(
@@ -550,7 +730,7 @@ async function copyPhotonWasmSidecar(outDir) {
   console.log(`[build] photon wasm: ${outWasm} (${digest})`);
 }
 
-async function makeBlob({ loaderPath, bundlePath, liteBundlePath, kimiBundlePath, cliBundlePath, cliUndiciBundlePath, workDir, nodeVersion }) {
+async function makeBlob({ loaderPath, bundlePath, liteBundlePath, kimiBundlePath, bedrockBundlePath, cliBundlePath, cliUndiciBundlePath, cursorChildBundlePath, workDir, nodeVersion }) {
   const hostMajor = process.versions.node.split(".")[0];
   const targetMajor = String(nodeVersion).split(".")[0];
   if (hostMajor !== targetMajor) {
@@ -573,8 +753,10 @@ async function makeBlob({ loaderPath, bundlePath, liteBundlePath, kimiBundlePath
           [SEA_ASSET_FULL]: bundlePath,
           [SEA_ASSET_LITE]: liteBundlePath,
           [SEA_ASSET_KIMI]: kimiBundlePath,
+          [SEA_ASSET_BEDROCK]: bedrockBundlePath,
           [SEA_ASSET_CLI]: cliBundlePath,
           [SEA_ASSET_CLI_UNDICI]: cliUndiciBundlePath,
+          [SEA_ASSET_CURSOR_CHILD]: cursorChildBundlePath,
         },
       },
       null,
@@ -734,6 +916,78 @@ function smokeNativeBinary({ outBinary, platform, arch, version, daemonVersion, 
   }
   console.log(`[verify] ${outBinary} kimi SDK asset loaded`);
 
+  // The same for the AWS SDK behind pi's Bedrock provider (bedrock.cjs): one
+  // Bedrock request to a loopback server loads it the way an agent's would.
+  const bedrockResult = spawnSync(outBinary, ["__verify-bundled-bedrock"], {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 30_000,
+    env: smokeEnv,
+  });
+  if (bedrockResult.status !== 0 || bedrockResult.stdout.trim() !== "bedrock-bundle-ok") {
+    throw new Error(
+      `native Bedrock asset smoke failed with ${bedrockResult.status ?? bedrockResult.signal}: ` +
+        `${bedrockResult.stderr || bedrockResult.stdout || bedrockResult.error}`,
+    );
+  }
+  console.log(`[verify] ${outBinary} Bedrock AWS SDK asset loaded`);
+
+  // The daemon's View Context restore child re-executes the binary: a request on
+  // stdin, a header line and the result body on stdout. A missing file exercises
+  // the routing and the protocol; the heap limit goes through NODE_OPTIONS, which
+  // a SEA must honor or a large session would take the machine's memory, so the
+  // limit the child reports is checked too.
+  const restoreRequest = JSON.stringify({
+    runtime: "claude",
+    file: join(tmpdir(), "raft-native-smoke-no-such-session.jsonl"),
+    allowedRoots: [tmpdir()],
+    offset: 0,
+    messageId: "smoke",
+    sessionId: "smoke",
+    maxBytes: 1024,
+  });
+  const restoreResult = spawnSync(outBinary, ["__restore-context-view"], {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 30_000,
+    input: restoreRequest,
+    env: { ...smokeEnv, NODE_OPTIONS: "--max-old-space-size=512" },
+  });
+  const [restoreHeader, restoreBody] = (restoreResult.stdout ?? "").split("\n");
+  // The reported limit also counts the young generation (512 reads about 700).
+  // V8's own default on a build machine is 2 GiB or more, so past 1 GiB means
+  // NODE_OPTIONS was ignored.
+  const restoreHeapLimit = /"child_heap_limit_mb":(\d+)/.exec(restoreHeader ?? "")?.[1];
+  if (
+    restoreResult.status !== 0
+    || restoreBody !== JSON.stringify({ ok: false, reason: "not_found" })
+    || !restoreHeader?.includes('"outcome":"not_found"')
+    || !(Number(restoreHeapLimit) >= 512 && Number(restoreHeapLimit) <= 1024)
+  ) {
+    throw new Error(
+      `native context view restore smoke failed with ${restoreResult.status ?? restoreResult.signal}: ` +
+        `${restoreResult.stderr || restoreResult.stdout || restoreResult.error}`,
+    );
+  }
+  console.log(`[verify] ${outBinary} context view restore child answered, heap limit ${restoreHeapLimit} MB`);
+
+  // RFC 060: the OAR host loads OAR's runtimes (grok, qwen, qoder, dsh), their
+  // session paths and the observe entry lazily; load them from the binary as a
+  // launch would.
+  const oarResult = spawnSync(outBinary, ["__verify-bundled-oar"], {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 30_000,
+    env: smokeEnv,
+  });
+  if (oarResult.status !== 0 || oarResult.stdout.trim() !== "oar-bundle-ok") {
+    throw new Error(
+      `native OAR host smoke failed with ${oarResult.status ?? oarResult.signal}: ` +
+        `${oarResult.stderr || oarResult.stdout || oarResult.error}`,
+    );
+  }
+  console.log(`[verify] ${outBinary} OAR host runtimes loaded, Cursor child answered through __cursor-child`);
+
   // The agent CLI path runs from its own embedded asset (seaCliEntry.ts).
   const cliResult = spawnSync(outBinary, ["__cli", "--version"], {
     encoding: "utf8",
@@ -800,6 +1054,9 @@ async function main() {
   const version = args.version || pkg.version;
   const daemonVersion = daemonPkg.version;
   const cliVersion = cliPkg.version;
+  // The commit Actions checked out; tells a staging build from the release
+  // that reports the same version. Unset outside CI.
+  const buildSha = process.env.GITHUB_SHA?.trim() || undefined;
   const platform = args.platform || process.platform;
   const arch = args.arch || process.arch;
   const nodeVersion = args["node-version"] || process.versions.node;
@@ -839,12 +1096,14 @@ async function main() {
   await mkdir(outDir, { recursive: true });
   await mkdir(workDir, { recursive: true });
 
-  const bundlePath = await bundleCjs({ version, daemonVersion, cliVersion, workDir, minify: !noMinify });
-  const liteBundlePath = await bundleLiteCjs({ version, daemonVersion, cliVersion, workDir, minify: !noMinify });
-  const kimiBundlePath = await bundleKimiCjs({ workDir, minify: !noMinify });
+  const bundlePath = await bundleCjs({ version, daemonVersion, cliVersion, buildSha, workDir, minify: !noMinify });
+  const liteBundlePath = await bundleLiteCjs({ version, daemonVersion, cliVersion, buildSha, workDir, minify: !noMinify });
+  const kimiBundlePath = await bundleLazyAssetCjs({ asset: SEA_ASSET_KIMI, workDir, minify: !noMinify });
+  const bedrockBundlePath = await bundleLazyAssetCjs({ asset: SEA_ASSET_BEDROCK, workDir, minify: !noMinify });
+  const cursorChildBundlePath = await bundleCursorChildCjs({ workDir, minify: !noMinify });
   if (bundleOnly) {
     console.log(
-      `[build] bundle-only contract passed: ${bundlePath}, ${liteBundlePath}, ${kimiBundlePath}${noMinify ? " (unminified, not shippable)" : ""}`,
+      `[build] bundle-only contract passed: ${bundlePath}, ${liteBundlePath}, ${kimiBundlePath}, ${bedrockBundlePath}, ${cursorChildBundlePath}${noMinify ? " (unminified, not shippable)" : ""}`,
     );
     return;
   }
@@ -857,8 +1116,10 @@ async function main() {
       [SEA_ASSET_FULL]: bundlePath,
       [SEA_ASSET_LITE]: liteBundlePath,
       [SEA_ASSET_KIMI]: kimiBundlePath,
+      [SEA_ASSET_BEDROCK]: bedrockBundlePath,
       [SEA_ASSET_CLI]: cliBundlePath,
       [SEA_ASSET_CLI_UNDICI]: cliUndiciBundlePath,
+      [SEA_ASSET_CURSOR_CHILD]: cursorChildBundlePath,
     },
   });
   const officialNode = await downloadOfficialNode({ platform, arch, nodeVersion, workDir });
@@ -867,8 +1128,10 @@ async function main() {
     bundlePath,
     liteBundlePath,
     kimiBundlePath,
+    bedrockBundlePath,
     cliBundlePath,
     cliUndiciBundlePath,
+    cursorChildBundlePath,
     workDir,
     nodeVersion,
   });

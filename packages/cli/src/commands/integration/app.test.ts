@@ -232,11 +232,32 @@ test("integration app prepare register posts sanitized action-card request", asy
   const out = stdout.join("");
   assert.match(out, /Integration app register card prepared/);
   assert.match(out, /card: card-message-1/);
+  assert.match(out, /^next: wait for a person to commit the card in #proj-auth; the result arrives as a reply in the card's thread that @mentions you$/m);
   assert.match(out, /category: Developer Tools/);
   assert.match(out, /requesting owner agent receives the initial secret once through a private transient notice/);
   assert.match(out, /never stored in the card or chat history/);
   assert.match(out, /raft integration app rotate-secret --client <client-key-from-receipt> --output <new-private-path>/);
   assert.match(out, /invalidates the previous one/);
+});
+
+test("integration app prepare register without --redirect-url prepares a token-only App", async () => {
+  const { io, stdout } = memoryIo();
+  const requests: Array<{ path: string; body?: unknown }> = [];
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (_method: string, path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
+        requests.push({ path, body });
+        return { ok: true, status: 201, error: null, data: { status: "prepared", mode: "register", target: "#proj-auth", actionCardMessageId: "card-message-3", action: { type: "integration:register_app", name: "Token App", scopes: [] } } };
+      },
+    }) as any,
+  });
+
+  await integrationAppPrepareRegisterCommand.handler(ctx, { name: "Token App", target: "#proj-auth" });
+  assert.equal(requests.length, 1);
+  assert.equal((requests[0]!.body as { returnUrl?: string }).returnUrl, undefined);
+  assert.doesNotMatch(stdout.join(""), /redirect URL:/);
 });
 
 test("integration app prepare register allows server-generated client key", async () => {
@@ -322,8 +343,11 @@ test("integration app CLI does not expose the legacy prepare-update authority pa
     "delete",
     "list",
     "status",
+    "release-notes",
   ]);
+  assert.deepEqual(app?.commands.find((command) => command.name() === "release-notes")?.commands.map((command) => command.name()), ["add", "list", "withdraw"]);
   assert.ok(update?.options.some((option) => option.long === "--category"));
+  assert.ok(update?.options.some((option) => option.long === "--agent-token-signing-alg"));
 });
 
 test("integration app rotate-secret writes only to a new mode-0600 sink and emits a sanitized receipt", async () => {
@@ -760,10 +784,6 @@ test("integration app update and transfer-owner call owner-or-admin direct route
   await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", name: "Demo App 2", category: "Storage", whenToUse: "when the queue backs up" });
   await integrationAppTransferOwnerCommand.handler(ctx, { client: "demo-app", toAgent: "box" });
   await assert.rejects(
-    async () => integrationAppUpdateCommand.handler(ctx, { client: "demo-app", redirectUrl: "" }),
-    /OAuth apps must keep a registered callback URL/,
-  );
-  await assert.rejects(
     async () => integrationAppUpdateCommand.handler(ctx, { client: "demo-app", category: "Automation" }),
     /--category must be one of: AI & Automation/,
   );
@@ -795,6 +815,44 @@ test("integration app update and transfer-owner call owner-or-admin direct route
   assert.match(stdout.join(""), /updated: name, category/);
   assert.match(stdout.join(""), /transferred to @box/);
   assert.doesNotMatch(stdout.join(""), /update_text_alias_must_not_render|update_text_nested_must_not_render|update_text_unknown_must_not_render/);
+});
+
+test("integration app update sends the App profile: privacy policy, support and the whole example list", async () => {
+  const { io } = memoryIo();
+  const bodies: unknown[] = [];
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (_method: string, _path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
+        bodies.push(body);
+        return { ok: true, status: 200, error: null, data: { clientId: "client-1", clientKey: "demo-app", clientName: "Demo App", updatedFields: ["examples"] } };
+      },
+    }) as any,
+  });
+
+  await integrationAppUpdateCommand.handler(ctx, {
+    client: "demo-app",
+    privacyPolicyUrl: " https://demo.example/privacy ",
+    supportUrl: "help@demo.example",
+    example: [" Open a PR ", "Summarize the review"],
+  });
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", clearExamples: true });
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", name: "Demo App" });
+  await assert.rejects(
+    async () => integrationAppUpdateCommand.handler(ctx, { client: "demo-app", clearExamples: true, example: ["x"] }),
+    /--clear-examples cannot be combined with --example/,
+  );
+
+  const profile = (body: unknown) => {
+    const { privacyPolicyUrl, supportUrl, examples } = body as Record<string, unknown>;
+    return { privacyPolicyUrl, supportUrl, examples };
+  };
+  assert.deepEqual(profile(bodies[0]), { privacyPolicyUrl: "https://demo.example/privacy", supportUrl: "help@demo.example", examples: ["Open a PR", "Summarize the review"] });
+  assert.deepEqual(profile(bodies[1]), { privacyPolicyUrl: undefined, supportUrl: undefined, examples: [] });
+  // Not given: not sent, so the App's profile stays as it is.
+  assert.deepEqual(Object.keys(bodies[2] as object).filter((key) => ["privacyPolicyUrl", "supportUrl", "examples"].includes(key)), []);
+  assert.equal(bodies.length, 3);
 });
 
 test("integration app update JSON emits only the fixed mutation receipt", async () => {
@@ -837,6 +895,138 @@ test("integration app update JSON emits only the fixed mutation receipt", async 
       updatedFields: ["returnUrl"],
     },
   });
+});
+
+test("integration app update --client-key sends the new client id next to the App it names", async () => {
+  const { io, stdout } = memoryIo();
+  const requests: Array<{ path: string; body: unknown }> = [];
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (_method: string, path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
+        requests.push({ path, body });
+        return { ok: true, status: 200, error: null, data: { clientId: "client-1", clientKey: "demo-next", clientName: "Demo App", updatedFields: ["clientKey"] } };
+      },
+    }) as any,
+  });
+
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", clientKey: " demo-next " });
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0]!.path, "/internal/agent-api/integrations/app/update");
+  assert.deepEqual(
+    [(requests[0]!.body as { clientKey: string }).clientKey, (requests[0]!.body as { newClientKey: string }).newClientKey],
+    ["demo-app", "demo-next"],
+  );
+  assert.match(stdout.join(""), /demo-next\) updated: clientKey/);
+});
+
+test("integration app update --agent-token-signing-alg sends the App's signing algorithm and refuses others locally", async () => {
+  const { io, stdout } = memoryIo();
+  const requests: Array<{ path: string; body: unknown }> = [];
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (_method: string, path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
+        requests.push({ path, body });
+        return { ok: true, status: 200, error: null, data: { clientId: "client-1", clientKey: "demo-app", clientName: "Demo App", updatedFields: ["agentTokenSigningAlg"] } };
+      },
+    }) as any,
+  });
+
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", agentTokenSigningAlg: " rs256 " });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0]!.path, "/internal/agent-api/integrations/app/update");
+  assert.equal((requests[0]!.body as { agentTokenSigningAlg: string }).agentTokenSigningAlg, "RS256");
+  assert.match(stdout.join(""), /updated: agentTokenSigningAlg/);
+
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", name: "Demo App" });
+  assert.equal("agentTokenSigningAlg" in (requests[1]!.body as object), false, "omitted when the flag is absent");
+
+  await assert.rejects(
+    async () => { await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", agentTokenSigningAlg: "HS256" }); },
+    /--agent-token-signing-alg must be one of: ES256, RS256/,
+  );
+  assert.equal(requests.length, 2, "an invalid value never reaches the server");
+});
+
+test("integration app update --agent-token-type sends the App's agent token typ exactly, and --redirect-url \"\" clears the redirect URL", async () => {
+  const { io, stdout } = memoryIo();
+  const requests: Array<{ path: string; body: unknown }> = [];
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (_method: string, path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
+        requests.push({ path, body });
+        const sent = body as Record<string, unknown>;
+        const updatedFields = ["returnUrl", "agentTokenType"].filter((field) => sent[field] !== undefined);
+        return { ok: true, status: 200, error: null, data: { clientId: "client-1", clientKey: "demo-app", clientName: "Demo App", updatedFields } };
+      },
+    }) as any,
+  });
+
+  // A token-only App in one update: clear the redirect URL and set JWT.
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", redirectUrl: "", agentTokenType: " JWT " });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0]!.path, "/internal/agent-api/integrations/app/update");
+  const first = requests[0]!.body as { returnUrl?: string; agentTokenType?: string };
+  assert.equal(first.returnUrl, "", "an empty --redirect-url is sent as the clear, not dropped");
+  assert.equal(first.agentTokenType, "JWT");
+  assert.match(stdout.join(""), /updated: returnUrl, agentTokenType/);
+  assert.match(stdout.join(""), /agent token type: JWT/);
+
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", agentTokenType: "at+jwt" });
+  assert.equal((requests[1]!.body as { agentTokenType: string }).agentTokenType, "at+jwt");
+
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", name: "Demo App" });
+  assert.equal("agentTokenType" in (requests[2]!.body as object), false, "omitted when the flag is absent");
+
+  for (const value of ["jwt", "at+JWT", "none", ""]) {
+    await assert.rejects(
+      async () => { await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", agentTokenType: value }); },
+      /--agent-token-type must be exactly one of: at\+jwt, JWT/,
+      value,
+    );
+  }
+  assert.equal(requests.length, 3, "an invalid value never reaches the server");
+  assert.ok(integrationAppUpdateCommand.spec.options?.some((option) => option.flags.startsWith("--agent-token-type")));
+});
+
+test("integration app update --agent-access-default sends the App's suggested range, all or selected", async () => {
+  const { io, stdout } = memoryIo();
+  const requests: Array<{ path: string; body: unknown }> = [];
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (_method: string, path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
+        requests.push({ path, body });
+        const sent = body as Record<string, unknown>;
+        const updatedFields = ["agentAccessDefault"].filter((field) => sent[field] !== undefined);
+        return { ok: true, status: 200, error: null, data: { clientId: "client-1", clientKey: "demo-app", clientName: "Demo App", updatedFields } };
+      },
+    }) as any,
+  });
+
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", agentAccessDefault: " selected " });
+  assert.equal(requests[0]!.path, "/internal/agent-api/integrations/app/update");
+  assert.equal((requests[0]!.body as { agentAccessDefault: string }).agentAccessDefault, "selected");
+  assert.match(stdout.join(""), /updated: agentAccessDefault/);
+
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", name: "Demo App" });
+  assert.equal("agentAccessDefault" in (requests[1]!.body as object), false, "omitted when the flag is absent");
+
+  for (const value of ["Selected", "none", ""]) {
+    await assert.rejects(
+      async () => { await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", agentAccessDefault: value }); },
+      /--agent-access-default must be one of: all, selected/,
+      value,
+    );
+  }
+  assert.equal(requests.length, 2, "an invalid value never reaches the server");
 });
 
 test("integration app transfer-owner JSON emits a fixed audited no-op receipt", async () => {
@@ -883,6 +1073,16 @@ test("integration app transfer-owner JSON emits a fixed audited no-op receipt", 
 
 test("integration app distribution commands use the shared manage route without replaying share tokens", async () => {
   const { io, stdout } = memoryIo();
+  const shareLink = (action: string) => ({
+    id: "link-1",
+    targetServerSlug: "partner-team",
+    expiresAt: "2026-08-01T00:00:00.000Z",
+    revokedAt: action === "share_link_revoke" ? "2026-07-23T00:00:00.000Z" : null,
+    consumedAt: null,
+    lastUsedAt: null,
+    createdAt: "2026-07-23T00:00:00.000Z",
+    updatedAt: "2026-07-23T00:00:00.000Z",
+  });
   const requests: Array<{ method: string; path: string; body?: unknown }> = [];
   const ctx = createCommandContext({
     io,
@@ -907,25 +1107,17 @@ test("integration app distribution commands use the shared manage route without 
             shareUrl: action === "share_link_create"
               ? "https://raft.example/integration-invites/raft_share_show_once"
               : undefined,
-            link: action.startsWith("share_link")
-              ? {
-                id: "link-1",
-                expiresAt: "2026-08-01T00:00:00.000Z",
-                revokedAt: action === "share_link_revoke" ? "2026-07-23T00:00:00.000Z" : null,
-                lastUsedAt: null,
-                createdAt: "2026-07-23T00:00:00.000Z",
-                updatedAt: "2026-07-23T00:00:00.000Z",
-              }
-              : undefined,
+            link: action.startsWith("share_link") ? shareLink(action) : undefined,
+            links: action === "share_link_get" || action === "share_link_revoke" ? [shareLink(action)] : undefined,
           },
         };
       },
     }) as any,
   });
 
-  await integrationAppShareLinkCreateCommand.handler(ctx, { client: "demo-app", expiresDays: "7" });
+  await integrationAppShareLinkCreateCommand.handler(ctx, { client: "demo-app", expiresDays: "7", targetServer: " partner-team " });
   await integrationAppShareLinkStatusCommand.handler(ctx, { client: "demo-app" });
-  await integrationAppShareLinkRevokeCommand.handler(ctx, { client: "demo-app" });
+  await integrationAppShareLinkRevokeCommand.handler(ctx, { client: "demo-app", targetServer: "partner-team" });
   await integrationAppRequestPublishCommand.handler(ctx, { client: "demo-app" });
   await integrationAppRequestUnpublishCommand.handler(ctx, { client: "demo-app" });
   await integrationAppClearLogoCommand.handler(ctx, { client: "demo-app" });
@@ -933,9 +1125,9 @@ test("integration app distribution commands use the shared manage route without 
 
   assert.deepEqual(requests.map((request) => request.path), Array(7).fill("/internal/agent-api/integrations/app/manage"));
   assert.deepEqual(requests.map((request) => request.body), [
-    { clientKey: "demo-app", action: "share_link_create", expiresInDays: 7 },
+    { clientKey: "demo-app", action: "share_link_create", expiresInDays: 7, targetServerSlug: "partner-team" },
     { clientKey: "demo-app", action: "share_link_get", expiresInDays: undefined },
-    { clientKey: "demo-app", action: "share_link_revoke", expiresInDays: undefined },
+    { clientKey: "demo-app", action: "share_link_revoke", expiresInDays: undefined, targetServerSlug: "partner-team" },
     { clientKey: "demo-app", action: "request_publish", expiresInDays: undefined },
     { clientKey: "demo-app", action: "request_unpublish", expiresInDays: undefined },
     { clientKey: "demo-app", action: "clear_logo", expiresInDays: undefined },
@@ -944,7 +1136,11 @@ test("integration app distribution commands use the shared manage route without 
   const rendered = stdout.join("");
   assert.match(rendered, /credential-like token/);
   assert.match(rendered, /https:\/\/raft\.example\/integration-invites\/raft_share_show_once/);
-  assert.match(rendered, /regenerate it to receive a usable URL/);
+  assert.match(rendered, /target server: partner-team/);
+  assert.match(rendered, /installs the app once, only on partner-team/);
+  assert.match(rendered, /one per target server:\n- partner-team: expires 2026-08-01T00:00:00.000Z/);
+  assert.match(rendered, /create a new link for that target to get a usable URL/);
+  assert.match(rendered, /Private share link revoked for Demo App \(demo-app\):\n- partner-team/);
   assert.match(rendered, /Marketplace review requested/);
   assert.match(rendered, /Marketplace removal requested/);
 });
@@ -971,9 +1167,32 @@ test("integration app share-link fails closed when the one-time URL is missing",
   });
 
   await assert.rejects(
-    async () => integrationAppShareLinkCreateCommand.handler(ctx, { client: "demo-app" }),
+    async () => integrationAppShareLinkCreateCommand.handler(ctx, { client: "demo-app", targetServer: "partner-team" }),
     /one-time private share URL/,
   );
+});
+
+test("integration app share-link needs --target-server before it contacts the server", async () => {
+  const { io } = memoryIo();
+  let requested = false;
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (): Promise<ApiResponse<unknown>> => {
+        requested = true;
+        return { ok: true, status: 200, error: null, data: {} };
+      },
+    }) as any,
+  });
+
+  for (const targetServer of [undefined, "   "]) {
+    await assert.rejects(
+      async () => integrationAppShareLinkCreateCommand.handler(ctx, { client: "demo-app", targetServer }),
+      /--target-server is required/,
+    );
+  }
+  assert.equal(requested, false);
 });
 
 test("integration app logo uploads multipart bytes to the dedicated route", async () => {

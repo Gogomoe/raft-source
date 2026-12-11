@@ -1,8 +1,10 @@
+import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
 import { dbTest as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
 import {
@@ -32,6 +34,7 @@ import {
   DoneFrontierBeyondLatestError,
   DoneFrontierRequiredError,
 } from "./inboxSuppressionWriters";
+import { runWithTraceSpan } from "../tracing/semanticTrace";
 import {
   admitReadMutation,
   claimNextReadMutation,
@@ -198,6 +201,30 @@ test("Done frontier rejects invalid/empty/beyond with zero admission and persist
   );
 });
 
+test("the Done write is an inbox.done.mutation span saying whether it read the row and covered its latest (#proj-o11y:#53)", async ({ db }) => {
+  const { owner, withMessages } = await seedFixture();
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  const request = tracer.startSpan("server.http.request", { surface: "server", kind: "server" });
+  await runWithTraceSpan(request, async () => {
+    // Unread through 3; a Done through 2 covers less than is there.
+    await markChannelInboxDone(owner.id, withMessages.id, "2");
+    await markChannelInboxDone(owner.id, withMessages.id, "3");
+    // Read already: nothing left to read.
+    await markChannelInboxDone(owner.id, withMessages.id, "3");
+  }, tracer);
+  request.end("ok");
+  const spans = sink.getAllSpans().filter((span) => span.name === "inbox.done.mutation");
+  assert.deepEqual(
+    spans.map((span) => [span.context.parentSpanId === request.context.spanId, span.attrs?.target_kind, span.attrs?.frontier_lt_latest, span.attrs?.was_unread]),
+    [
+      [true, "channel", true, true],
+      [true, "channel", false, true],
+      [true, "channel", false, false],
+    ],
+  );
+});
+
 test("writer-first Done keeps post-frontier channel activity visible while bounding cursor and suppression at S", async ({ db }) => {
   const { owner, server, withMessages } = await seedFixture();
   await admitReadMutation({
@@ -249,9 +276,9 @@ test("writer-first Done keeps post-frontier channel activity visible while bound
     forceCanonicalPostgres: true,
     humanActivityMuteEnabled: false,
   });
-  const active = inbox.items.find((item) => item.kind !== "thread" && item.channelId === withMessages.id);
+  const active = inbox.items.find((item) => item.kind !== "thread" && item.kind !== "task" && item.channelId === withMessages.id);
   assert.ok(active, "canonical Inbox must retain the row containing post-S activity");
-  if (active.kind === "thread") throw new Error("channel visibility tooth resolved a thread row");
+  if (active.kind === "thread" || active.kind === "task") throw new Error("channel visibility tooth resolved a thread row");
   assert.equal(active.lastMessageId, postFrontier.id);
   assert.equal(active.latestActivitySeq, String(postFrontier.seq));
 });
@@ -349,6 +376,7 @@ test("joint channel and joint thread Done keep local state while locking canonic
     role: "host",
     status: "active",
   });
+  await fillJointMembersFromChannelHumans();
   const [parent] = await getDb().insert(messages).values({
     channelId: canonicalParent.id,
     senderType: "user",
@@ -378,6 +406,7 @@ test("joint channel and joint thread Done keep local state while locking canonic
     role: "host",
     status: "active",
   });
+  await fillJointMembersFromChannelHumans();
   await getDb().insert(threadFollows).values({
     threadChannelId: localThread.id,
     followerType: "user",
@@ -463,6 +492,7 @@ test("joint-thread Done guard never translates a receiver-local display fact", a
     role: "host",
     status: "active",
   });
+  await fillJointMembersFromChannelHumans();
   await getDb().insert(threadFollows).values({
     threadChannelId: localThread.id,
     followerType: "user",
@@ -557,6 +587,7 @@ test("joint-channel Done guard accepts only the incident's canonical storage fro
     role: "host",
     status: "active",
   });
+  await fillJointMembersFromChannelHumans();
 
   const [canonicalMessage] = await getDb().insert(messages).values({
     channelId: canonical.id,

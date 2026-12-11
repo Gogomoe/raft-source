@@ -8,9 +8,10 @@ import { serverMembers, servers, users } from "../db/schema";
 import { registerMachine } from "../services/machineService";
 import { createServer } from "../services/serverService";
 import { createApiTest } from "../test/integration/apiTest";
+import { seedBoundGuest } from "../test/guestFixture";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 
-const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
 async function seedUser(label: string) {
   const [user] = await getDb().insert(users).values({
@@ -35,8 +36,8 @@ async function seedRoles(label: string) {
   await getDb().insert(serverMembers).values([
     { serverId: server.id, userId: admin.id, role: "admin" },
     { serverId: server.id, userId: member.id, role: "member" },
-    { serverId: server.id, userId: guest.id, role: "guest" },
   ]);
+  await seedBoundGuest({ serverId: server.id, userId: guest.id });
   const tokens = {
     owner: await tokenForHuman(owner.email),
     admin: await tokenForHuman(admin.email),
@@ -62,7 +63,6 @@ test("Server details give Owner/Admin/Member the member profile and Guest only t
     plan: "founder",
     translationEnabled: true,
     publiclyVisible: true,
-    publicGuestJoinEnabled: true,
   }).where(eq(servers.id, server.id));
 
   for (const role of ["owner", "admin", "member"] as const) {
@@ -94,6 +94,7 @@ test("Server details give Owner/Admin/Member the member profile and Guest only t
     "ownerId",
     "kind",
     "onboardingAgentId",
+    "officialOnboardingAgentId",
     "agentAllChannelGreetingEnabled",
     "hideHumansFromMembers",
     "publiclyVisible",
@@ -136,7 +137,7 @@ test("Server settings require Owner/Admin while member self-state routes stay re
   assert.equal(memberLegacyPreferences.status, 200, "Member onboarding self-state remains separate from Server settings");
 });
 
-test("Machine list requires machine.read while a Guest registrant keeps exact-object management", async ({ app }) => {
+test("Machine list requires machine.read; a Guest registrant of a raw daemon gets no machine management (no live attacher)", async ({ app }) => {
   const { owner, guest, server, tokens } = await seedRoles("phase2-machine-profile");
   await getDb().update(servers).set({ plan: "founder" }).where(eq(servers.id, server.id));
   const guestMachine = (await registerMachine(server.id, guest.id, "Guest-owned machine")).machine;
@@ -159,11 +160,7 @@ test("Machine list requires machine.read while a Guest registrant keeps exact-ob
     headers: authHeaders(tokens.guest, server.id),
     body: JSON.stringify({ description: "still managed by its exact registrant" }),
   });
-  assert.equal(ownPatch.status, 200, "Guest registrant retains exact-object machine.update");
-  assert.equal(
-    (await ownPatch.json() as { description: string | null }).description,
-    "still managed by its exact registrant",
-  );
+  assert.equal(ownPatch.status, 403, "the registrant is no controller: only the live attacher or editMachines");
 
   const foreignPatch = await fetch(`${app.baseUrl}/api/servers/${server.id}/machines/${ownerMachine.id}`, {
     method: "PATCH",

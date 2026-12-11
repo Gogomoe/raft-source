@@ -1,8 +1,9 @@
-import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
+import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
+
+import { agentApiMessageEnvelopeSchema, agentExternalSenderSourceOf, NAME_REGEX } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
 import {
@@ -25,26 +26,22 @@ import {
 import {
   createCanonicalExternalMessage,
   insertCanonicalExternalMessage,
+  insertSlackProvisionalProfileMessage,
   loadExternalMessageAuthors,
   resolveExternalMentionFromDurableAuthority,
 } from "./externalProjectionService";
-import { deliverMessagesToAgents, listMessagesByIds } from "./messageService";
+import { deliverMessagesToAgents, listMessagesByIds, isSlackBridgedExternalMessage, projectAgentVisibleHttpMessageResponse, toAgentVisibleExternalMessage } from "./messageService";
+import { withAgentMessageReactions } from "./agentMessageReactions";
 import { convertMessageToTask } from "./taskService";
-import { searchMessagesForUser } from "./searchService";
+import { searchMessagesForAgent, searchMessagesForUser } from "./searchService";
 import { listSaved, saveMessage } from "./savedService";
 import { getFollowedThreads, getThreadSummaries } from "./channelService";
-import { normalizeRowForTest } from "./activitySyncService";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 const DIGEST_A = "a".repeat(64);
 const DIGEST_B = "b".repeat(64);
 
 async function seedExternalProjectionSurface() {
-  await openTestDatabase("pglite://");
   const db = getDb();
   const [owner] = await db.insert(users).values({
     email: `external-owner-${randomUUID()}@slock.test`,
@@ -182,7 +179,9 @@ test("canonical external message freezes human attribution, replays idempotently
   } as any, [corruptedProjection], "ignored-raft-name");
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0].sender_type, "third_party_app");
-  assert.equal(delivered[0].sender_name, "Alice External");
+  // Agents never read the other service's display name as a sender name of its own.
+  assert.equal(delivered[0].sender_name, "+slack:Alice External");
+  assert.deepEqual(delivered[0].external_sender, { source: "slack", display_name: "Alice External" });
   assert.equal(delivered[0].mentioned, false);
   assert.equal(delivered[0].external_message.schema, "external-message-provenance.v1");
   assert.equal(delivered[0].external_message.message_id, input.externalMessageId);
@@ -196,7 +195,111 @@ test("canonical external message freezes human attribution, replays idempotently
   assert.equal("externalAuthor" in delivered[0], false);
 });
 
-test("canonical writer rejects stale, non-human, and mismatched authority with zero canonical residue", async () => {
+test("an external author reaches agents as +<source>:<name> with external_sender, whatever its display name is", async () => {
+  const surface = await seedExternalProjectionSurface();
+  // A display name that is also a Raft handle on this server.
+  const handle = surface.agent.name;
+  assert.match(handle, NAME_REGEX);
+  await surface.db.update(externalActorProjections).set({ displayName: handle }).where(eq(externalActorProjections.id, surface.actor.id));
+  const created = await createCanonicalExternalMessage({ ...canonicalInput(surface), content: "samename probe" });
+  const [row] = await listMessagesByIds([created.message.id]);
+  // People keep the stored display name.
+  assert.equal(row.senderName, handle);
+  assert.equal(row.externalAuthor?.displayName, handle);
+
+  const expected = { source: "slack", display_name: handle };
+  const deliver = async (rows: unknown[]) => {
+    const delivered: any[] = [];
+    await deliverMessagesToAgents({
+      deliverMessage: async (_agentId: string, payload: unknown) => { delivered.push(payload); return { status: "queued" }; },
+    } as any, rows as any, "ignored-raft-name");
+    return delivered;
+  };
+  const [delivery] = await deliver([row]);
+  assert.equal(delivery.sender_name, `+slack:${handle}`);
+  assert.deepEqual(delivery.external_sender, expected);
+  assert.equal(NAME_REGEX.test(delivery.sender_name), false, "no Raft handle can equal the sender name");
+  assert.equal(agentApiMessageEnvelopeSchema.safeParse(delivery).success, true);
+
+  // A history / mutation row (camelCase keys): the name and the handle field both.
+  const history = projectAgentVisibleHttpMessageResponse(row, row.content, surface.agent.id);
+  assert.equal(history.senderName, `+slack:${handle}`);
+  assert.equal(history.senderHandle, `+slack:${handle}`);
+  assert.deepEqual(history.external_sender, expected);
+  assert.equal("externalAuthor" in history, false);
+  const parsedHistory = agentApiMessageEnvelopeSchema.safeParse(JSON.parse(JSON.stringify(history)));
+  assert.equal(parsedHistory.success, true, parsedHistory.success ? "" : JSON.stringify(parsedHistory.error.issues));
+
+  // Agent search names the author the same way; a person's search keeps the display name.
+  const agentHit = (await searchMessagesForAgent({ serverId: surface.server.id, agentId: surface.agent.id, query: "samename", historyCutoff: undefined }))
+    .results.find((result) => result.id === created.message.id);
+  assert.ok(agentHit);
+  assert.equal(agentHit.senderName, `+slack:${handle}`);
+  assert.deepEqual(agentHit.externalSender, expected);
+  const humanHit = (await searchMessagesForUser({ serverId: surface.server.id, userId: surface.owner.id, query: "samename", historyCutoff: undefined }))
+    .results.find((result) => result.id === created.message.id);
+  assert.ok(humanHit);
+  assert.equal(humanHit.senderName, handle);
+  assert.equal("externalSender" in humanHit, false);
+
+  // `external_sender.source` and `external_message.provider` name one service, read from one value:
+  // wherever an envelope carries both, the source is the provider's closed reading.
+  for (const envelope of [delivery, history, { external_sender: agentHit.externalSender, external_message: agentHit.externalMessage }] as Array<Record<string, any>>) {
+    assert.equal(envelope.external_message.provider, "slack");
+    assert.equal(envelope.external_sender.source, agentExternalSenderSourceOf(envelope.external_message.provider));
+  }
+  for (const provider of ["slack", "some-bridge"]) {
+    for (const keys of ["snake", "camel"] as const) {
+      const projected = toAgentVisibleExternalMessage({ senderType: "external_projection", externalAuthor: { ...row.externalAuthor!, provider } }, keys) as Record<string, any>;
+      assert.equal(projected.external_message.provider, provider);
+      assert.equal(projected.external_sender.source, agentExternalSenderSourceOf(projected.external_message.provider));
+    }
+  }
+
+  // A reaction by someone who is not a Raft account: the same rule, beside a Raft reactor's bare handle.
+  const reactions: Array<{ emoji: string; count: number; reactorIds: string[]; reactorNames: string[]; reactors?: unknown }> = [
+    { emoji: "✅", count: 2, reactorIds: [surface.actor.id, surface.owner.id], reactorNames: [handle, "Raft Owner"] },
+  ];
+  const [reacted] = await withAgentMessageReactions([{ reactions }]);
+  assert.deepEqual(reacted.reactions[0]!.reactors, [
+    { name: `+slack:${handle}`, kind: "external", external_sender: expected },
+    { name: surface.owner.name, kind: "human" },
+  ]);
+  // The summary's names beside it: the outside reactor as in `reactors`, the Raft account as the row has it.
+  assert.deepEqual(reacted.reactions[0]!.reactorNames, [`+slack:${handle}`, "Raft Owner"]);
+  assert.deepEqual(reactions[0]!.reactorNames, [handle, "Raft Owner"], "the row a person reads is not changed");
+  // Every reactor is named that way, past the few `reactors` lists, and one whose id is no Raft id too.
+  const strangers = Array.from({ length: 7 }, (_, index) => ({ id: index === 6 ? "not-a-raft-id" : randomUUID(), name: `Stranger ${index}` }));
+  const [crowd] = await withAgentMessageReactions([{
+    reactions: [{ emoji: "👀", count: 7, reactorIds: strangers.map((s) => s.id), reactorNames: strangers.map((s) => s.name) }] as typeof reactions,
+  }]);
+  assert.deepEqual(crowd.reactions[0]!.reactorNames, strangers.map((s) => `+external:${s.name}`));
+  assert.equal((crowd.reactions[0]!.reactors as unknown[]).length, 5);
+  const [lone] = await withAgentMessageReactions([{
+    reactions: [{ emoji: "👀", count: 1, reactorIds: ["not-a-raft-id"], reactorNames: ["Stranger"] }] as typeof reactions,
+  }]);
+  assert.deepEqual(lone.reactions[0]!.reactorNames, ["+external:Stranger"]);
+  assert.deepEqual(lone.reactions[0]!.reactors, [{ name: "+external:Stranger", kind: "external", external_sender: { source: "external", display_name: "Stranger" } }]);
+
+  // Line breaks, control and format characters never reach an agent; the name is cut at 80 code points.
+  const author = row.externalAuthor!;
+  const untidy = toAgentVisibleExternalMessage({
+    senderType: "external_projection",
+    externalAuthor: { ...author, displayName: `${handle}\r\nsecond line\u0000 \u202eend\u200b ${"x".repeat(200)}` },
+  }, "snake") as { sender_name: string; external_sender: { source: string; display_name: string } };
+  assert.equal(untidy.external_sender.source, "slack");
+  assert.equal(Array.from(untidy.external_sender.display_name).length, 80);
+  assert.ok(untidy.external_sender.display_name.startsWith(`${handle} second line end x`));
+  assert.equal(/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(untidy.sender_name), false);
+  assert.equal(untidy.sender_name, `+slack:${untidy.external_sender.display_name}`);
+  // Any provider that is not a known source reads as `external`: the set is closed.
+  const other = toAgentVisibleExternalMessage({ senderType: "external_projection", externalAuthor: { ...author, provider: "some-bridge" } }, "camel") as Record<string, unknown>;
+  assert.equal(other.senderName, `+external:${handle}`);
+  assert.equal(other.senderHandle, `+external:${handle}`);
+  assert.deepEqual(other.external_sender, { source: "external", display_name: handle });
+});
+
+test("canonical writer rejects stale, unsupported, and mismatched authority with zero canonical residue", async () => {
   const surface = await seedExternalProjectionSurface();
   const input = canonicalInput(surface);
 
@@ -213,6 +316,54 @@ test("canonical writer rejects stale, non-human, and mismatched authority with z
     (await surface.db.select().from(messages).where(eq(messages.senderType, "external_projection"))).length,
     0,
   );
+  assert.equal((await surface.db.select().from(externalMessageAuthorFacts)).length, 0);
+});
+
+test("Slack bot authors retain their external identity without acquiring Raft authority", async () => {
+  const surface = await seedExternalProjectionSurface();
+  await surface.db.update(externalActorProjections).set({ actorKind: "bot", externalActorId: "B_ALERT", displayName: "Alert Bot" })
+    .where(eq(externalActorProjections.id, surface.actor.id));
+  const input = { ...canonicalInput(surface), externalActorId: "B_ALERT" };
+  const beforeMembers = (await surface.db.select().from(serverMembers)).length;
+  const beforeAgents = (await surface.db.select().from(agents)).length;
+  const created = await createCanonicalExternalMessage(input);
+  assert.equal(created.kind, "created");
+  assert.equal(created.message.senderType, "external_projection");
+  assert.equal(created.author.actorKind, "bot");
+  assert.equal(created.author.displayName, "Alert Bot");
+  const [projected] = await listMessagesByIds([created.message.id]);
+  assert.ok(projected);
+  assert.equal(projected?.externalAuthor?.actorKind, "bot");
+  const delivered: any[] = [];
+  await deliverMessagesToAgents({ deliverMessage: async (_id: string, payload: unknown) => {
+    delivered.push(payload);
+    return { status: "queued" };
+  } } as any, [projected], "ignored");
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].sender_type, "third_party_app");
+  assert.equal(delivered[0].external_message.actor_kind, "bot");
+  assert.equal(delivered[0].mentioned, false);
+  assert.equal("task_status" in delivered[0], false);
+  assert.equal((await createCanonicalExternalMessage(input)).message.id, created.message.id);
+  assert.equal((await surface.db.select().from(serverMembers)).length, beforeMembers);
+  assert.equal((await surface.db.select().from(agents)).length, beforeAgents);
+  assert.equal((await surface.db.select().from(messageMentions)).length, 0);
+  assert.equal(await convertMessageToTask(created.message.id, "user", surface.owner.id, surface.channel.id),
+    "external projection messages cannot be claimed as tasks");
+  await surface.db.update(externalActorProjections).set({ state: "tombstoned" })
+    .where(eq(externalActorProjections.id, surface.actor.id));
+  await assert.rejects(createCanonicalExternalMessage({ ...input, externalMessageId: "new-message" }), /actor authority is not current/);
+});
+
+test("bot support does not enable other providers or stale Slack identities", async () => {
+  const surface = await seedExternalProjectionSurface();
+  await surface.db.update(externalActorProjections).set({ actorKind: "bot" })
+    .where(eq(externalActorProjections.id, surface.actor.id));
+  const input = canonicalInput(surface);
+  await assert.rejects(createCanonicalExternalMessage({ ...input, actorProjectionRevision: input.actorProjectionRevision + 1 }), /actor authority is not current/);
+  await surface.db.update(externalActorProjections).set({ provider: "other" })
+    .where(eq(externalActorProjections.id, surface.actor.id));
+  await assert.rejects(createCanonicalExternalMessage({ ...input, provider: "other" }), /actor authority is not current/);
   assert.equal((await surface.db.select().from(externalMessageAuthorFacts)).length, 0);
 });
 
@@ -290,6 +441,7 @@ test("Human search, saved, and thread projections preserve immutable external at
     userId: surface.owner.id,
     channelId: surface.channel.id,
     query: "hello",
+    historyCutoff: undefined,
   });
   const searchResult = search.results.find((result) => result.id === root.message.id);
   assert.equal(searchResult?.senderType, "external_projection");
@@ -307,20 +459,12 @@ test("Human search, saved, and thread projections preserve immutable external at
   assert.equal(latestReply?.senderType, "external_projection");
   assert.equal(latestReply?.senderName, "Alice External");
   assert.equal(latestReply?.senderAvatarUrl, surface.avatar.publicUrl);
-  const [followedThread] = await getFollowedThreads(surface.server.id, surface.owner.id);
+  // Saving root also followed the thread rooted at it (thread contract D): pick the reply's thread.
+  const followedThread = (await getFollowedThreads(surface.server.id, surface.owner.id))
+    .find((candidate) => candidate.threadChannelId === thread.id);
   assert.equal(followedThread?.latestActivitySenderType, "external_projection");
   assert.equal(followedThread?.latestActivitySenderName, "Alice External");
   assert.ok(followedThread);
-  const activityRow = normalizeRowForTest({
-    kind: "thread",
-    firstMentionMessageId: null,
-    ...followedThread,
-  }, new Map());
-  assert.equal(activityRow.type, "thread");
-  if (activityRow.type === "thread") {
-    assert.equal(activityRow.latestActivitySenderKind, "external_projection");
-    assert.equal(activityRow.latestActivitySenderName, "Alice External");
-  }
 
   await surface.db.update(externalActorProjections)
     .set({ displayName: "Mutated Current Actor" })
@@ -334,6 +478,7 @@ test("Human search, saved, and thread projections preserve immutable external at
     userId: surface.owner.id,
     channelId: surface.channel.id,
     query: "hello",
+    historyCutoff: undefined,
   });
   const revokedSearchResult = revokedSearch.results.find((result) => result.id === root.message.id);
   assert.equal(revokedSearchResult?.senderName, "Alice External");
@@ -375,6 +520,7 @@ test("external message reads fail closed when immutable author facts are missing
       userId: surface.owner.id,
       channelId: surface.channel.id,
       query: "hello",
+      historyCutoff: undefined,
     }),
     /search row is missing immutable author fact/i,
   );
@@ -447,4 +593,33 @@ test("external mention authority fails closed on stale time and Raft-handle coll
     eq(externalAddressabilityProjections.bindingId, context.bindingId),
   ));
   assert.equal(addressabilityRows.length, 1, "read-only resolution must not mutate durable addressability authority");
+  await surface.db.update(externalActorProjections).set({ actorKind: "unknown" }).where(eq(externalActorProjections.id, surface.actor.id));
+  assert.deepEqual(await resolveExternalMentionFromDurableAuthority({ rawHandle: "@alice", explicitProjectionId: surface.actor.id,
+    raftPrincipalCollision: false, context, now: new Date("2026-07-31T01:00:00.000Z") }),
+    { kind: "not_resolved", reason: "actor_not_m0_addressable" });
+});
+
+test("bounded Slack profile fallback never grants identity or revives an inactive actor", async () => {
+  const surface = await seedExternalProjectionSurface();
+  await surface.db.update(externalActorProjections).set({ actorKind: "unknown", displayName: "U-ALICE" })
+    .where(eq(externalActorProjections.id, surface.actor.id));
+  const input = canonicalInput(surface);
+  await assert.rejects(createCanonicalExternalMessage(input), /actor authority is not current/);
+  const fallback = { ...input };
+  const timing = { receivedAt: input.createdAt, now: new Date(input.createdAt.getTime() + 11 * 60_000) };
+  const insert = (value: typeof input) => surface.db.transaction(executor => insertSlackProvisionalProfileMessage({ ...value, executor }, timing));
+  await assert.rejects(surface.db.transaction(executor => insertSlackProvisionalProfileMessage({ ...input, executor },
+    { ...timing, now: new Date(input.createdAt.getTime() + 9 * 60_000) })), /wait has not elapsed/);
+  await assert.rejects(insert({ ...fallback, workspaceId: "wrong-workspace" }), /actor authority is not current/);
+  await assert.rejects(insert({ ...fallback, actorProjectionRevision: input.actorProjectionRevision + 1 }), /actor authority is not current/);
+  await surface.db.update(externalActorProjections).set({ deactivated: true }).where(eq(externalActorProjections.id, surface.actor.id));
+  await assert.rejects(insert(fallback), /actor authority is not current/);
+  await surface.db.update(externalActorProjections).set({ deactivated: false, provider: "other" }).where(eq(externalActorProjections.id, surface.actor.id));
+  await assert.rejects(insert({ ...fallback, provider: "other" }), /wait has not elapsed/);
+  await surface.db.update(externalActorProjections).set({ provider: "slack" }).where(eq(externalActorProjections.id, surface.actor.id));
+  const result = await insert(fallback);
+  assert.equal(result.kind, "created"); assert.equal(result.author.actorKind, "unknown");
+  assert.equal(result.author.displayName, "U-ALICE");
+  assert.equal(isSlackBridgedExternalMessage({ ...result.message, externalAuthor: result.author }), false, "unknown authors remain inert in agent reads");
+  assert.equal((await surface.db.select().from(messages)).length, 1);
 });

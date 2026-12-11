@@ -7,6 +7,7 @@ import { asMessageId } from "@botiverse/raft-shared/src/agentCliSurface";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
+import { rateLimitedResponseError } from "../../core/apiFailure";
 import { cliError } from "../../core/errors";
 import { writeText, adoptCliReplyText } from "../../core/renderer";
 
@@ -50,7 +51,7 @@ export const messageReactCommand = defineCommand(
       try {
         emoji = normalizeReactionEmoji(opts.emoji);
       } catch (err) {
-        throw cliError("INVALID_REACTION", err instanceof Error ? err.message : "Invalid reaction emoji", { cause: err });
+        throw cliError(undefined, err instanceof Error ? err.message : "Invalid reaction emoji", { cause: err });
       }
 
       const agentContext = ctx.loadAgentContext();
@@ -61,7 +62,9 @@ export const messageReactCommand = defineCommand(
         ? await agentApi.messages.removeReaction({ msgId: messageId }, { emoji })
         : await agentApi.messages.addReaction({ msgId: messageId }, { emoji });
       if (!res.ok) {
-        const code = res.status >= 500 ? "SERVER_5XX" : "REACT_FAILED";
+        const rateLimited = rateLimitedResponseError(res);
+        if (rateLimited) throw rateLimited;
+        const code = res.status >= 500 ? "SERVER_5XX" : undefined;
         throw cliError(code, res.error ?? `HTTP ${res.status}`);
       }
 

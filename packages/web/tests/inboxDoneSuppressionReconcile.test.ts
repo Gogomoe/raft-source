@@ -32,13 +32,8 @@ class MemoryStorage {
 Object.defineProperty(globalThis, "localStorage", { value: new MemoryStorage(), configurable: true });
 Object.defineProperty(globalThis, "sessionStorage", { value: new MemoryStorage(), configurable: true });
 
-const { useInboxStore, getInboxItemKey } = await import("../src/store/inboxStore");
+const { useInboxStore, getInboxItemKey, INBOX_LOCAL_MUTATION_HOLD_MS } = await import("../src/store/inboxStore");
 const { triggerServerReset } = await import("../src/store/serverResetRegistry");
-const {
-  captureActivityShadowGeneration,
-  getActivityShadowVersion,
-  publishActivityShadowVersion,
-} = await import("../src/store/activityShadowBridge");
 const { useServerStore } = await import("../src/store/serverStore");
 const { default: api } = await import("../src/api/client");
 
@@ -197,13 +192,10 @@ test("#5690 T1: activity newer than the click-time marker stays visible during A
 
   try {
     resetInbox([atS1]);
-    const shadowGeneration = captureActivityShadowGeneration();
-    assert.equal(publishActivityShadowVersion(shadowGeneration, "77"), true);
     void useInboxStore.getState().markDone(atS1);
     await flushPromises();
 
     // Optimistic removal happened, but S2 is newer than the suppressed marker.
-    assert.equal(getActivityShadowVersion(), null, "click-time Done must invalidate the old Core snapshot");
     await useInboxStore.getState().refreshInbox();
     await flushPromises();
     assert.deepEqual(visibleKeys(), [key], "S2 must be visible while the Done is still pending");
@@ -384,7 +376,7 @@ test("#5690 T7 (boundary): if the authoritative refresh itself still serves the 
     persisted.resolve({ data: { ok: true } });
     await flushPromises();
 
-    Date.now = () => realNow() + 60_000;
+    Date.now = () => realNow() + INBOX_LOCAL_MUTATION_HOLD_MS + 1;
     await useInboxStore.getState().refreshInbox();
     await flushPromises();
 
@@ -514,34 +506,6 @@ test("#5690 T11: an ordinary clearThreadUnread still notifies and drives the can
   } finally { restoreApi(); resetInbox(); }
 });
 
-test("a confirmed Done invalidates the pre-mutation Activity Core snapshot", async () => {
-  const item = makeThreadItem({
-    threadChannelId: "thread-shadow-done",
-    isFollowing: false,
-  });
-  api.post = (async () => ({ data: { ok: true } })) as typeof api.post;
-  serveItems([]);
-
-  try {
-    resetInbox([item]);
-    const generation = captureActivityShadowGeneration();
-    assert.equal(publishActivityShadowVersion(generation, "77"), true);
-    assert.equal(getActivityShadowVersion(), "77");
-
-    await useInboxStore.getState().markDone(item);
-
-    assert.equal(
-      getActivityShadowVersion(),
-      null,
-      "the Core snapshot accepted before Done must not remain eligible after the mutation commits",
-    );
-    assert.deepEqual(visibleKeys(), []);
-  } finally {
-    restoreApi();
-    resetInbox();
-  }
-});
-
 test("#5690 T12: a superseded server's Done ack performs NO side effect against the new server", async () => {
   // Counting only inbox GETs is not sufficient: the generation fence sat AFTER
   // clearThreadUnread, so a late ack still cleared unread and POSTed /read-all
@@ -615,21 +579,20 @@ test("#5690 T12: a superseded server's Done ack performs NO side effect against 
 });
 
 for (const outcome of ["success", "failure"] as const) {
-  test(`filtered All count preserves pending Done through background refresh and reconciles ${outcome}`, async () => {
+  test(`filtered All count keeps a pending Done through a background refresh (${outcome})`, async () => {
     const item = makeChannelItem({ unreadCount: 1 });
     const donePost = deferred<{ data: object }>();
     let refreshFails = false;
-    let serverTotal = 100;
     api.post = (() => donePost.promise) as typeof api.post;
-    api.get = (async (url: string, config?: { params?: { limit?: number } }) => {
+    api.get = (async (url: string) => {
       if (url !== "/channels/inbox") return { data: [] };
       if (refreshFails) throw new Error("refresh unavailable");
       return { data: {
-        items: config?.params?.limit === 1 ? [] : [{ ...item, readState: {
+        items: [{ ...item, readState: {
           kind: "present", readStateVersion: 1, maxReadSeq: "0",
           latestActivity: { messageId: "message-1", seq: S1 },
         } }],
-        hasMore: false, totalCount: config?.params?.limit === 1 ? serverTotal : 1,
+        hasMore: false, totalCount: 1,
         totalUnreadCount: 1,
       } };
     }) as typeof api.get;
@@ -647,46 +610,12 @@ for (const outcome of ["success", "failure"] as const) {
       } else {
         donePost.reject(new Error("Done rejected"));
       }
-      await done;
-      assert.equal(useInboxStore.getState().allCount, outcome === "success" ? 99 : 100);
-      refreshFails = false;
-      serverTotal = 102;
-      await useInboxStore.getState().refreshInbox();
-      assert.equal(useInboxStore.getState().allCount, 102, "after settlement a fresh total is authoritative again");
+      await done.catch(() => {});
+      // #triage:#618: a filtered view no longer reads the unfiltered total (no one-row `filter=all` GET; nothing
+      // shows `allCount`), so its reconcile after the Done settles comes from the next All answer, not checked here.
     } finally { restoreApi(); resetInbox(); }
   });
 }
 
-for (const recovery of ["newer activity", "expiry"] as const) {
-  test(`All count recovers on the first response that retires Done via ${recovery}`, async () => {
-    const item = makeChannelItem({ unreadCount: 1 });
-    const donePost = deferred<{ data: object }>();
-    const realNow = Date.now;
-    let now = realNow();
-    Date.now = () => now;
-    api.post = (() => donePost.promise) as typeof api.post;
-    api.get = (async (url: string, config?: { params?: { limit?: number } }) => {
-      if (url !== "/channels/inbox") return { data: [] };
-      return { data: {
-        items: config?.params?.limit === 1 ? [] : [{ ...item, readState: {
-          kind: "present", readStateVersion: 1, maxReadSeq: "0",
-          latestActivity: { messageId: "message-new", seq: recovery === "newer activity" ? S2 : S1 },
-        } }],
-        hasMore: false, totalCount: config?.params?.limit === 1 ? 100 : 1,
-        totalUnreadCount: 1,
-      } };
-    }) as typeof api.get;
-    try {
-      resetInbox([item]);
-      useInboxStore.setState({ filter: "unread", allCount: 100 });
-      const done = useInboxStore.getState().markDone(item);
-      assert.equal(useInboxStore.getState().allCount, 99);
-      if (recovery === "expiry") now += 60_000;
-      await useInboxStore.getState().refreshInbox({ background: true });
-      assert.equal(useInboxStore.getState().items.length, 1);
-      assert.equal(useInboxStore.getState().allCount, 100, "restored row and total must agree in this response");
-      donePost.resolve({ data: {} });
-      await done;
-    } finally { Date.now = realNow; restoreApi(); resetInbox(); }
-  });
-}
+// #triage:#618: "All count recovers on the first response that retires Done" read the total from a filtered
+// view's one-row `filter=all` GET, which is gone (nothing shows `allCount`); an All answer sets it (above).

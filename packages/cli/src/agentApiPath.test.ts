@@ -5,6 +5,7 @@ import {
   buildAgentApiRoutePath,
   buildContractAgentPathForRoute,
   createAgentApiClient,
+  createAgentApiContractSurfaceClient,
   createAgentApiSurfaceClient,
   requestContractAgentRoute,
 } from "./agentApiPath";
@@ -177,7 +178,8 @@ test("contract agent-api surface client exposes task list/create/unclaim/amend/h
   assert.equal(list.ok, true);
   assert.deepEqual(list.data?.tasks, []);
   assert.equal(created.ok, true);
-  assert.equal(created.data?.tasks[0]?.taskNumber, 9);
+  assert.ok(created.data && "tasks" in created.data);
+  assert.equal((created.data.tasks as Array<{ taskNumber: number }>)[0]?.taskNumber, 9);
   assert.equal(unclaimed.ok, true);
   assert.ok(amended.data && "task" in amended.data);
   assert.equal((amended.data.task as { revision: number }).revision, 2);
@@ -254,7 +256,7 @@ test("contract agent API client exposes channel and reaction methods", async () 
     {
       method: "POST",
       path: "/internal/agent/agent-1/channels/chan-1/leave",
-      body: undefined,
+      body: {},
     },
     {
       method: "POST",
@@ -414,7 +416,7 @@ test("contract agent-api surface client exposes remaining command methods over i
     { method: "POST", path: "/internal/agent-api/messages/msg-1/reactions", body: { emoji: "👀" } },
     { method: "DELETE", path: "/internal/agent-api/messages/msg-1/reactions", body: { emoji: "👀" } },
     { method: "POST", path: "/internal/agent-api/channels/chan%2Fwith%20spaces/join", body: undefined },
-    { method: "POST", path: "/internal/agent-api/channels/chan-1/leave", body: undefined },
+    { method: "POST", path: "/internal/agent-api/channels/chan-1/leave", body: {} },
     { method: "POST", path: "/internal/agent-api/channels/chan-1/mute", body: {} },
     { method: "POST", path: "/internal/agent-api/channels/chan-1/unmute", body: undefined },
     { method: "POST", path: "/internal/agent-api/channels/archive", body: { target: "#engineering" } },
@@ -953,4 +955,25 @@ test("requestContractAgentRoute preserves a typed known-response proxy failure",
       return true;
     },
   );
+});
+
+test("contract surface client rethrows a CliError the HTTP client threw (a Worker scope refusal), not a transport failure", async () => {
+  const { artifactsRead } = await import("@botiverse/raft-shared/src/agentCliSurface");
+  const refusal = new CliError({ message: "A Worker can't read that artifact.\nNext: raft worker report --kind needs_parent \"...\"" });
+  const api = createAgentApiContractSurfaceClient({
+    request: async () => { throw refusal; },
+  });
+  await assert.rejects(artifactsRead(api, { artifact: "a1b2c3d4" }), (error) => error === refusal);
+});
+
+test("contract surface client keeps a network error as the operation's retryable transport failure", async () => {
+  const { artifactsRead } = await import("@botiverse/raft-shared/src/agentCliSurface");
+  const api = createAgentApiContractSurfaceClient({
+    request: async () => { throw new TypeError("fetch failed"); },
+  });
+  const outcome = await artifactsRead(api, { artifact: "a1b2c3d4" });
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.error.code, "TRANSPORT_ERROR");
+  assert.equal(outcome.error.retryable, true);
 });

@@ -1,0 +1,48 @@
+{
+  "name": "@botiverse/raft-perf",
+  "version": "0.34.0",
+  "license": "LicenseRef-Raft-License",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "raft-perf": "./bin/raft-perf.mjs"
+  },
+  "description": "Web performance tools for agents: paired on/off page measurement with a JSON verdict, and first-screen snapshots/diffs of deployed builds (docs/frontend/perf-measure.md).",
+  "scripts": {
+    "measure": "node --import @oxc-node/core/register src/measure.ts",
+    "load": "node --import @oxc-node/core/register src/load.ts",
+    "advise": "node --import @oxc-node/core/register src/advise.ts",
+    "graph": "node --import @oxc-node/core/register src/graph.ts",
+    "desktop": "node --import @oxc-node/core/register src/desktop.ts",
+    "desktop-update": "node --import @oxc-node/core/register src/desktopUpdate.ts",
+    "deploy-record": "node --import @oxc-node/core/register src/deployRecord.ts",
+    "snapshot": "node --import @oxc-node/core/register src/snapshot.ts",
+    "diff": "node --import @oxc-node/core/register src/diff.ts",
+    "interact": "node --import @oxc-node/core/register src/interact.ts",
+    "paginate": "node --import @oxc-node/core/register src/paginate.ts",
+    "input": "node --import @oxc-node/core/register src/input.ts",
+    "resize": "node --import @oxc-node/core/register src/resize.ts",
+    "soak": "node --import @oxc-node/core/register src/soak.ts",
+    "ab": "node --import @oxc-node/core/register src/ab.ts",
+    "startup": "node --import @oxc-node/core/register src/startup.ts",
+    "diagnose": "node --import @oxc-node/core/register src/diagnose.ts",
+    "diagnose-backfill": "node --import @oxc-node/core/register src/diagnoseBackfill.ts",
+    "check": "node --import @oxc-node/core/register src/check.ts",
+    "claim": "node --import @oxc-node/core/register src/claim.ts",
+    "bench-check": "node --import @oxc-node/core/register src/benchCheck.ts",
+    "suite": "node --import @oxc-node/core/register src/suite.ts",
+    "test": "vitest run",
+    "typecheck": "tsrs --noEmit",
+    "typecheck:tsc": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@oxc-node/core": "^1.0.3",
+    "@types/node": "^25.5.0",
+    "playwright": "^1.65.1",
+    "typescript": "6.0.3",
+    "vitest": "^5.1.1"
+  },
+  "dependencies": {
+    "web-vitals": "6.2.3"
+  }
+}

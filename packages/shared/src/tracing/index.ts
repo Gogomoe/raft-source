@@ -1,3 +1,14 @@
+import { sanitizeVoiceDictationTraceAttrs } from "./contentSafety";
+export {
+  ContentSafetyTraceSink,
+  isDroppedTraceContentSafetyKey,
+  sanitizeTraceContentSafetyAttrs,
+  sanitizeVoiceDictationTraceAttrs,
+  TRACE_CONTENT_SAFETY_DROP_FIELD_KEYS,
+  TRACE_CONTENT_SAFETY_DROP_KEYS,
+  TRACE_VOICE_DICTATION_DROP_FIELD_KEYS,
+} from "./contentSafety";
+
 export type TraceSurface = "server" | "daemon" | "web" | "computer";
 export type TraceSpanKind = "server" | "client" | "internal" | "producer" | "consumer";
 // `unset` is the OpenTelemetry-compatible neutral status used by browser
@@ -309,6 +320,7 @@ export const TRACE_SCOPE_ATTR_REGISTRY = {
   daemon_version_present: { key: "daemon_version_present", category: "resource", valueKind: "presence", highCardinality: false },
   computer_version: { key: "computer_version", category: "resource", valueKind: "version", highCardinality: false },
   computer_version_present: { key: "computer_version_present", category: "resource", valueKind: "presence", highCardinality: false },
+  computer_build_sha: { key: "computer_build_sha", category: "resource", valueKind: "version", highCardinality: true },
   deployment_environment: { key: "deployment_environment", category: "resource", valueKind: "closed_enum", highCardinality: false },
   service_revision: { key: "service_revision", category: "resource", valueKind: "version", highCardinality: true },
   request_id: { key: "request_id", category: "request", valueKind: "identity", highCardinality: true },
@@ -335,6 +347,7 @@ export type TraceScopeAttrKey = keyof typeof TRACE_SCOPE_ATTR_REGISTRY;
 export interface ResourceTraceScope {
   daemonVersion?: string | null;
   computerVersion?: string | null;
+  computerBuildSha?: string | null;
   deploymentEnvironment?: "production" | "staging" | "development" | "test" | string | null;
   serviceRevision?: string | null;
 }
@@ -373,6 +386,7 @@ export function projectTraceScopeAttrs(scope: TraceScope): TraceAttributes {
   addPresenceAttr(attrs, "daemon_version_present", scope.resource?.daemonVersion);
   addOptionalStringAttr(attrs, "computer_version", scope.resource?.computerVersion);
   addPresenceAttr(attrs, "computer_version_present", scope.resource?.computerVersion);
+  addOptionalStringAttr(attrs, "computer_build_sha", scope.resource?.computerBuildSha);
   addOptionalStringAttr(attrs, "deployment_environment", scope.resource?.deploymentEnvironment);
   addOptionalStringAttr(attrs, "service_revision", scope.resource?.serviceRevision);
 
@@ -606,12 +620,13 @@ export class BasicTracer implements Tracer {
       traceIdGenerator: this.traceIdGenerator,
       spanIdGenerator: this.spanIdGenerator,
     });
+    const sanitizedAttrs = sanitizeVoiceDictationTraceAttrs(options.attrs);
     return new RecordingActiveSpan({
       context,
       name,
       surface: options.surface,
       kind: options.kind ?? "internal",
-      attrs: options.attrs,
+      attrs: sanitizedAttrs,
       startTimeMs,
       clock: this.clock,
       sink: this.sink,
@@ -619,12 +634,13 @@ export class BasicTracer implements Tracer {
   }
 
   emitEvent(name: string, options: EmitEventOptions): void {
+    const sanitizedAttrs = sanitizeVoiceDictationTraceAttrs(options.attrs);
     this.sink.recordLogEvent?.({
       name,
       timeMs: options.timeMs ?? this.clock(),
       surface: options.surface,
       context: options.parent ?? null,
-      ...(options.attrs ? { attrs: options.attrs } : {}),
+      ...(sanitizedAttrs ? { attrs: sanitizedAttrs } : {}),
     });
   }
 }
@@ -672,10 +688,11 @@ class RecordingActiveSpan implements ActiveSpan {
 
   addEvent(name: string, attrs?: TraceAttributes): void {
     if (this.ended) return;
+    const sanitizedAttrs = sanitizeVoiceDictationTraceAttrs(attrs);
     const event: TraceEvent = {
       name,
       timeMs: this.clock(),
-      ...(attrs ? { attrs } : {}),
+      ...(sanitizedAttrs ? { attrs: sanitizedAttrs } : {}),
     };
     const eventIndex = this.events.length;
     this.events.push(event);
@@ -697,7 +714,7 @@ class RecordingActiveSpan implements ActiveSpan {
     if (this.ended) return;
     this.ended = true;
     const endTimeMs = this.clock();
-    const attrs = mergeAttrs(this.attrs, options.attrs);
+    const attrs = mergeAttrs(this.attrs, sanitizeVoiceDictationTraceAttrs(options.attrs));
     const completed: CompletedTraceSpan = {
       context: this.context,
       name: this.name,

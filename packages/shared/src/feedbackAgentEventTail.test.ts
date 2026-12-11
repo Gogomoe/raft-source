@@ -291,6 +291,8 @@ test("failure objects build and parse; corpus unavailable is a collection failur
 
 test("T15 ledger classifier: new kind recognised; an unknown kind keeps its raw string", () => {
   assert.equal(classifyFeedbackReportLedgerEntry({ feedback_attachment_kind: "agent_event_tail", request_id: REQUEST }).attachment, "agent_event_tail");
+  // #132: the Computer diagnostics zip is a known kind, not `unknown`.
+  assert.equal(classifyFeedbackReportLedgerEntry({ feedback_attachment_kind: "computer_diagnostics_bundle", request_id: REQUEST }).attachment, "computer_diagnostics_bundle");
   const unknown = classifyFeedbackReportLedgerEntry({ feedback_attachment_kind: "future_kind" });
   assert.equal(unknown.attachment, "unknown");
   assert.equal(unknown.rawKind, "future_kind");
@@ -318,5 +320,39 @@ test("A.3 three-way identity: report serverId, ledger server_id and machine_id a
     if (read.state !== "identity_mismatch") continue;
     assert.equal(read.reason, "object_key", name);
     assert.equal(read.downloadAllowed, false, name);
+  }
+});
+
+test("runtime_input_source accepts fresh_unread_summary, fresh_open_tasks, and constructed_* sources (#proj-runtime:#80)", () => {
+  const sources = [
+    "fresh_unread_summary",
+    "fresh_open_tasks",
+    "fresh_unread_summary_with_memory",
+    "constructed_cold_start",
+    "constructed_fresh_unread_summary",
+    "constructed_fresh_open_tasks",
+    "constructed_wake_inbox_update",
+  ];
+  for (const source of sources) {
+    const built = build([
+      {
+        type: "span",
+        schema_version: 1,
+        name: "daemon.runtime.turn",
+        surface: "daemon",
+        start_time: at(1),
+        duration_ms: 100,
+        status: "ok",
+        attrs: {
+          agentId: AGENT,
+          reason: "spawn",
+          runtime_input_source: source,
+        },
+      },
+    ]);
+    assert.equal(built.ok, true, source);
+    if (!built.ok) continue;
+    const parsed = asOk(parseFeedbackAgentEventTailJson(built.json));
+    assert.equal(parsed.events[0]?.attrs.runtime_input_source, source);
   }
 });

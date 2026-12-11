@@ -11,10 +11,12 @@ import {
   GrokDriver,
   grokLaunchAllowsPermissionAutoApproval,
   grokModelSetFromInitializeResult,
+  prepareGrokLaunch,
   probeGrok,
   resolveGrokCommand,
   resolveGrokHomeFromEnv,
   resolveGrokSpawn,
+  resolveGrokSpawnAsync,
 } from "./grok";
 import type { ParsedEvent, SpawnContext } from "./types";
 import { createChildProcessEventProbe, type EventProbe } from "../testing/drydock";
@@ -534,6 +536,53 @@ test("grok ACP handshake starts a session, selects the model, and deduplicates c
   });
 });
 
+test("grok on its default model with an effort selects that default model so the effort reaches Grok", async () => {
+  // The effort only travels with session/set_model. Before, an agent on Grok's
+  // default model never sent set_model, so its chosen effort was dropped.
+  await withScriptedGrok("fresh", async ({ waitForEvent, logPath }) => {
+    await waitForEvent((event) => event.kind === "turn_end", "grok default-model turn_end");
+    const messages = readMessages(logPath);
+    assert.deepEqual(messages.map((message) => message.method), [
+      "initialize",
+      "session/new",
+      "session/set_model",
+      "session/prompt",
+    ]);
+    assert.equal(messages[1].params._meta.modelId, undefined, "the session still starts on Grok's default");
+    assert.deepEqual(messages[2].params, {
+      sessionId: "fresh-session-1",
+      modelId: "grok-4.5",
+      _meta: { reasoningEffort: "medium" },
+    });
+  }, { model: "default", reasoningEffort: "medium" });
+});
+
+test("the launch plan carries the effort on Grok's default model too (the OAR host applies it on its own)", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "slock-grok-plan-"));
+  try {
+    const { binDir } = installScriptedGrok(root);
+    const env = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}` };
+    const onDefault = await prepareGrokLaunch(makeSpawnContext(root, { model: "default", reasoningEffort: "high" }), { env });
+    assert.equal(onDefault.model, undefined, "still Grok's default model");
+    assert.equal(onDefault.reasoningEffort, "high");
+    const none = await prepareGrokLaunch(makeSpawnContext(root, { model: "default", reasoningEffort: null }), { env });
+    assert.equal(none.reasoningEffort, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("grok on its default model without an effort sends no model selection", async () => {
+  await withScriptedGrok("fresh", async ({ waitForEvent, logPath }) => {
+    await waitForEvent((event) => event.kind === "turn_end", "grok default-model turn_end");
+    assert.deepEqual(readMessages(logPath).map((message) => message.method), [
+      "initialize",
+      "session/new",
+      "session/prompt",
+    ]);
+  }, { model: "default", reasoningEffort: null });
+});
+
 test("grok missing resume falls back to a fresh session with a visible recovery notice", async () => {
   await withScriptedGrok("resume_missing", async ({ events, waitForEvent, logPath }) => {
     await waitForEvent((event) => event.kind === "turn_end", "grok recovered turn_end");
@@ -1033,7 +1082,7 @@ test("task #1242: a Grok launch whose PATH lookup timed out reaches the start ca
     // The real start path wraps the resolver error; the classifier reads the cause.
     const wrapped = Object.assign(new Error(`Runtime session failed to start: runtime_error (${thrown.message})`), { code: "runtime_not_found", cause: thrown });
     const activity = startFailureActivity(classifySpawnFailure(wrapped), "grok-4");
-    assert.deepEqual(activity.spawnFailure, { reason: "runtime_not_found", lookupReason: "lookup_timed_out" });
+    assert.deepEqual(activity.spawnFailure, { reason: "runtime_not_found", lookupReason: "lookup_timed_out", message: `Runtime session failed to start: runtime_error (${thrown.message})` });
     assert.equal(activity.detail, thrown.message);
     assert.doesNotMatch(activity.detail, /Install/);
   } finally {
@@ -1282,4 +1331,73 @@ test("task #1277 (launch): a launch cancelled while the PATH lookup is running c
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+
+test("Windows npm grok.cmd uses unpacked grok.exe in probeGrok and legacy resolver (enabling rollback), and skips probing when grok.exe is missing (#proj-raft-computer:#152)", async () => {
+  const shim = "C:\\Users\\alice\\AppData\\Roaming\\npm\\grok.cmd";
+  const npmShimBody = '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@xai-official\\grok\\bin\\grok" %*\r\n';
+  const unpackedExe = "D:\\agent-grok-home\\bin\\grok.exe";
+
+  // 1) Unpacked grok.exe exists -> probeGrok detects it directly, and legacy resolveGrokSpawn / resolveGrokSpawnAsync launch grok.exe.
+  const executed: Array<{ cmd: string; args: readonly string[] | undefined }> = [];
+  const warmProbe = probeGrok({
+    platform: "win32",
+    env: { PATH: "C:\\Users\\alice\\AppData\\Roaming\\npm", GROK_HOME: "D:\\agent-grok-home" },
+    windowsEnvironmentReaderFn: () => null,
+    readFileSyncFn: () => npmShimBody,
+    existsSyncFn: (p) => p === shim || p === unpackedExe,
+    execFileSyncFn: ((cmd: string, args?: readonly string[]) => {
+      if (cmd === "powershell.exe") return `${shim}\r\n`;
+      executed.push({ cmd, args });
+      if (args?.includes("--version")) return "grok 1.0.92\n";
+      return "Usage: grok agent stdio\n";
+    }) as never,
+  });
+  assert.deepEqual(warmProbe, { available: true, version: "grok 1.0.92" });
+  assert.ok(executed.every((call) => call.cmd === unpackedExe), `expected direct unpacked exe, got ${JSON.stringify(executed)}`);
+
+  const syncLaunch = resolveGrokSpawn(["agent", "stdio"], {
+    platform: "win32",
+    env: { PATH: "C:\\Users\\alice\\AppData\\Roaming\\npm", GROK_HOME: "D:\\agent-grok-home" },
+    windowsEnvironmentReaderFn: () => null,
+    readFileSyncFn: () => npmShimBody,
+    existsSyncFn: (p) => p === shim || p === unpackedExe,
+    execFileSyncFn: ((cmd: string) => {
+      assert.equal(cmd, "powershell.exe");
+      return `${shim}\r\n`;
+    }) as never,
+  });
+  assert.deepEqual(syncLaunch, { command: unpackedExe, args: ["agent", "stdio"], shell: false });
+
+  const asyncLaunch = await resolveGrokSpawnAsync(["agent", "stdio"], {
+    platform: "win32",
+    env: { PATH: "C:\\Users\\alice\\AppData\\Roaming\\npm", GROK_HOME: "D:\\agent-grok-home" },
+    windowsEnvironmentReaderFn: () => null,
+    readFileSyncFn: () => npmShimBody,
+    existsSyncFn: (p) => p === shim || p === unpackedExe,
+    runProbeChildFn: viaProbeChild(((cmd: string) => {
+      assert.equal(cmd, "powershell.exe");
+      return `${shim}\r\n`;
+    }) as never),
+  });
+  assert.deepEqual(asyncLaunch, { command: unpackedExe, args: ["agent", "stdio"], shell: false });
+
+  // 2) Cold npm wrapper (grok.exe missing) -> probeGrok skips spawning the wrapper (no 176 MB unpack/kill loop) and reports unavailable.
+  let probeSpawned = false;
+  const coldProbe = probeGrok({
+    platform: "win32",
+    env: { PATH: "C:\\Users\\alice\\AppData\\Roaming\\npm", GROK_HOME: "D:\\empty-grok-home" },
+    windowsEnvironmentReaderFn: () => null,
+    readFileSyncFn: () => npmShimBody,
+    existsSyncFn: (p) => p === shim,
+    execFileSyncFn: ((cmd: string) => {
+      if (cmd === "powershell.exe") return `${shim}\r\n`;
+      probeSpawned = true;
+      return "";
+    }) as never,
+  });
+  assert.equal(probeSpawned, false, "must not spawn cold npm wrapper during inventory probe");
+  assert.equal(coldProbe.available, false);
+  assert.equal(coldProbe.unavailableReason, "probe_failed");
 });

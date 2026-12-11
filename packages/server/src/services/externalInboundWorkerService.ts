@@ -1,16 +1,30 @@
+import { updateMessageBody } from "./messageBodyWriter";
+import { slackFallbackWaitElapsed } from "./slackFallbackPolicy";
+import { ConfirmedHistoricalReceiptMissing, externalMessageReceiptScope, historicalProviderReceiptIsAbsent } from "./externalMessageReceiptScope";
+import { renderSlackEmojiShortcodes } from "./slackEmojiShortcodes";
+import { parseSlackEditTimestamp, slackEditTimestampIsNewer } from "./slackMessageEditTimestamp";
 import { createHash } from "node:crypto";
 
 import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
 
 import {
+  AGENT_EXTERNAL_SENDER_UNNAMED,
   clearClockInterval,
   currentDate,
   extractRaftMentionHandles,
+  isMessageCardMetadata,
+  normalizeAgentExternalSenderDisplayName,
+  normalizeExternalHandle,
   resolveRaftMentionHandle,
   setClockInterval,
 } from "@botiverse/raft-shared";
+import { logMessageChanged } from "./messageChangeLog";
+import { recordMessageReferences } from "./messageReferences";
 
-import type { Database, DatabaseExecutor } from "../db/index";
+import { withSlackIngressProtocol, readSlackIngressRollout } from "./slackVerifiedIngressRollout";
+import { SlackIngressRolloutUnavailable } from "./slackVerifiedIngressRolloutContracts";
+import { SlackNormalizedEnvelopeInvalid } from "./slackNormalizedPayloadError";
+import type { Database, DatabaseExecutor, DatabaseTransaction } from "../db/index";
 import {
   agents,
   channelAgents,
@@ -23,35 +37,51 @@ import {
   externalAppInstalls,
   externalInboundEvents,
   externalMessageLinks,
+  externalMessageAuthorFacts,
+  externalMentionFacts,
   jointChannels,
   jointChannelServers,
   messageMentions,
   messages,
+  slackVerifiedIngressEvents,
+  slackVerifiedIngressPartitions,
   users,
 } from "../db/schema";
 import {
   insertCanonicalExternalMessage,
+  insertSlackHistoricalAuthorMessage,
+  insertSlackProvisionalProfileMessage,
+  insertSlackFallbackAuthorMessage,
+  SLACK_PROFILE_WAIT_MS,
+  MAX_EXTERNAL_MESSAGE_BYTES,
+  MAX_SLACK_EXTERNAL_MESSAGE_BYTES,
   insertExternalMentionFact,
   resolveExternalMentionFromDurableAuthority,
+  lockSlackMentionAuthority,
 } from "./externalProjectionService";
 import { resolveExternalConversationTarget } from "./externalConversationTargetService";
 import { recordInboxFactsForPersistedMessages } from "./messageService";
+import { slackBotWakeIsLimited } from "./slackBotWakeLimit";
 import type { JointThreadProjection } from "./channelService";
 import {
   getActiveJointChannelProjectionsByLocalChannel,
   getActiveJointThreadProjectionsByCanonicalThread,
   isChannelAgent,
   isChannelHuman,
+  lockAndResolveMessageStorage,
   startReadPositionAtJoin,
 } from "./channelService";
+import { assertChannelWritableInTransaction, ChannelConversionInProgressError } from "./channelConversionFenceService";
 import {
   createInboundExternalAttachmentTransferWithExecutor,
 } from "./externalAttachmentTransferService";
 import { linkAttachmentsToMessageWithExecutor } from "./attachmentLinkingService";
 import { applyExternalReactionObservation } from "./externalReactionSyncService";
 import {
+  formatSlackOutsideName,
   normalizeSlackMentionHandle,
   renderSlackUsergroupMentions,
+  SLACK_OUTSIDE_UNKNOWN_NAME,
   type SlackUsergroupMention,
 } from "./slackMentionTokens";
 
@@ -60,6 +90,10 @@ const INBOUND_BLOCKED_RETRY_MS = 30_000;
 const INBOUND_PAYLOAD_SCHEMA_V1 = "external-inbound-normalized-event.v1" as const;
 const INBOUND_PAYLOAD_SCHEMA_V2 = "external-inbound-normalized-event.v2" as const;
 const INBOUND_PAYLOAD_SCHEMA_V3 = "external-inbound-normalized-event.v3" as const;
+// Old workers quarantine and erase unknown v4 payloads. Do not add a producer
+// until every old reader has exited and deployment/rollback is fenced.
+const INBOUND_PAYLOAD_SCHEMA_V4 = "external-inbound-normalized-event.v4" as const;
+const INBOUND_EDIT_PAYLOAD_SCHEMA = "external-inbound-normalized-edit.v1" as const;
 const INBOUND_REACTION_PAYLOAD_SCHEMA = "external-inbound-normalized-reaction.v1" as const;
 const ATTACHMENT_UNAVAILABLE_MARKER = "[One or more attachments unavailable]";
 
@@ -99,9 +133,12 @@ type ExternalInboundNormalizedMessageFields = {
   providerThreadId: string | null;
   content: string;
   createdAt: string;
+  fallbackAuthor?: "anonymous" | "unresolved";
+  sourceVerifiedEdit?: true;
 };
 
 export type ExternalInboundNormalizedMessage = ExternalInboundNormalizedMessageFields & (
+  | { schema: typeof INBOUND_EDIT_PAYLOAD_SCHEMA; providerFileIds: string[]; providerAgentMentions: SlackUsergroupMention[]; providerEditedTs: string }
   | { schema: typeof INBOUND_PAYLOAD_SCHEMA_V1 }
   | { schema: typeof INBOUND_PAYLOAD_SCHEMA_V2; providerFileIds: string[] }
   | {
@@ -109,15 +146,21 @@ export type ExternalInboundNormalizedMessage = ExternalInboundNormalizedMessageF
       providerFileIds: string[];
       providerAgentMentions: SlackUsergroupMention[];
     }
+  | {
+      schema: typeof INBOUND_PAYLOAD_SCHEMA_V4;
+      providerFileIds: string[];
+      providerAgentMentions: SlackUsergroupMention[];
+      botPresentation: { displayName: string | null; avatarArtifactId: string | null };
+    }
 );
 
 type ParsedExternalInboundNormalizedMessage = ExternalInboundNormalizedMessageFields & {
-  schema: typeof INBOUND_PAYLOAD_SCHEMA_V1
-    | typeof INBOUND_PAYLOAD_SCHEMA_V2
-    | typeof INBOUND_PAYLOAD_SCHEMA_V3;
   providerFileIds: string[];
   providerAgentMentions: SlackUsergroupMention[];
-};
+} & (
+  | { schema: typeof INBOUND_PAYLOAD_SCHEMA_V4; botPresentation: { displayName: string | null; avatarArtifactId: string | null }; providerEditedTs?: never }
+  | { schema: typeof INBOUND_PAYLOAD_SCHEMA_V1 | typeof INBOUND_PAYLOAD_SCHEMA_V2 | typeof INBOUND_PAYLOAD_SCHEMA_V3 | typeof INBOUND_EDIT_PAYLOAD_SCHEMA; providerEditedTs?: string; botPresentation?: never }
+);
 
 type ParsedExternalInboundNormalizedReaction = {
   schema: typeof INBOUND_REACTION_PAYLOAD_SCHEMA;
@@ -154,7 +197,7 @@ export interface ExternalInboundWorkerDependencies {
     aad: {
       purpose: "external-inbound-normalized-event";
       aadVersion: 1;
-      schemaVersion: 1 | 2 | 3;
+      schemaVersion: 1 | 2 | 3 | 4;
       provider: string;
       environment: "test" | "production";
       appRegistrationId: string;
@@ -177,7 +220,7 @@ export interface ExternalInboundWorkerDependencies {
     frozenAuthority: ExternalInboundRuntimeAuthority;
     requiredCapabilities?: readonly ("attachment_transfer" | "reaction_sync")[];
     signal?: AbortSignal;
-  }): Promise<ExternalInboundRuntimeAuthority | null>;
+  }): Promise<(ExternalInboundRuntimeAuthority & { operationAuthority?: ExternalInboundRuntimeAuthority }) | null>;
   resolveProviderMentionProfiles?(input: {
     eventId: string;
     frozenAuthority: ExternalInboundRuntimeAuthority;
@@ -194,6 +237,7 @@ export interface ExternalInboundWorkerDependencies {
     providerUsergroupIds: readonly string[];
     signal?: AbortSignal;
   }): Promise<readonly ExternalInboundProviderMentionHandle[] | null>;
+  onMessageEdited?(input: { eventId: string; messageId: string }): Promise<void> | void;
   onMessageCommitted?(input: { eventId: string; messageId: string }): Promise<void> | void;
   onMessageCommittedError?(error: unknown): void;
   onReactionCommitted?(input: { eventId: string; messageId: string }): Promise<void> | void;
@@ -242,13 +286,14 @@ function frozenAuthority(event: InboundEvent): ExternalInboundRuntimeAuthority {
 }
 
 function sameAuthority(left: ExternalInboundRuntimeAuthority, right: ExternalInboundRuntimeAuthority): boolean {
-  return (Object.keys(left) as (keyof ExternalInboundRuntimeAuthority)[])
+  return (Object.keys(right) as (keyof ExternalInboundRuntimeAuthority)[])
     .every((key) => left[key] === right[key]);
 }
 
-function appendAttachmentUnavailableMarker(content: string): string {
+function appendAttachmentUnavailableMarker(content: string, provider: string): string {
   const suffix = `\n\n${ATTACHMENT_UNAVAILABLE_MARKER}`;
-  const maximumContentBytes = 40_000 - Buffer.byteLength(suffix, "utf8");
+  const maximumContentBytes = (provider === "slack" ? MAX_SLACK_EXTERNAL_MESSAGE_BYTES : MAX_EXTERNAL_MESSAGE_BYTES)
+    - Buffer.byteLength(suffix, "utf8");
   let prefix = "";
   let prefixBytes = 0;
   for (const character of content) {
@@ -262,50 +307,137 @@ function appendAttachmentUnavailableMarker(content: string): string {
 
 const SLACK_NATIVE_USER_MENTION = /<@([A-Z0-9]{2,160})(?:\|[^>\r\n]{1,160})?>/gu;
 
-function escapeMarkdownLabel(value: string): string {
-  return value.replace(/[\\`*_{}\[\]()<>#+.!|~-]/gu, "\\$&");
+/**
+ * The Slack handle of a member picked in Slack, when it is one: a single word
+ * of letters, digits, `.`, `_`, `-`, and not the opaque member ID itself.
+ */
+function slackMentionHandle(
+  providerUserId: string,
+  actor: Pick<typeof externalActorProjections.$inferSelect, "handles">,
+): string | null {
+  const opaqueId = providerUserId.trim().toLocaleLowerCase("en-US");
+  return actor.handles.find((candidate) => (
+    /^[\p{L}\p{N}._-]{1,80}$/u.test(candidate)
+    && candidate.trim().toLocaleLowerCase("en-US") !== opaqueId
+  )) ?? null;
 }
 
+/**
+ * How a Slack member picked in Slack (`<@U…>`) is written into a Raft body:
+ * `+slack:<name>` (formatSlackOutsideName), never `@<name>`. A Slack member
+ * chooses their own handle and display name, and a Slack member is not a Raft
+ * account even when the names match, so the body must not read like a Raft
+ * mention. The name is the Slack handle (one word: `+slack:bob`), else the
+ * display name (quoted: `+slack:"Bob Smith"`), else `unknown`.
+ */
 function slackMentionLabel(
   providerUserId: string,
   actor: Pick<typeof externalActorProjections.$inferSelect, "displayName" | "handles">,
 ): string {
   const opaqueId = providerUserId.trim().toLocaleLowerCase("en-US");
-  const handle = actor.handles.find((candidate) => (
-    /^[\p{L}\p{N}._-]{1,80}$/u.test(candidate)
-    && candidate.trim().toLocaleLowerCase("en-US") !== opaqueId
-  ));
-  if (handle) return `@${handle}`;
-  const displayName = actor.displayName.trim().replace(/\s+/gu, " ").slice(0, 80);
-  return displayName && displayName.toLocaleLowerCase("en-US") !== opaqueId
-    ? `@${escapeMarkdownLabel(displayName)}`
-    : "@Slack user";
+  const displayName = actor.displayName.trim();
+  const name = [
+    slackMentionHandle(providerUserId, actor) ?? "",
+    displayName.toLocaleLowerCase("en-US") === opaqueId ? "" : displayName,
+  ].find((candidate) => normalizeAgentExternalSenderDisplayName(candidate) !== AGENT_EXTERNAL_SENDER_UNNAMED);
+  return formatSlackOutsideName(name ?? "");
+}
+
+const SLACK_RENDERED_MENTION_MAX_BYTES = 40_000;
+
+/**
+ * Where the bridge wrote the label of a Slack member picked in Slack into a
+ * body: JS string indices (UTF-16 code units) into that body, end exclusive.
+ * `label` is the exact text written there (slackMentionLabel's output).
+ */
+export type SlackPickedMemberSpan = {
+  providerUserId: string;
+  label: string;
+  start: number;
+  end: number;
+};
+
+/**
+ * Writes each `<@U…>` token as its member's label (`+slack:<name>`), or
+ * `+slack:unknown` when the member has none, and returns where each label
+ * from `labelsByProviderUserId` was written: the same pass writes the text
+ * and the spans, so they cannot differ. `+slack:unknown` gets no span.
+ */
+export function renderSlackInboundMentionLabelsWithSpans(
+  content: string,
+  labelsByProviderUserId: ReadonlyMap<string, string>,
+): { content: string; spans: SlackPickedMemberSpan[] } {
+  let rendered = "";
+  let cursor = 0;
+  const spans: SlackPickedMemberSpan[] = [];
+  for (const match of content.matchAll(SLACK_NATIVE_USER_MENTION)) {
+    rendered += content.slice(cursor, match.index);
+    const providerUserId = match[1]!;
+    const label = labelsByProviderUserId.get(providerUserId);
+    if (label === undefined) {
+      rendered += SLACK_OUTSIDE_UNKNOWN_NAME;
+    } else {
+      spans.push({ providerUserId, label, start: rendered.length, end: rendered.length + label.length });
+      rendered += label;
+    }
+    cursor = match.index + match[0].length;
+  }
+  rendered += content.slice(cursor);
+  if (Buffer.byteLength(rendered, "utf8") <= SLACK_RENDERED_MENTION_MAX_BYTES) return { content: rendered, spans };
+  // A pathological body can contain thousands of short mention tokens. Keep
+  // the accepted content bound without restoring opaque provider identifiers:
+  // `+slack:unknown` is longer than the shortest token, so it is written only
+  // while it fits, and any token after that is dropped. No member is named,
+  // so there are no spans.
+  let budget = SLACK_RENDERED_MENTION_MAX_BYTES
+    - Buffer.byteLength(content.replace(SLACK_NATIVE_USER_MENTION, ""), "utf8");
+  const unknownBytes = Buffer.byteLength(SLACK_OUTSIDE_UNKNOWN_NAME, "utf8");
+  return {
+    content: content.replace(SLACK_NATIVE_USER_MENTION, () => {
+      if (budget < unknownBytes) return "";
+      budget -= unknownBytes;
+      return SLACK_OUTSIDE_UNKNOWN_NAME;
+    }),
+    spans: [],
+  };
 }
 
 export function renderSlackInboundMentionLabels(
   content: string,
   labelsByProviderUserId: ReadonlyMap<string, string>,
 ): string {
-  const rendered = content.replace(SLACK_NATIVE_USER_MENTION, (_token, providerUserId: string) => (
-    labelsByProviderUserId.get(providerUserId) ?? "@Slack user"
-  ));
-  if (Buffer.byteLength(rendered, "utf8") <= 40_000) return rendered;
-  // A pathological body can contain thousands of short mention tokens. Keep
-  // the accepted content bound without restoring opaque provider identifiers.
-  return content.replace(SLACK_NATIVE_USER_MENTION, "@user");
+  return renderSlackInboundMentionLabelsWithSpans(content, labelsByProviderUserId).content;
 }
 
-async function renderProviderInboundMentions(
+/**
+ * The spans whose label is still at its place in `content`. A body that
+ * changed after rendering (the attachment marker cut its end) keeps only the
+ * labels it still has where they were written.
+ */
+function slackPickedMemberSpansIn(content: string, spans: readonly SlackPickedMemberSpan[]): SlackPickedMemberSpan[] {
+  return spans.filter((span) => content.slice(span.start, span.end) === span.label);
+}
+
+/**
+ * A Slack-bridged body: emoji shortcodes, then Slack user groups (`@<Raft
+ * name>` for one Raft recognises, `+slack:<label>` otherwise), then picked
+ * Slack members (`+slack:<name>`). Members are written last, so the spans
+ * their pass returns are already positions in the finished body; only the
+ * attachment marker can still change it (slackPickedMemberSpansIn).
+ */
+async function renderProviderInboundBody(
   executor: DatabaseExecutor,
   event: InboundEvent,
   content: string,
-  providerProfiles: readonly { providerUserId: string; displayName: string; handle: string | null }[] = [],
-): Promise<string> {
-  if (event.provider !== "slack") return content;
+  providerProfiles: readonly { providerUserId: string; displayName: string; handle: string | null }[],
+  usergroupLabels: ReadonlyMap<string, string>,
+): Promise<{ content: string; spans: SlackPickedMemberSpan[] }> {
+  if (event.provider !== "slack") return { content: renderSlackUsergroupMentions(content, usergroupLabels), spans: [] };
+  const groupContent = renderSlackUsergroupMentions(renderSlackEmojiShortcodes(content), usergroupLabels);
   const providerUserIds = [...new Set(
     [...content.matchAll(SLACK_NATIVE_USER_MENTION)].map((match) => match[1]!),
   )];
-  if (providerUserIds.length === 0) return content;
+  if (providerUserIds.length === 0) return { content: groupContent, spans: [] };
   const actors = await executor.select({
     externalActorId: externalActorProjections.externalActorId,
     displayName: externalActorProjections.displayName,
@@ -329,55 +461,46 @@ async function renderProviderInboundMentions(
   for (const actor of actors) {
     labels.set(actor.externalActorId, slackMentionLabel(actor.externalActorId, actor));
   }
-  return renderSlackInboundMentionLabels(content, labels);
+  return renderSlackInboundMentionLabelsWithSpans(groupContent, labels);
 }
 
 /**
- * The handle a Slack member's inbound `<@U…>` token was rendered as, when it is
- * one. `slackMentionLabel` falls back to a display name or "Slack user"; those
- * are not handles, so they carry no structured mention.
- */
-function slackMentionHandle(
-  providerUserId: string,
-  actor: Pick<typeof externalActorProjections.$inferSelect, "displayName" | "handles">,
-): string | null {
-  const label = slackMentionLabel(providerUserId, actor);
-  const handle = label.slice(1);
-  return actor.handles.includes(handle) ? handle : null;
-}
-
-/**
- * Display-only structured mentions for Slack members picked in Slack.
+ * Display-only structured mentions for Slack members picked in Slack: an
+ * `external_mention_facts` row per member, with where the bridge wrote that
+ * member's label in the stored body (`span_start`, `span_end`) and the label
+ * itself as `handle_at_send_time`, so Raft shows that place, and only that
+ * place, as the member's chip.
  *
- * The outbound path already records a picked Slack member as an
- * `external_mention_facts` row, which is what makes Raft render the mention
- * styled. Inbound messages rendered `<@U…>` to `@handle` text but recorded
- * nothing, so the same person showed styled when mentioned from Raft and as
- * plain text when mentioned from Slack (yezizp, #wg-slack-bridge:54ae7275).
- *
- * This writes the fact only: never a `message_mentions` row. A Slack member is
- * not a Raft principal and is never notified (msg d6f3bb0d). Resolution goes
- * through the same durable addressability authority as the outbound path, so
- * only members this binding currently observes in the conversation are recorded; anyone else
- * stays plain text. Best effort: a fact that cannot be resolved is skipped,
- * never a reason to refuse the provider message.
+ * Never a `message_mentions` row: a Slack member is not a Raft principal and
+ * is never notified (msg d6f3bb0d). Resolution goes through the same durable
+ * addressability authority as the outbound path, so only members this binding
+ * currently observes in the conversation are recorded; anyone else stays plain
+ * text. Best effort: a fact that cannot be resolved is skipped, never a reason
+ * to refuse the provider message. A member picked more than once gets one
+ * fact, at the first place (one fact per message and member).
  */
 async function recordSlackInboundExternalMentionFacts(input: {
   executor: DatabaseExecutor;
   event: InboundEvent;
   messageId: string;
-  providerUserIds: readonly string[];
+  /** The body as stored. */
+  content: string;
+  spans: readonly SlackPickedMemberSpan[];
   botUserId: string | null;
   now: Date;
 }): Promise<void> {
   const { executor, event } = input;
   if (event.provider !== "slack") return;
-  const memberIds = input.providerUserIds.filter((id) => id !== input.botUserId);
+  const firstSpanByMember = new Map<string, SlackPickedMemberSpan>();
+  for (const span of slackPickedMemberSpansIn(input.content, input.spans)) {
+    if (span.providerUserId === input.botUserId || firstSpanByMember.has(span.providerUserId)) continue;
+    firstSpanByMember.set(span.providerUserId, span);
+  }
+  const memberIds = [...firstSpanByMember.keys()].slice(0, 50);
   if (memberIds.length === 0) return;
   const actors = await executor.select({
     id: externalActorProjections.id,
     externalActorId: externalActorProjections.externalActorId,
-    displayName: externalActorProjections.displayName,
     handles: externalActorProjections.handles,
   }).from(externalActorProjections).where(and(
     eq(externalActorProjections.provider, "slack"),
@@ -387,10 +510,10 @@ async function recordSlackInboundExternalMentionFacts(input: {
     inArray(externalActorProjections.externalActorId, memberIds),
     eq(externalActorProjections.state, "active"),
     eq(externalActorProjections.deactivated, false),
-  ));
+  )).orderBy(asc(externalActorProjections.id));
   for (const actor of actors) {
-    const handle = slackMentionHandle(actor.externalActorId, actor);
-    if (!handle) continue;
+    const span = firstSpanByMember.get(actor.externalActorId);
+    if (!span) continue;
     // This binding's newest observation of the member. The resolver below
     // re-checks it (active, unexpired, same binding/epochs), so a member who
     // left the conversation stays plain text.
@@ -407,9 +530,16 @@ async function recordSlackInboundExternalMentionFacts(input: {
       gt(externalAddressabilityProjections.expiresAt, input.now),
     )).orderBy(desc(externalAddressabilityProjections.memberRevision)).limit(1);
     if (!observed) continue;
+    // The member is selected by projection id (explicit_projection); the
+    // resolver only needs a well-formed handle to go with it: the Slack handle
+    // when it is one, else the member ID (a member named by display name).
+    // What is stored is the label below, never this.
+    const resolverHandle = [slackMentionHandle(actor.externalActorId, actor), actor.externalActorId]
+      .find((candidate) => candidate && normalizeExternalHandle(candidate));
+    if (!resolverHandle) continue;
     const resolution = await resolveExternalMentionFromDurableAuthority({
       executor,
-      rawHandle: handle,
+      rawHandle: resolverHandle,
       explicitProjectionId: actor.id,
       raftPrincipalCollision: false,
       now: input.now,
@@ -427,7 +557,12 @@ async function recordSlackInboundExternalMentionFacts(input: {
       },
     });
     if (resolution.kind !== "resolved") continue;
-    await insertExternalMentionFact({ executor, messageId: input.messageId, fact: resolution.fact });
+    await insertExternalMentionFact({
+      executor,
+      messageId: input.messageId,
+      fact: { ...resolution.fact, handleAtSendTime: span.label },
+      span: { start: span.start, end: span.end },
+    });
   }
 }
 
@@ -620,6 +755,15 @@ async function resolveSlackHumanMentions(
   return [...resolved.values()].sort((left, right) => left.userId.localeCompare(right.userId));
 }
 
+function parseBotPresentation(value: unknown): { displayName: string | null; avatarArtifactId: string | null } | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (Object.keys(record).sort().join("\0") !== "avatarArtifactId\0displayName"
+    || !(record.displayName === null || typeof record.displayName === "string")
+    || !(record.avatarArtifactId === null || typeof record.avatarArtifactId === "string")) return null;
+  return { displayName: record.displayName, avatarArtifactId: record.avatarArtifactId };
+}
+
 function parseNormalizedMessage(
   plaintext: string,
   expectedDigest: string,
@@ -642,33 +786,47 @@ function parseNormalizedMessage(
     "providerMessageId",
     "providerThreadId",
   ];
-  const expectedKeys = message.schema === INBOUND_PAYLOAD_SCHEMA_V3
+  const isEdit = message.schema === INBOUND_EDIT_PAYLOAD_SCHEMA;
+  const isBotPresentation = message.schema === INBOUND_PAYLOAD_SCHEMA_V4;
+  const fallbackAuthor = message.schema === INBOUND_PAYLOAD_SCHEMA_V3
+    && (message.fallbackAuthor === "anonymous" || message.fallbackAuthor === "unresolved") ? message.fallbackAuthor : undefined;
+  const sourceVerifiedEdit = isEdit && message.sourceVerifiedEdit === true;
+  if (fallbackAuthor) commonKeys.push("fallbackAuthor");
+  if (sourceVerifiedEdit) commonKeys.push("sourceVerifiedEdit");
+  if (isEdit) commonKeys.push("providerEditedTs");
+  const expectedKeys = isBotPresentation
+    ? [...commonKeys, "botPresentation", "providerAgentMentions", "providerFileIds", "schema"].sort()
+    : message.schema === INBOUND_PAYLOAD_SCHEMA_V3 || isEdit
     ? [...commonKeys, "providerAgentMentions", "providerFileIds", "schema"].sort()
     : message.schema === INBOUND_PAYLOAD_SCHEMA_V2
       ? [...commonKeys, "providerFileIds", "schema"].sort()
       : [...commonKeys, "schema"].sort();
   if (Object.keys(message).sort().join("\0") !== expectedKeys.join("\0")) return null;
   const providerFileIds = message.schema === INBOUND_PAYLOAD_SCHEMA_V2
-    || message.schema === INBOUND_PAYLOAD_SCHEMA_V3
+    || message.schema === INBOUND_PAYLOAD_SCHEMA_V3 || isBotPresentation || isEdit
     ? message.providerFileIds
     : [];
-  const providerAgentMentions = message.schema === INBOUND_PAYLOAD_SCHEMA_V3
+  const providerAgentMentions = message.schema === INBOUND_PAYLOAD_SCHEMA_V3 || isBotPresentation || isEdit
     ? message.providerAgentMentions
     : [];
   if (
     (message.schema !== INBOUND_PAYLOAD_SCHEMA_V1
       && message.schema !== INBOUND_PAYLOAD_SCHEMA_V2
-      && message.schema !== INBOUND_PAYLOAD_SCHEMA_V3)
-    || !nonEmpty(message.projectionId)
+      && message.schema !== INBOUND_PAYLOAD_SCHEMA_V3 && !isBotPresentation && !isEdit)
+    || (isEdit && (!parseSlackEditTimestamp(message.providerEditedTs)
+      || parseSlackEditTimestamp(message.providerEditedTs) !== message.providerEditedTs))
+    || !(sourceVerifiedEdit ? message.projectionId === "" : nonEmpty(message.projectionId))
     || !positive(message.actorProjectionRevision)
-    || !nonEmpty(message.externalActorId)
+    || !(fallbackAuthor === "anonymous" || sourceVerifiedEdit ? message.externalActorId === "" : nonEmpty(message.externalActorId))
     || !nonEmpty(message.providerMessageId, 160)
     || !(message.providerThreadId === null || nonEmpty(message.providerThreadId, 160))
     || !nonEmpty(message.content, 40_000)
     || !nonEmpty(message.createdAt, 80)
     || !Number.isFinite(Date.parse(message.createdAt))
     || new Date(message.createdAt).toISOString() !== message.createdAt
+    || (isBotPresentation && !parseBotPresentation(message.botPresentation))
     || !Array.isArray(providerFileIds)
+    || (isEdit && providerFileIds.length !== 0)
     || providerFileIds.length > 10
     || providerFileIds.some((fileId) => !nonEmpty(fileId, 320))
     || new Set(providerFileIds).size !== providerFileIds.length
@@ -781,6 +939,11 @@ function terminalEraseWithoutMessage(
   } as const;
 }
 
+async function inboundTransaction<T>(db: Database, durableSlack: boolean, purpose: "claim" | "settle",
+  run: (tx: DatabaseTransaction) => Promise<T>): Promise<T> {
+  return durableSlack ? withSlackIngressProtocol({ db, purpose, run }) : db.transaction(run);
+}
+
 async function releaseLease(
   db: Database,
   eventId: string,
@@ -788,8 +951,10 @@ async function releaseLease(
   leaseGeneration: number,
   reason: string,
   now: Date,
+  durableSlack = false,
 ): Promise<void> {
-  await db.update(externalInboundEvents).set({
+  await inboundTransaction(db, durableSlack, "settle", async tx => {
+    await tx.update(externalInboundEvents).set({
     status: "queued",
     leaseOwner: null,
     leaseExpiresAt: null,
@@ -801,6 +966,7 @@ async function releaseLease(
     eq(externalInboundEvents.leaseOwner, leaseOwner),
     eq(externalInboundEvents.leaseGeneration, leaseGeneration),
   ));
+  });
 }
 
 async function terminalizeLeaseWithoutMessage(
@@ -811,29 +977,38 @@ async function terminalizeLeaseWithoutMessage(
   status: "dead" | "quarantined" | "revoked",
   reason: string,
   now: Date,
+  durableSlack = false,
 ): Promise<void> {
-  await db.update(externalInboundEvents).set(terminalEraseWithoutMessage(event, status, reason, now)).where(and(
+  await inboundTransaction(db, durableSlack, "settle", async tx => {
+    await tx.update(externalInboundEvents).set(terminalEraseWithoutMessage(event, status, reason, now)).where(and(
     eq(externalInboundEvents.id, event.id),
     eq(externalInboundEvents.status, "processing"),
     eq(externalInboundEvents.leaseOwner, leaseOwner),
     eq(externalInboundEvents.leaseGeneration, leaseGeneration),
   ));
+  });
 }
 
 async function resolveTargetChannel(
   executor: DatabaseExecutor,
   event: InboundEvent,
-  payload: ExternalInboundNormalizedMessage,
+  payload: ExternalInboundNormalizedMessageFields,
 ): Promise<{
   channel: typeof channels.$inferSelect;
   canonicalRootMessageId: string | null;
   jointThreadProjection: JointThreadProjection | null;
 } | null> {
+  // The bound channel's row FOR KEY SHARE and its storage resolved under it
+  // (lockAndResolveMessageStorage), before the route is read below: a read
+  // first could see the route a conversion's start is about to change and
+  // then wait on that start's row lock. The resolver below agrees with it on
+  // every target it returns; a disagreement means the route moved.
+  const lockedStorageChannelId = await lockAndResolveMessageStorage(executor, event.raftChannelId);
   const conversationTarget = await resolveExternalConversationTarget({
     executor,
     authorityChannelId: event.raftChannelId,
   });
-  if (!conversationTarget) return null;
+  if (!conversationTarget || conversationTarget.storageChannelId !== lockedStorageChannelId) return null;
   // Channel rows are only serialized and revalidated here, never re-keyed, so
   // every channel lock in this resolver is FOR NO KEY UPDATE: it still
   // excludes Raft send admission and archive/delete writes, but not the FOR KEY
@@ -870,16 +1045,17 @@ async function resolveTargetChannel(
     || parentChannel.type === "thread"
     || parentChannel.deletedAt
     || parentChannel.archivedAt
+    // Visibility is per-platform: a pair stays live across public/private
+    // flips on either side, so inbound commits only require a real,
+    // un-archived channel of an ordinary type — not a class match. Joint
+    // targets still require host role + joint authority + canonical parent.
     || (conversationTarget.kind === "joint" && (
       conversationTarget.role !== "host"
-      || event.privacyClass !== "public"
       || authorityChannel.type !== "joint"
       || parentChannel.type !== "channel"
     ))
     || (conversationTarget.kind === "ordinary"
-      && event.privacyClass === "public" && parentChannel.type !== "channel")
-    || (conversationTarget.kind === "ordinary"
-      && event.privacyClass === "private" && parentChannel.type !== "private")
+      && parentChannel.type !== "channel" && parentChannel.type !== "private")
   ) return null;
   if (!payload.providerThreadId) {
     return {
@@ -889,19 +1065,18 @@ async function resolveTargetChannel(
     };
   }
 
-  const [rootLink] = await executor.select().from(externalMessageLinks).where(and(
-    eq(externalMessageLinks.provider, event.provider),
-    eq(externalMessageLinks.installId, event.installId),
-    eq(externalMessageLinks.providerAuthorityId, event.providerAuthorityId),
-    eq(externalMessageLinks.providerConversationId, event.providerConversationId),
+  const rootLinks = await executor.select().from(externalMessageLinks).where(and(
     eq(externalMessageLinks.providerMessageId, payload.providerThreadId),
-    eq(externalMessageLinks.bindingId, event.bindingId),
-    eq(externalMessageLinks.bindingEpoch, event.bindingEpoch),
-    eq(externalMessageLinks.connectionEpoch, event.connectionEpoch),
-    eq(externalMessageLinks.outcomeState, "accepted"),
-    eq(externalMessageLinks.authorityState, "active"),
-  )).for("update").limit(1);
-  if (!rootLink) return null;
+    externalMessageReceiptScope(executor, { ...event, canonicalRaftChannelId: parentChannel.id }),
+  )).for("update").limit(2);
+  if (rootLinks.length > 1) return null;
+  const rootLink = rootLinks[0];
+  if (!rootLink) {
+    if (await historicalProviderReceiptIsAbsent(executor, event, payload.providerThreadId)) {
+      throw new ConfirmedHistoricalReceiptMissing();
+    }
+    return null;
+  }
   const [rootMessage] = await executor.select().from(messages)
     .where(eq(messages.id, rootLink.raftMessageId)).for("update").limit(1);
   if (!rootMessage || rootMessage.channelId !== parentChannel.id) return null;
@@ -1014,7 +1189,16 @@ async function resolveTargetChannel(
       createdByServerId: conversationTarget.serverId,
       createdByUserId: null,
       status: "active",
-    }).returning();
+    }).onConflictDoNothing({ target: jointChannels.canonicalChannelId }).returning();
+  }
+  if (!jointThread) {
+    // A local first open (channelService.getOrCreateThreadForChannel) does not
+    // take the provider root lock and created the record first:
+    // canonical_channel_id is unique, so use its record.
+    [jointThread] = await executor.select().from(jointChannels).where(and(
+      eq(jointChannels.canonicalChannelId, threadChannel.id),
+      eq(jointChannels.status, "active"),
+    )).for("update").limit(1);
   }
   if (!jointThread || jointThread.canonicalChannelId !== threadChannel.id) {
     throw new ExternalInboundTargetUnavailableError();
@@ -1067,7 +1251,9 @@ async function resolveTargetChannel(
         localServerId: parentProjection.serverId,
         localParentChannelId: parentProjection.localChannelId,
         canonicalParentChannelId: parentChannel.id,
+        kind: "thread",
         canonicalParentMessageId: rootMessage.id,
+        canonicalParentTaskId: null,
         role: parentProjection.role,
         threadChannel: localThreadChannel,
       };
@@ -1083,13 +1269,13 @@ async function resolveTargetChannel(
 }
 
 export async function enqueueExternalInboundEvent(input: {
-  db: Database;
+  db: DatabaseExecutor;
   authority: ExternalInboundRuntimeAuthority;
   providerEventId: string;
   normalizedPayloadDigest: string;
   encryptedPayload: string;
   envelopeKeyId: string;
-  payloadSchemaVersion?: 1 | 2;
+  payloadSchemaVersion?: 1 | 2 | 3 | 4;
   payloadExpiresAt: Date;
   receivedAt?: Date;
 }): Promise<{ event: InboundEvent; duplicate: boolean }> {
@@ -1103,11 +1289,12 @@ export async function enqueueExternalInboundEvent(input: {
     || !/^[0-9a-f]{64}$/.test(input.normalizedPayloadDigest)
     || !nonEmpty(input.encryptedPayload, 1_000_000)
     || !nonEmpty(input.envelopeKeyId, 320)
-    || (payloadSchemaVersion !== 1 && payloadSchemaVersion !== 2)
+    || (payloadSchemaVersion !== 1 && payloadSchemaVersion !== 2 && payloadSchemaVersion !== 3 && payloadSchemaVersion !== 4)
   ) throw new Error("External inbound sealed event admission is invalid");
   const authority = input.authority;
   if (
     !nonEmpty(authority.runtimeRevision)
+    || (payloadSchemaVersion === 3 && authority.provider !== "slack")
     || !nonEmpty(authority.provider, 80)
     || !nonEmpty(authority.appRegistrationId)
     || !nonEmpty(authority.installId, 160)
@@ -1172,6 +1359,9 @@ export async function processExternalInboundEventOnce(input: {
   leaseOwner: string;
   dependencies?: ExternalInboundWorkerDependencies | null;
   signal?: AbortSignal;
+  /** Enabled only after all replicas can safely retain and order Slack events. */
+  durableSlackMode?: boolean;
+  providerScope?: "slack" | "other";
 }): Promise<ExternalInboundWorkerResult> {
   if (!input.dependencies) return { kind: "disabled" };
   if (!nonEmpty(input.leaseOwner, 160)) throw new Error("External inbound lease owner is invalid");
@@ -1179,13 +1369,16 @@ export async function processExternalInboundEventOnce(input: {
   if (!validClock(claimAt)) throw new Error("External inbound clock is invalid");
   const blockedRetryThreshold = new Date(claimAt.getTime() - INBOUND_BLOCKED_RETRY_MS);
 
-  const claim = await input.db.transaction(async (executor) => {
+  const durableSlack = input.durableSlackMode === true && input.providerScope !== "other";
+  let claimResult: InboundEvent | null | undefined;
+  try {
+    claimResult = await inboundTransaction(input.db, durableSlack, "claim", async (executor) => {
     const eligibleAt = sql<Date>`CASE
       WHEN ${externalInboundEvents.status} = 'processing' THEN ${externalInboundEvents.leaseExpiresAt}
       WHEN ${externalInboundEvents.outcomeReason} IS NULL THEN ${externalInboundEvents.receivedAt}
       ELSE ${externalInboundEvents.updatedAt} + (${INBOUND_BLOCKED_RETRY_MS} * interval '1 millisecond')
     END`;
-    const [candidate] = await executor.select().from(externalInboundEvents).where(or(
+    const eligible = or(
       and(
         eq(externalInboundEvents.status, "queued"),
         or(
@@ -1197,7 +1390,24 @@ export async function processExternalInboundEventOnce(input: {
         eq(externalInboundEvents.status, "processing"),
         lt(externalInboundEvents.leaseExpiresAt, claimAt),
       ),
-    )).orderBy(asc(eligibleAt), asc(externalInboundEvents.receivedAt)).for("update").limit(1);
+    );
+    const orderedSlackHead = sql`(${externalInboundEvents.provider} <> 'slack' OR NOT EXISTS (
+      SELECT 1 FROM external_inbound_events prior
+      WHERE prior.provider = ${externalInboundEvents.provider}
+        AND prior.environment = ${externalInboundEvents.environment}
+        AND prior.app_registration_id = ${externalInboundEvents.appRegistrationId}
+        AND prior.provider_authority_id = ${externalInboundEvents.providerAuthorityId}
+        AND prior.provider_conversation_id = ${externalInboundEvents.providerConversationId}
+        AND prior.raft_channel_id = ${externalInboundEvents.raftChannelId}
+        AND prior.status IN ('queued', 'processing')
+        AND (prior.received_at, prior.id) < (${externalInboundEvents.receivedAt}, ${externalInboundEvents.id})
+    ))`;
+    const providerFilter = input.providerScope === "slack" ? eq(externalInboundEvents.provider, "slack")
+      : input.providerScope === "other" ? sql`${externalInboundEvents.provider} <> 'slack'` : undefined;
+    const [candidate] = await executor.select().from(externalInboundEvents)
+      .where(and(eligible, providerFilter, input.durableSlackMode ? orderedSlackHead : undefined))
+      .orderBy(asc(eligibleAt), asc(externalInboundEvents.receivedAt), asc(externalInboundEvents.id))
+      .for("update", input.durableSlackMode ? { skipLocked: true } : undefined).limit(1);
     if (!candidate) return null;
     const leaseGeneration = candidate.leaseGeneration + 1;
     const [claimed] = await executor.update(externalInboundEvents).set({
@@ -1210,6 +1420,13 @@ export async function processExternalInboundEventOnce(input: {
     }).where(eq(externalInboundEvents.id, candidate.id)).returning();
     return claimed;
   });
+  } catch (error) {
+    if (error instanceof SlackIngressRolloutUnavailable && (error.reason === "paused" || error.reason === "not_enabled")) {
+      return { kind: "disabled" };
+    }
+    throw error;
+  }
+  const claim = claimResult;
   if (!claim) return { kind: "empty" };
   const releaseClaim = async (reason: string): Promise<void> => {
     const releaseAt = input.dependencies?.now?.() ?? currentDate();
@@ -1220,14 +1437,14 @@ export async function processExternalInboundEventOnce(input: {
       input.leaseOwner,
       claim.leaseGeneration,
       reason,
-      releaseAt,
-    );
+      releaseAt, durableSlack && claim.provider === "slack");
   };
   if (!claim.encryptedPayload || !claim.envelopeKeyId || !claim.payloadExpiresAt) {
     await releaseClaim("payload_custody_missing");
     return { kind: "blocked", eventId: claim.id, reason: "payload_custody_missing" };
   }
-  if (claim.payloadExpiresAt.getTime() <= claimAt.getTime()) {
+  if (claim.payloadExpiresAt.getTime() <= claimAt.getTime()
+    && !(input.durableSlackMode && claim.provider === "slack")) {
     await terminalizeLeaseWithoutMessage(
       input.db,
       claim,
@@ -1235,8 +1452,7 @@ export async function processExternalInboundEventOnce(input: {
       claim.leaseGeneration,
       "dead",
       "payload_expired",
-      claimAt,
-    );
+      claimAt, durableSlack && claim.provider === "slack");
     return { kind: "blocked", eventId: claim.id, reason: "payload_expired" };
   }
 
@@ -1249,7 +1465,7 @@ export async function processExternalInboundEventOnce(input: {
       aad: {
         purpose: "external-inbound-normalized-event",
         aadVersion: 1,
-        schemaVersion: claim.payloadSchemaVersion as 1 | 2 | 3,
+        schemaVersion: claim.payloadSchemaVersion as 1 | 2 | 3 | 4,
         provider: claim.provider,
         environment: claim.environment,
         appRegistrationId: claim.appRegistrationId,
@@ -1267,7 +1483,12 @@ export async function processExternalInboundEventOnce(input: {
       },
       signal: input.signal,
     });
-  } catch {
+  } catch (error) {
+    if (durableSlack && claim.provider === "slack" && error instanceof SlackNormalizedEnvelopeInvalid) {
+      await terminalizeLeaseWithoutMessage(input.db, claim, input.leaseOwner, claim.leaseGeneration,
+        "quarantined", "payload_invalid", claimAt, true);
+      return { kind: "blocked", eventId: claim.id, reason: "payload_invalid" };
+    }
     await releaseClaim("payload_decrypt_failed");
     return { kind: "blocked", eventId: claim.id, reason: "payload_decrypt_failed" };
   }
@@ -1277,7 +1498,9 @@ export async function processExternalInboundEventOnce(input: {
   const payload = claim.payloadSchemaVersion === 3
     ? null
     : parseNormalizedMessage(plaintext, claim.normalizedPayloadDigest);
-  if (!payload && !reactionPayload) {
+  if ((claim.payloadSchemaVersion === 4 && claim.provider !== "slack")
+    || (!payload && !reactionPayload)
+    || (payload && (payload.schema === INBOUND_EDIT_PAYLOAD_SCHEMA) !== (claim.payloadSchemaVersion === 4))) {
     await terminalizeLeaseWithoutMessage(
       input.db,
       claim,
@@ -1285,8 +1508,7 @@ export async function processExternalInboundEventOnce(input: {
       claim.leaseGeneration,
       "quarantined",
       "payload_invalid",
-      claimAt,
-    );
+      claimAt, durableSlack && claim.provider === "slack");
     return { kind: "blocked", eventId: claim.id, reason: "payload_invalid" };
   }
   const frozen = frozenAuthority(claim);
@@ -1300,9 +1522,38 @@ export async function processExternalInboundEventOnce(input: {
         : [],
     signal: input.signal,
   }).catch(() => null);
-  if (!runtime || !sameAuthority(runtime, frozen)) {
+  const operation = runtime?.operationAuthority;
+  const operationMatchesPair = !operation || (frozen.provider === "slack"
+    && (["provider", "environment", "workspaceId", "providerAuthorityId", "providerConversationId", "raftChannelId"] as const)
+      .every((key) => operation[key] === frozen[key]));
+  if (!runtime || !sameAuthority(runtime, frozen) || !operationMatchesPair) {
     await releaseClaim("runtime_authority_inactive_or_mismatched");
     return { kind: "blocked", eventId: claim.id, reason: "runtime_authority_inactive_or_mismatched" };
+  }
+
+  // A former author's verified history must not create new actionable
+  // mentions. The commit transaction repeats the actor and receipt checks.
+  let possiblyHistoricalAuthor = Boolean(payload?.fallbackAuthor || payload?.sourceVerifiedEdit);
+  if (payload && !payload.sourceVerifiedEdit && durableSlack && claim.provider === "slack") {
+    const [observedActor] = await input.db.select({ state: externalActorProjections.state,
+      deactivated: externalActorProjections.deactivated }).from(externalActorProjections).where(and(
+      eq(externalActorProjections.id, payload.projectionId), eq(externalActorProjections.provider, "slack"),
+      eq(externalActorProjections.appRegistrationId, claim.appRegistrationId),
+      eq(externalActorProjections.installId, claim.installId), eq(externalActorProjections.workspaceId, claim.workspaceId),
+      eq(externalActorProjections.externalActorId, payload.externalActorId),
+    )).limit(1);
+    possiblyHistoricalAuthor ||= Boolean(observedActor && (observedActor.state !== "active" || observedActor.deactivated));
+    if (observedActor && !possiblyHistoricalAuthor) {
+      const [address] = await input.db.select({ state: externalAddressabilityProjections.state })
+        .from(externalAddressabilityProjections).where(and(
+          eq(externalAddressabilityProjections.projectionId, payload.projectionId),
+          eq(externalAddressabilityProjections.bindingId, claim.bindingId),
+          eq(externalAddressabilityProjections.bindingEpoch, claim.bindingEpoch),
+          eq(externalAddressabilityProjections.connectionEpoch, claim.connectionEpoch),
+          eq(externalAddressabilityProjections.conversationId, claim.providerConversationId),
+        )).orderBy(desc(externalAddressabilityProjections.contextRevision)).limit(1);
+      possiblyHistoricalAuthor = address?.state === "removed";
+    }
   }
 
   let providerMentionProfiles: readonly {
@@ -1310,7 +1561,7 @@ export async function processExternalInboundEventOnce(input: {
     displayName: string;
     handle: string | null;
   }[] = [];
-  if (payload && frozen.provider === "slack" && input.dependencies.resolveProviderMentionProfiles) {
+  if (payload && !possiblyHistoricalAuthor && frozen.provider === "slack" && input.dependencies.resolveProviderMentionProfiles) {
     const mentionedIds = [...new Set(
       [...payload.content.matchAll(SLACK_NATIVE_USER_MENTION)].map((match) => match[1]!),
     )].slice(0, 50);
@@ -1331,21 +1582,21 @@ export async function processExternalInboundEventOnce(input: {
       ? []
       : await input.dependencies.resolveProviderMentionProfiles({
         eventId: claim.id,
-        frozenAuthority: frozen,
+        frozenAuthority: runtime.operationAuthority ?? frozen,
         providerUserIds: missingIds,
         signal: input.signal,
       }).catch(() => []);
   }
 
   let providerAgentMentionHandles: readonly ExternalInboundProviderMentionHandle[] = [];
-  if (payload && payload.providerAgentMentions.length > 0) {
+  if (payload && !possiblyHistoricalAuthor && payload.providerAgentMentions.length > 0) {
     if (!input.dependencies.resolveProviderAgentMentionHandles) {
       await releaseClaim("provider_agent_mention_unavailable");
       return { kind: "blocked", eventId: claim.id, reason: "provider_agent_mention_unavailable" };
     }
     const resolved = await input.dependencies.resolveProviderAgentMentionHandles({
       eventId: claim.id,
-      frozenAuthority: frozen,
+      frozenAuthority: runtime.operationAuthority ?? frozen,
       providerUsergroupIds: payload.providerAgentMentions.map((mention) => (
         mention.providerUsergroupId
       )),
@@ -1361,7 +1612,7 @@ export async function processExternalInboundEventOnce(input: {
   if (reactionPayload) {
     const reactionAt = input.dependencies.now?.() ?? currentDate();
     try {
-      const applied = await input.db.transaction(async (tx) => {
+      const applied = await inboundTransaction(input.db, durableSlack && claim.provider === "slack", "settle", async (tx) => {
         const [event] = await tx.select().from(externalInboundEvents).where(and(
           eq(externalInboundEvents.id, claim.id),
           eq(externalInboundEvents.status, "processing"),
@@ -1380,6 +1631,7 @@ export async function processExternalInboundEventOnce(input: {
           eventOccurredAt: new Date(reactionPayload.eventOccurredAt),
           eventSequence: reactionPayload.eventSequence,
           botUserId: reactionPayload.botUserId,
+          operationAuthority: runtime.operationAuthority,
           now: reactionAt,
         });
         if (result.outcome === "quarantined") {
@@ -1420,7 +1672,14 @@ export async function processExternalInboundEventOnce(input: {
         }
       }
       return { kind: applied.status, eventId: claim.id, messageId: applied.messageId };
-    } catch {
+    } catch (error) {
+      if (error instanceof ConfirmedHistoricalReceiptMissing) {
+        await terminalizeLeaseWithoutMessage(input.db, claim, input.leaseOwner, claim.leaseGeneration,
+          "dead", error.reason, reactionAt, durableSlack && claim.provider === "slack");
+        console.warn("[SlackBridge] historical dependency discarded", { event: "server.slack_bridge.history.discarded",
+          direction: "provider_inbound", operation: "reaction", bindingId: claim.bindingId, operationId: claim.id, reason: error.reason });
+        return { kind: "blocked", eventId: claim.id, reason: error.reason };
+      }
       await releaseClaim("reaction_commit_blocked");
       return { kind: "blocked", eventId: claim.id, reason: "reaction_commit_blocked" };
     }
@@ -1430,7 +1689,7 @@ export async function processExternalInboundEventOnce(input: {
   if (payload.providerFileIds.length > 0) {
     let attachmentFacts;
     try {
-      attachmentFacts = await input.db.transaction(async (executor) => {
+      attachmentFacts = await inboundTransaction(input.db, durableSlack && claim.provider === "slack", "settle", async (executor) => {
         const [event] = await executor.select().from(externalInboundEvents).where(and(
           eq(externalInboundEvents.id, claim.id),
           eq(externalInboundEvents.status, "processing"),
@@ -1452,6 +1711,9 @@ export async function processExternalInboundEventOnce(input: {
             bindingEpoch: event.bindingEpoch,
             orderedPosition,
             sourceActorProjectionId: payload.projectionId,
+            ...(durableSlack && event.provider === "slack" ? { verifiedSlackProof: {
+              leaseOwner: input.leaseOwner, leaseGeneration: claim.leaseGeneration, at: claimAt, sourcePlaintext: plaintext,
+            } } : {}),
           }, claimAt);
         }
         return executor.select().from(externalAttachmentMessageFacts)
@@ -1471,8 +1733,7 @@ export async function processExternalInboundEventOnce(input: {
         claim.leaseGeneration,
         "quarantined",
         "attachment_transfer_set_invalid",
-        claimAt,
-      );
+        claimAt, durableSlack && claim.provider === "slack");
       return { kind: "blocked", eventId: claim.id, reason: "attachment_transfer_set_invalid" };
     }
     if (attachmentFacts.some((fact) => fact.state === "pending")) {
@@ -1487,8 +1748,7 @@ export async function processExternalInboundEventOnce(input: {
         claim.leaseGeneration,
         "quarantined",
         "attachment_transfer_state_invalid",
-        claimAt,
-      );
+        claimAt, durableSlack && claim.provider === "slack");
       return { kind: "blocked", eventId: claim.id, reason: "attachment_transfer_state_invalid" };
     }
   }
@@ -1496,8 +1756,17 @@ export async function processExternalInboundEventOnce(input: {
   let commitAt = claimAt;
   let commitBlockReason = "commit_authority_lost_or_root_unavailable";
   let committed: ExternalInboundWorkerResult | null = null;
+  // The committed message's text (and an edit's previous text), for its
+  // object_references after the commit (services/messageReferences.ts).
+  // (Typed by assertion: the transaction's callback sets it, which narrowing doesn't see.)
+  let committedContent = null as { messageId: string; content: string; previousContent: string | null } | null;
   try {
-    committed = await input.db.transaction(async (executor): Promise<ExternalInboundWorkerResult | null> => {
+    committed = await inboundTransaction(input.db, durableSlack && claim.provider === "slack", "settle", async (executor): Promise<ExternalInboundWorkerResult | null> => {
+      // The conversion fence of the bound channel (its event row's channel
+      // never changes), first: before the event row, the Slack authority rows
+      // and the channel rows, as conversion takes its exclusive form of the
+      // same advisory lock before the channel, binding and event rows.
+      await assertChannelWritableInTransaction(executor, claim.raftChannelId);
       const [event] = await executor.select().from(externalInboundEvents).where(and(
         eq(externalInboundEvents.id, claim.id),
         eq(externalInboundEvents.status, "processing"),
@@ -1506,6 +1775,11 @@ export async function processExternalInboundEventOnce(input: {
       )).for("update").limit(1);
       if (!event) return null;
       if (inboundEventRowLockHookForTests) await inboundEventRowLockHookForTests();
+      // Both new messages and edits can later resolve Slack mentions. Fence the
+      // install and binding before either path locks an author projection.
+      if (event.provider === "slack" && payload.content.includes("<@")) {
+        await lockSlackMentionAuthority(executor, { provider: event.provider, installId: event.installId, bindingId: event.bindingId });
+      }
       const freshCommitAt = input.dependencies?.now?.() ?? currentDate();
       if (!validClock(freshCommitAt)) {
         commitBlockReason = "invalid_commit_clock";
@@ -1516,18 +1790,211 @@ export async function processExternalInboundEventOnce(input: {
         commitBlockReason = "lease_expired_before_canonical_commit";
         return null;
       }
-      if (!event.payloadExpiresAt || event.payloadExpiresAt.getTime() <= commitAt.getTime()) {
+      if (!event.payloadExpiresAt || (event.payloadExpiresAt.getTime() <= commitAt.getTime()
+        && !(input.durableSlackMode && event.provider === "slack"))) {
         commitBlockReason = "payload_expired_before_canonical_commit";
         return null;
       }
 
-      const [existingLink] = await executor.select().from(externalMessageLinks).where(and(
-        eq(externalMessageLinks.provider, event.provider),
-        eq(externalMessageLinks.installId, event.installId),
-        eq(externalMessageLinks.providerAuthorityId, event.providerAuthorityId),
-        eq(externalMessageLinks.providerConversationId, event.providerConversationId),
+      if (payload.sourceVerifiedEdit) {
+        if (!durableSlack || event.provider !== "slack" || runtime.operationAuthority) throw new Error("Anonymous edit lacks current Slack authority");
+        const [raw] = await executor.select({ id: slackVerifiedIngressEvents.id }).from(slackVerifiedIngressEvents)
+          .innerJoin(slackVerifiedIngressPartitions, eq(slackVerifiedIngressPartitions.id, slackVerifiedIngressEvents.partitionId))
+          .where(and(eq(slackVerifiedIngressEvents.materializedInboundEventId, event.id),
+            eq(slackVerifiedIngressEvents.normalizationSource, "verified_raw"), eq(slackVerifiedIngressEvents.state, "materialized"),
+            eq(slackVerifiedIngressEvents.appRegistrationId, event.appRegistrationId),
+            eq(slackVerifiedIngressEvents.providerEventId, event.providerEventId),
+            eq(slackVerifiedIngressPartitions.environment, event.environment),
+            eq(slackVerifiedIngressPartitions.providerAuthorityId, event.providerAuthorityId),
+            eq(slackVerifiedIngressPartitions.providerConversationId, event.providerConversationId))).limit(1);
+        if (!raw) throw new Error("Anonymous edit lacks verified Slack custody");
+      }
+
+      const rejectUnverifiedEdit = async () => {
+        await executor.update(externalInboundEvents).set(terminalEraseWithoutMessage(event, "dead", "edit_target_unverified", commitAt))
+          .where(eq(externalInboundEvents.id, event.id));
+        return { kind: "blocked" as const, eventId: event.id, reason: "edit_target_unverified" };
+      };
+
+      const receiptTarget = await resolveExternalConversationTarget({ executor, authorityChannelId: event.raftChannelId });
+      if (!receiptTarget) return null;
+      const linkIdentity = and(
+        externalMessageReceiptScope(executor, { ...event, canonicalRaftChannelId: receiptTarget.storageChannelId }),
         eq(externalMessageLinks.providerMessageId, payload.providerMessageId),
-      )).for("update").limit(1);
+      );
+      let editTarget: Awaited<ReturnType<typeof resolveTargetChannel>> = null;
+      if (payload.schema === INBOUND_EDIT_PAYLOAD_SCHEMA) {
+        // New replies lock the channel before their root link. Editing that
+        // root must use the same order, or each transaction can wait for the
+        // other's lock. This first read is only an existence check; authority
+        // and edit ordering are checked again on the locked row below.
+        const observedLinks = await executor.select().from(externalMessageLinks)
+          .where(linkIdentity).limit(2);
+        if (observedLinks.length > 1) { commitBlockReason = "historical_message_receipt_conflict"; return null; }
+        const observedLink = observedLinks[0];
+        if (!observedLink) {
+          if (payload.sourceVerifiedEdit) return rejectUnverifiedEdit();
+          commitBlockReason = "edit_original_message_pending";
+          return null;
+        }
+        if (observedLink.firstDirection === "provider_inbound") {
+          // An edit cannot move the original to a different provider thread.
+          // Reject that before the target resolver can materialize a thread.
+          if (observedLink.providerThreadId !== payload.providerThreadId) {
+            if (payload.sourceVerifiedEdit) return rejectUnverifiedEdit();
+            commitBlockReason = "edit_message_authority_mismatch";
+            return null;
+          }
+          editTarget = await resolveTargetChannel(executor, { ...event, ...runtime.operationAuthority }, payload);
+          if (!editTarget) return null;
+        }
+      }
+      const existingLinks = await executor.select().from(externalMessageLinks)
+        .where(linkIdentity).for("update").limit(2);
+      if (existingLinks.length > 1) { commitBlockReason = "historical_message_receipt_conflict"; return null; }
+      const existingLink = existingLinks[0];
+      if (payload.schema === INBOUND_EDIT_PAYLOAD_SCHEMA) {
+        if (!existingLink) {
+          if (payload.sourceVerifiedEdit) return rejectUnverifiedEdit();
+          commitBlockReason = "edit_original_message_pending";
+          return null;
+        }
+        const finish = async (status: "committed" | "duplicate" | "echo") => {
+          await executor.update(externalInboundEvents).set(terminalErase(event, status, existingLink.raftMessageId, commitAt))
+            .where(eq(externalInboundEvents.id, event.id));
+          return { kind: status, eventId: event.id, messageId: existingLink.raftMessageId };
+        };
+        if (existingLink.firstDirection === "raft_outbound") {
+          if (payload.sourceVerifiedEdit) return rejectUnverifiedEdit();
+          // RFC 082 §4.6: verified ingress discards only a proven echo of our
+          // own card edit before it gets here. Any other edit event on a card
+          // message's copy is left alone, and never called our echo.
+          const [outbound] = await executor.select({ actionMetadata: messages.actionMetadata }).from(messages)
+            .where(eq(messages.id, existingLink.raftMessageId)).limit(1);
+          return finish(isMessageCardMetadata(outbound?.actionMetadata) ? "duplicate" : "echo");
+        }
+        if (existingLink.providerThreadId !== payload.providerThreadId) {
+          if (payload.sourceVerifiedEdit) return rejectUnverifiedEdit();
+          commitBlockReason = "edit_message_authority_mismatch";
+          return null;
+        }
+        const target = editTarget;
+        if (!target) return null;
+        const [message] = await executor.select().from(messages)
+          .where(eq(messages.id, existingLink.raftMessageId)).for("update").limit(1);
+        const [author] = await executor.select().from(externalMessageAuthorFacts)
+          .where(eq(externalMessageAuthorFacts.messageId, existingLink.raftMessageId)).limit(1);
+        const operationAuthority = runtime.operationAuthority ?? frozen;
+        const actors = await executor.select().from(externalActorProjections).where(and(
+          eq(externalActorProjections.provider, event.provider),
+          eq(externalActorProjections.appRegistrationId, operationAuthority.appRegistrationId),
+          eq(externalActorProjections.installId, operationAuthority.installId),
+          eq(externalActorProjections.workspaceId, event.workspaceId),
+          eq(externalActorProjections.externalActorId, payload.externalActorId),
+          eq(externalActorProjections.state, "active"),
+          eq(externalActorProjections.deactivated, false),
+          or(
+            eq(externalActorProjections.actorKind, "human"),
+            and(eq(externalActorProjections.provider, "slack"), eq(externalActorProjections.actorKind, "bot")),
+          ),
+        )).for("share").limit(2);
+        let actor = actors.length === 1 ? actors[0] : null;
+        let historicalEdit = durableSlack && event.provider === "slack" && possiblyHistoricalAuthor;
+        if (!payload.sourceVerifiedEdit && !actor && actors.length === 0 && durableSlack && event.provider === "slack" && author?.actorKind === "human") {
+          // The signed raw receipt and exact normalized digest authenticate a
+          // queued edit even when its previously known human has departed.
+          // The original immutable author fact below still has to match.
+          const [receipt] = await executor.select({ id: slackVerifiedIngressEvents.id }).from(slackVerifiedIngressEvents)
+            .innerJoin(slackVerifiedIngressPartitions, eq(slackVerifiedIngressPartitions.id, slackVerifiedIngressEvents.partitionId))
+            .where(and(eq(slackVerifiedIngressEvents.materializedInboundEventId, event.id),
+              eq(slackVerifiedIngressEvents.state, "materialized"), eq(slackVerifiedIngressEvents.normalizationSource, "verified_raw"),
+              eq(slackVerifiedIngressEvents.appRegistrationId, event.appRegistrationId),
+              eq(slackVerifiedIngressEvents.providerEventId, event.providerEventId),
+              eq(slackVerifiedIngressPartitions.environment, event.environment),
+              eq(slackVerifiedIngressPartitions.providerAuthorityId, event.providerAuthorityId),
+              eq(slackVerifiedIngressPartitions.providerConversationId, event.providerConversationId),
+              eq(slackVerifiedIngressPartitions.partitionKind, "conversation"))).limit(1);
+          if (receipt && sha256(plaintext) === event.normalizedPayloadDigest) {
+            const [former] = await executor.select().from(externalActorProjections).where(and(
+              eq(externalActorProjections.id, payload.projectionId), eq(externalActorProjections.provider, "slack"),
+              eq(externalActorProjections.appRegistrationId, event.appRegistrationId),
+              eq(externalActorProjections.installId, event.installId), eq(externalActorProjections.workspaceId, event.workspaceId),
+              eq(externalActorProjections.externalActorId, payload.externalActorId), eq(externalActorProjections.actorKind, "human"),
+              or(eq(externalActorProjections.state, "tombstoned"), eq(externalActorProjections.deactivated, true)),
+            )).for("share").limit(1);
+            if (former) { actor = former; historicalEdit = true; }
+          }
+        }
+        if (payload.sourceVerifiedEdit) {
+          if (existingLink.installId !== event.installId || existingLink.bindingId !== event.bindingId
+            || existingLink.bindingEpoch !== event.bindingEpoch || existingLink.connectionEpoch !== event.connectionEpoch
+            || existingLink.providerAuthorityId !== event.providerAuthorityId
+            || existingLink.providerConversationId !== event.providerConversationId
+            || existingLink.providerMessageId !== payload.providerMessageId || existingLink.firstDirection !== "provider_inbound"
+            || !message || message.deletedAt || message.channelId !== target.channel.id || message.senderType !== "external_projection"
+            || !author || message.senderId !== author.projectionId || author.provider !== event.provider
+            || author.installId !== event.installId || author.workspaceId !== event.workspaceId
+            || author.externalConversationId !== event.providerConversationId || author.externalMessageId !== payload.providerMessageId) {
+            return rejectUnverifiedEdit();
+          }
+          historicalEdit = true;
+        } else if (!message || message.deletedAt || message.channelId !== target.channel.id
+          || message.senderType !== "external_projection"
+          || !actor || !author || actor.actorKind !== author.actorKind
+          || message.senderId !== author.projectionId || author.provider !== event.provider
+          || author.workspaceId !== event.workspaceId || author.externalActorId !== payload.externalActorId
+          || author.externalConversationId !== event.providerConversationId || author.externalMessageId !== payload.providerMessageId) {
+          commitBlockReason = "edit_message_authority_mismatch";
+          return null;
+        }
+        // RFC 082: a card message's text changes only through its sender's
+        // card update; a provider edit leaves a message card alone (finished,
+        // nothing written, no message:updated).
+        if (isMessageCardMetadata(message.actionMetadata)) return finish("duplicate");
+        // The link row lock serializes concurrent edits, retaining exact
+        // Slack microseconds rather than rounding through JS Date.
+        if (existingLink.lastProviderEditTs
+          && !slackEditTimestampIsNewer(payload.providerEditedTs!, existingLink.lastProviderEditTs)) {
+          return finish("duplicate");
+        }
+        // Edits do not create send-time mention notifications or wake agents.
+        // Render group labels from the same scoped resolver used for new messages.
+        const rendered = historicalEdit
+          ? { content: payload.content, spans: [] }
+          : await renderProviderInboundBody(executor, event, payload.content, providerMentionProfiles, new Map(
+            providerAgentMentionHandles.map((mention) => [mention.providerUsergroupId, `@${mention.handle}`]),
+          ));
+        const content = message.content.endsWith(ATTACHMENT_UNAVAILABLE_MARKER)
+          ? appendAttachmentUnavailableMarker(rendered.content, event.provider) : rendered.content;
+        await executor.update(externalMessageLinks).set({ lastProviderEditTs: payload.providerEditedTs!, updatedAt: commitAt })
+          .where(eq(externalMessageLinks.id, existingLink.id));
+        // Slack also sends message_changed for metadata-only changes.
+        if (content === message.content) return finish("duplicate");
+        // Reply previews use updatedAt as their content revision. Consecutive
+        // accepted edits may share a millisecond, so keep this field monotonic.
+        const updatedAt = new Date(Math.max(commitAt.getTime(), message.updatedAt.getTime() + 1));
+        await updateMessageBody(executor, { content, searchText: content, updatedAt })
+          .where(eq(messages.id, message.id));
+        committedContent = { messageId: message.id, content, previousContent: message.content };
+        // RFC 082 §4.4: clients that were away replace it through sync (one
+        // `message` change row, in this transaction).
+        await logMessageChanged(executor, { messageId: message.id, channelId: message.channelId });
+        await executor.update(externalMessageAuthorFacts).set({ contentDigest: sha256(content) })
+          .where(eq(externalMessageAuthorFacts.messageId, message.id));
+
+        // The picked members' facts are rewritten with the body, in this
+        // transaction: an earlier version's facts (and an older release's
+        // `@handle` facts) name places in the old body, so they go, and each
+        // member still written in the new body is recorded at its new place.
+        await executor.delete(externalMentionFacts).where(eq(externalMentionFacts.messageId, message.id));
+        const [install] = await executor.select({ botUserId: externalAppInstalls.botUserId }).from(externalAppInstalls)
+          .where(eq(externalAppInstalls.id, event.installId)).limit(1);
+        await recordSlackInboundExternalMentionFacts({
+          executor, event, messageId: message.id, content, spans: rendered.spans,
+          botUserId: install?.botUserId ?? null, now: commitAt,
+        });
+        return finish("committed");
+      }
       if (existingLink) {
         if (
           existingLink.firstDirection === "provider_inbound"
@@ -1551,7 +2018,7 @@ export async function processExternalInboundEventOnce(input: {
         return { kind: status, eventId: event.id, messageId: existingLink.raftMessageId };
       }
 
-      const target = await resolveTargetChannel(executor, event, payload);
+      const target = await resolveTargetChannel(executor, { ...event, ...runtime.operationAuthority }, payload);
       if (!target) return null;
       // Joint commits store on the canonical channel/thread, which carries no
       // member rows of its own — facts fan out per active local projection
@@ -1603,59 +2070,160 @@ export async function processExternalInboundEventOnce(input: {
           ? jointChannelProjections.map((projection) => projection.localChannelId)
           : [target.channel.id];
 
-      const resolvedAgentMentions = await resolveSlackAgentMentions(
+      const resolvedAgentMentions = payload.fallbackAuthor ? [] : await resolveSlackAgentMentions(
         executor,
         event,
         payload.providerAgentMentions,
         providerAgentMentionHandles,
       );
-      const resolvedHumanMentions = await resolveSlackHumanMentions(
+      const resolvedHumanMentions = payload.fallbackAuthor ? [] : await resolveSlackHumanMentions(
         executor,
         event,
         payload.providerAgentMentions,
         providerAgentMentionHandles,
         mentionScopeChannelIds,
       );
-      const providerRenderedContent = await renderProviderInboundMentions(
-        executor,
-        event,
-        payload.content,
-        providerMentionProfiles,
-      );
-      const agentRenderedContent = renderSlackUsergroupMentions(
-        providerRenderedContent,
-        new Map([...resolvedAgentMentions, ...resolvedHumanMentions].map((mention) => [
-          mention.providerUsergroupId,
-          mention.label,
-        ])),
-      );
+      const providerRendered = payload.fallbackAuthor
+        ? { content: payload.content, spans: [] as SlackPickedMemberSpan[] }
+        : await renderProviderInboundBody(
+          executor,
+          event,
+          payload.content,
+          providerMentionProfiles,
+          new Map([...resolvedAgentMentions, ...resolvedHumanMentions].map((mention) => [
+            mention.providerUsergroupId,
+            mention.label,
+          ])),
+        );
+      const agentRenderedContent = providerRendered.content;
       const [sourceInstall] = await executor
-        .select({ workspaceName: externalAppInstalls.workspaceName, botUserId: externalAppInstalls.botUserId })
+        .select({ workspaceName: externalAppInstalls.workspaceName, botUserId: externalAppInstalls.botUserId, providerBotId: externalAppInstalls.providerBotId })
         .from(externalAppInstalls)
         .where(and(
           eq(externalAppInstalls.id, event.installId),
           eq(externalAppInstalls.registrationId, event.appRegistrationId),
           eq(externalAppInstalls.providerAuthorityId, event.providerAuthorityId),
         ))
-        .limit(1);
-      const result = await insertCanonicalExternalMessage({
+        .limit(1).for("share");
+      const operationAuthority = runtime.operationAuthority ?? frozen;
+      if (payload.fallbackAuthor) {
+        if (!durableSlack || event.provider !== "slack" || runtime.operationAuthority
+          || (payload.fallbackAuthor === "unresolved" && !await slackFallbackWaitElapsed(executor, {
+            projectionId: payload.projectionId, registrationId: event.appRegistrationId, installId: event.installId,
+            workspaceId: event.workspaceId, externalActorId: payload.externalActorId,
+          }, event.receivedAt, commitAt))) {
+          throw new Error("Fallback author lacks current verified Slack custody");
+        }
+        const [raw] = await executor.select({ id: slackVerifiedIngressEvents.id }).from(slackVerifiedIngressEvents)
+          .innerJoin(slackVerifiedIngressPartitions, eq(slackVerifiedIngressPartitions.id, slackVerifiedIngressEvents.partitionId))
+          .where(and(eq(slackVerifiedIngressEvents.materializedInboundEventId, event.id),
+            eq(slackVerifiedIngressEvents.normalizationSource, "verified_raw"), eq(slackVerifiedIngressEvents.state, "materialized"),
+            eq(slackVerifiedIngressEvents.appRegistrationId, event.appRegistrationId),
+            eq(slackVerifiedIngressEvents.providerEventId, event.providerEventId),
+            eq(slackVerifiedIngressPartitions.providerAuthorityId, event.providerAuthorityId),
+            eq(slackVerifiedIngressPartitions.providerConversationId, event.providerConversationId))).limit(1);
+        if (!raw) throw new Error("Fallback author lacks current verified Slack custody");
+      }
+      const currentActors = await executor.select().from(externalActorProjections).where(and(
+        eq(externalActorProjections.provider, operationAuthority.provider),
+        eq(externalActorProjections.appRegistrationId, operationAuthority.appRegistrationId),
+        eq(externalActorProjections.installId, operationAuthority.installId),
+        eq(externalActorProjections.workspaceId, operationAuthority.workspaceId),
+        eq(externalActorProjections.externalActorId, payload.externalActorId),
+        runtime.operationAuthority ? undefined : eq(externalActorProjections.id, payload.projectionId),
+        // #11844 revalidates the current Slack identity independently of its
+        // mutable display revision; preserve that behavior in both modes.
+        (event.provider === "slack" || runtime.operationAuthority) ? undefined : eq(externalActorProjections.projectionRevision, payload.actorProjectionRevision),
+        eq(externalActorProjections.state, "active"), eq(externalActorProjections.deactivated, false),
+      )).limit(2);
+      let historicalProfile = false;
+      if (currentActors.length === 1 && durableSlack && event.provider === "slack" && !runtime.operationAuthority
+        && currentActors[0]!.actorKind === "human") {
+        const [address] = await executor.select({ state: externalAddressabilityProjections.state })
+          .from(externalAddressabilityProjections).where(and(
+            eq(externalAddressabilityProjections.projectionId, currentActors[0]!.id),
+            eq(externalAddressabilityProjections.bindingId, event.bindingId),
+            eq(externalAddressabilityProjections.bindingEpoch, event.bindingEpoch),
+            eq(externalAddressabilityProjections.connectionEpoch, event.connectionEpoch),
+            eq(externalAddressabilityProjections.conversationId, event.providerConversationId),
+          )).orderBy(desc(externalAddressabilityProjections.contextRevision)).limit(1);
+        historicalProfile = address?.state === "removed";
+      }
+      if (currentActors.length === 0 && durableSlack && event.provider === "slack" && !runtime.operationAuthority) {
+        const historical = await executor.select().from(externalActorProjections).where(and(
+          eq(externalActorProjections.id, payload.projectionId), eq(externalActorProjections.provider, "slack"),
+          eq(externalActorProjections.appRegistrationId, event.appRegistrationId), eq(externalActorProjections.installId, event.installId),
+          eq(externalActorProjections.workspaceId, event.workspaceId), eq(externalActorProjections.externalActorId, payload.externalActorId),
+          eq(externalActorProjections.actorKind, "human"),
+          or(eq(externalActorProjections.state, "tombstoned"), eq(externalActorProjections.deactivated, true)),
+        )).limit(2);
+        if (historical.length === 1) { currentActors.push(historical[0]!); historicalProfile = true; }
+      }
+      if (currentActors.length === 0 && payload.fallbackAuthor && durableSlack && event.provider === "slack" && !runtime.operationAuthority) {
+        const retained = await executor.select().from(externalActorProjections).where(and(
+          eq(externalActorProjections.id, payload.projectionId), eq(externalActorProjections.provider, "slack"),
+          eq(externalActorProjections.appRegistrationId, event.appRegistrationId), eq(externalActorProjections.installId, event.installId),
+          eq(externalActorProjections.workspaceId, event.workspaceId), eq(externalActorProjections.externalActorId, payload.externalActorId),
+          inArray(externalActorProjections.actorKind, ["human", "guest", "remote", "unknown"]),
+        )).limit(2);
+        if (retained.length === 1) currentActors.push(retained[0]!);
+      }
+      if (currentActors.length === 0) throw new Error("External projection actor authority is not current");
+      if (currentActors.length !== 1) return null;
+      const currentActor = currentActors[0]!;
+      if (event.provider === "slack" && currentActor.actorKind === "bot" && sourceInstall?.providerBotId === currentActor.externalActorId) {
+        // A late installation change can make a previously accepted bot our
+        // own. The install row is share-locked through this terminal decision.
+        await executor.update(externalInboundEvents).set(terminalEraseWithoutMessage(event, "dead", "provider_self_echo_without_link", commitAt))
+          .where(eq(externalInboundEvents.id, event.id));
+        return { kind: "blocked" as const, eventId: event.id, reason: "provider_self_echo_without_link" };
+      }
+      if (payload.fallbackAuthor && (currentActor.actorKind === "bot"
+        || currentActor.identityKind !== (payload.fallbackAuthor === "anonymous" ? "anonymous" : "provider_actor"))) return null;
+      const provisionalProfile = Boolean(payload.fallbackAuthor) || historicalProfile || (event.provider === "slack" && currentActor.actorKind === "unknown"
+        && currentActor.displayName === currentActor.externalActorId);
+      if (provisionalProfile && !historicalProfile && payload.fallbackAuthor !== "anonymous"
+        && commitAt.getTime() < event.receivedAt.getTime() + SLACK_PROFILE_WAIT_MS) {
+        commitBlockReason = "external_actor_profile_unavailable";
+        return null;
+      }
+      if (payload.schema === INBOUND_PAYLOAD_SCHEMA_V4 && (event.provider !== "slack" || currentActor.actorKind !== "bot")) {
+        commitBlockReason = "bot_actor_authority_mismatch";
+        return null;
+      }
+      if (provisionalProfile) {
+        resolvedAgentMentions.length = 0;
+        resolvedHumanMentions.length = 0;
+      }
+      const canonicalInput = {
         executor,
         channelId: target.channel.id,
         content: unavailableAttachment
-          ? appendAttachmentUnavailableMarker(agentRenderedContent)
-          : agentRenderedContent,
+          ? appendAttachmentUnavailableMarker(historicalProfile || payload.fallbackAuthor ? payload.content : agentRenderedContent, event.provider)
+          : historicalProfile || payload.fallbackAuthor ? payload.content : agentRenderedContent,
         createdAt: new Date(payload.createdAt),
-        projectionId: payload.projectionId,
+        projectionId: currentActor.id,
         provider: event.provider,
-        appRegistrationId: event.appRegistrationId,
-        installId: event.installId,
+        appRegistrationId: operationAuthority.appRegistrationId,
+        installId: operationAuthority.installId,
         workspaceId: event.workspaceId,
         workspaceName: sourceInstall?.workspaceName ?? null,
         externalActorId: payload.externalActorId,
         externalConversationId: event.providerConversationId,
         externalMessageId: payload.providerMessageId,
-        actorProjectionRevision: payload.actorProjectionRevision,
-      });
+        actorProjectionRevision: currentActor.projectionRevision,
+        identityKind: payload.fallbackAuthor === "anonymous" ? "anonymous" as const : "provider_actor" as const,
+      };
+      const result = payload.fallbackAuthor
+        ? await insertSlackFallbackAuthorMessage(canonicalInput, { inboundEventId: event.id,
+          leaseOwner: input.leaseOwner, leaseGeneration: claim.leaseGeneration, at: commitAt,
+          sourcePlaintext: plaintext, kind: payload.fallbackAuthor })
+        : historicalProfile
+        ? await insertSlackHistoricalAuthorMessage(canonicalInput, { inboundEventId: event.id,
+          leaseOwner: input.leaseOwner, leaseGeneration: claim.leaseGeneration, at: commitAt, sourcePlaintext: plaintext })
+        : provisionalProfile
+        ? await insertSlackProvisionalProfileMessage(canonicalInput, { receivedAt: event.receivedAt, now: commitAt })
+        : await insertCanonicalExternalMessage(canonicalInput);
 
       // Mint real Raft mention rows for provider-side mention tokens that
       // resolve to a Raft principal. Before this, external_projection messages
@@ -1663,7 +2231,7 @@ export async function processExternalInboundEventOnce(input: {
       // never notify a linked human or wake an agent — fail-closed by
       // omission (task #221, yezizp directive: match normal Raft mention
       // semantics, no fail-closed).
-      const mentionedProviderUserIds = [...new Set(
+      const mentionedProviderUserIds = provisionalProfile ? [] : [...new Set(
         [...payload.content.matchAll(SLACK_NATIVE_USER_MENTION)].map((match) => match[1]!),
       )].slice(0, 50);
 
@@ -1688,7 +2256,7 @@ export async function processExternalInboundEventOnce(input: {
         handle: string;
         notifiableAtSend: boolean;
       }[] = [];
-      if (event.provider === "slack") {
+      if (event.provider === "slack" && !provisionalProfile) {
         for (const mention of await resolveSlackPlainTextMentions(
           executor,
           payload.content,
@@ -1767,7 +2335,7 @@ export async function processExternalInboundEventOnce(input: {
                   Boolean(face.scopeParentChannelId))
               : []
           : [];
-      if (authorFollowFaces.length > 0) {
+      if (!provisionalProfile && authorFollowFaces.length > 0) {
         const [parentAuthor] = await executor.select({
           senderType: messages.senderType,
           senderId: messages.senderId,
@@ -1851,14 +2419,20 @@ export async function processExternalInboundEventOnce(input: {
           notifiableAtSend: true,
         }))).onConflictDoNothing();
       }
-      await recordSlackInboundExternalMentionFacts({
-        executor,
-        event,
-        messageId: result.message.id,
-        providerUserIds: mentionedProviderUserIds,
-        botUserId: sourceInstall?.botUserId ?? null,
-        now: commitAt,
-      });
+      // A provisional, historical or fallback author's body is written without
+      // picked members' labels, so it has no member facts. A duplicate keeps
+      // the facts its first commit recorded.
+      if (!provisionalProfile && result.kind === "created") {
+        await recordSlackInboundExternalMentionFacts({
+          executor,
+          event,
+          messageId: result.message.id,
+          content: result.message.content,
+          spans: providerRendered.spans,
+          botUserId: sourceInstall?.botUserId ?? null,
+          now: commitAt,
+        });
+      }
       const [messageLink] = await executor.insert(externalMessageLinks).values({
         provider: event.provider,
         installId: event.installId,
@@ -1911,7 +2485,17 @@ export async function processExternalInboundEventOnce(input: {
           updatedAt: commitAt,
         }).where(inArray(externalAttachmentMessageFacts.id, unavailableFacts.map((fact) => fact.id)));
       }
+      // Count prior bot messages with an agent mention, including messages
+      // whose wake was suppressed. The current message and all mention rows
+      // remain visible; human notifications are unaffected.
+      const botWakeLimited = event.provider === "slack" && currentActor.actorKind === "bot"
+        && (mentionTargetRows.some(row => row.targetType === "agent") || resolvedAgentMentions.length > 0)
+        && await slackBotWakeIsLimited({ db: executor, projectionId: currentActor.id,
+          registrationId: operationAuthority.appRegistrationId, installId: operationAuthority.installId,
+          workspaceId: event.workspaceId, providerConversationId: event.providerConversationId,
+          bindingId: operationAuthority.bindingId, messageId: result.message.id, now: commitAt });
       await recordInboxFactsForPersistedMessages([result.message], {
+        suppressAgentDelivery: provisionalProfile || botWakeLimited,
         executor,
         channel: target.channel,
         // resolveTargetChannel locks the permission-facing binding anchor,
@@ -1930,17 +2514,36 @@ export async function processExternalInboundEventOnce(input: {
       });
       if (inboundCanonicalCommitHookForTests) await inboundCanonicalCommitHookForTests();
       const status = result.kind === "duplicate" ? "duplicate" : "committed";
-      await executor.update(externalInboundEvents).set(terminalErase(event, status, result.message.id, commitAt))
+      committedContent = status === "committed" ? { messageId: result.message.id, content: result.message.content, previousContent: null } : null;
+      await executor.update(externalInboundEvents).set({ ...terminalErase(event, status, result.message.id, commitAt),
+        ...(payload.fallbackAuthor ? { outcomeReason: `provider_inbound_fallback_${payload.fallbackAuthor}` }
+          : botWakeLimited ? { outcomeReason: "provider_bot_wake_rate_limited" } : {}) })
         .where(eq(externalInboundEvents.id, event.id));
       return { kind: status, eventId: event.id, messageId: result.message.id };
     });
   } catch (error) {
+    if (error instanceof ConfirmedHistoricalReceiptMissing) {
+      await terminalizeLeaseWithoutMessage(input.db, claim, input.leaseOwner, claim.leaseGeneration,
+        "dead", error.reason, commitAt, durableSlack && claim.provider === "slack");
+      console.warn("[SlackBridge] historical dependency discarded", { event: "server.slack_bridge.history.discarded",
+        direction: "provider_inbound", operation: "message", bindingId: claim.bindingId, operationId: claim.id, reason: error.reason });
+      return { kind: "blocked", eventId: claim.id, reason: error.reason };
+    }
     if (error instanceof ExternalInboundTargetUnavailableError) {
       await releaseClaim(commitBlockReason);
       return { kind: "blocked", eventId: claim.id, reason: commitBlockReason };
     }
+    // The bound channel is converting: back to the queue, retried after it.
+    if (error instanceof ChannelConversionInProgressError) {
+      await releaseClaim("channel_conversion_in_progress");
+      return { kind: "blocked", eventId: claim.id, reason: "channel_conversion_in_progress" };
+    }
     const actorRevoked = error instanceof Error
       && error.message === "External projection actor authority is not current";
+    if (actorRevoked && claim.provider === "slack") {
+      await releaseClaim("external_actor_authority_unavailable");
+      return { kind: "blocked", eventId: claim.id, reason: "external_actor_authority_unavailable" };
+    }
     if (actorRevoked) {
       await terminalizeLeaseWithoutMessage(
         input.db,
@@ -1949,8 +2552,7 @@ export async function processExternalInboundEventOnce(input: {
         claim.leaseGeneration,
         "revoked",
         "external_actor_authority_revoked",
-        commitAt,
-      );
+        commitAt, durableSlack && claim.provider === "slack");
       return { kind: "blocked", eventId: claim.id, reason: "external_actor_authority_revoked" };
     }
     await releaseClaim("canonical_commit_failed");
@@ -1958,9 +2560,16 @@ export async function processExternalInboundEventOnce(input: {
   }
 
   if (committed) {
-    if (committed.kind === "committed" && input.dependencies.onMessageCommitted) {
+    // Its links to first-party objects (#proj-workspace:#336): a new message's
+    // or an edit's, after the commit, never awaited; nothing for text without
+    // an address on Raft's hosts.
+    if (committed.kind === "committed" && committedContent?.messageId === committed.messageId) recordMessageReferences(committedContent);
+    const onCommitted = payload.schema === INBOUND_EDIT_PAYLOAD_SCHEMA
+      ? input.dependencies.onMessageEdited
+      : input.dependencies.onMessageCommitted;
+    if (committed.kind === "committed" && onCommitted) {
       try {
-        await input.dependencies.onMessageCommitted({
+        await onCommitted({
           eventId: committed.eventId,
           messageId: committed.messageId,
         });
@@ -1985,8 +2594,7 @@ export async function processExternalInboundEventOnce(input: {
       claim.leaseGeneration,
       "dead",
       commitBlockReason,
-      commitAt,
-    );
+      commitAt, durableSlack && claim.provider === "slack");
   } else {
     await releaseClaim(commitBlockReason);
   }
@@ -1998,6 +2606,13 @@ export function createExternalInboundWorkerRuntime(input: {
   leaseOwner: string;
   dependencies?: ExternalInboundWorkerDependencies | null;
   intervalMs?: number;
+  /** Enable only after the mixed-version rollout barrier has been verified. */
+  durableSlackMode?: boolean;
+  /** Production runtime reads the durable switch from this database on every tick. */
+  slackRolloutDb?: Database;
+  onResult?(result: ExternalInboundWorkerResult): void;
+  /** A tick that throws; a tick aborted by stop() is not reported. */
+  onError?(error: unknown): void;
 }) {
   const intervalMs = input.intervalMs ?? 1_000;
   if (!Number.isSafeInteger(intervalMs) || intervalMs <= 0) {
@@ -2008,16 +2623,39 @@ export function createExternalInboundWorkerRuntime(input: {
   let controller: AbortController | null = null;
   const tick = () => {
     if (running) return;
-    controller = new AbortController();
-    running = processExternalInboundEventOnce({
-      db: input.db,
-      leaseOwner: input.leaseOwner,
-      dependencies: input.dependencies,
-      signal: controller.signal,
-    }).catch(() => undefined).finally(() => {
-      running = null;
-      controller = null;
-    });
+    const tickController = new AbortController();
+    controller = tickController;
+    const signal = tickController.signal;
+    const rollout = input.slackRolloutDb
+      ? readSlackIngressRollout(input.slackRolloutDb).then(state => state.mode)
+      : Promise.resolve(input.durableSlackMode ? "verified_active" : "legacy");
+    running = rollout.then(mode => {
+      if (signal.aborted) return;
+      if (mode === "legacy") {
+        // Preserve the landed worker's error/reporting behavior while disabled.
+        return processExternalInboundEventOnce({ db: input.db, leaseOwner: input.leaseOwner,
+          dependencies: input.dependencies, signal })
+          .then(result => input.onResult?.(result))
+          .catch((error: unknown) => { if (!signal.aborted) input.onError?.(error); });
+      }
+      const calls = [
+        ...(mode === "verified_active" ? Array.from({ length: 4 }, () => processExternalInboundEventOnce({ db: input.db,
+          leaseOwner: input.leaseOwner, dependencies: input.dependencies, signal,
+          durableSlackMode: true, providerScope: "slack" })) : []),
+        processExternalInboundEventOnce({ db: input.db, leaseOwner: input.leaseOwner,
+          dependencies: input.dependencies, signal, providerScope: "other" }),
+      ];
+      // fanout-ok: at most four ordered Slack claims and one legacy-provider claim.
+      return Promise.allSettled(calls).then(results => {
+      for (const result of results) {
+        if (result.status === "fulfilled") {
+          try { input.onResult?.(result.value); }
+          catch (error) { if (!signal.aborted) input.onError?.(error); }
+        } else if (!signal.aborted) input.onError?.(result.reason);
+      }
+      });
+    }, (error: unknown) => { if (!signal.aborted) input.onError?.(error); })
+      .finally(() => { running = null; controller = null; });
   };
   return {
     start() {

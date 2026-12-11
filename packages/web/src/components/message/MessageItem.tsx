@@ -1,14 +1,29 @@
+import { ArtifactMessageRefs, ArtifactSavedAttachments, useArtifactAttachmentMenu } from "../../apps/artifacts";
+import { ProfileDescription } from "./ProfileDescription";
+import { channelAnnouncementNoticeLine } from "../channel/channelAnnouncementNotice";
+import { trackMessageAction, messageMenuSurface } from "../../analytics/entries";
+import { MessageLinkCardsProvider, useMessageLinkCards } from "./useMessageLinkCards";
+import { serverReadsMessageLinks } from "./linkCardRead";
+import {
+  InlineAudioKeepAliveContext,
+  keepInlineAudioPlaying,
+  resumeKeptInlineAudio,
+} from "../../utils/inlineAudioKeepAlive";
 import Tooltip from "../ui/Tooltip";
-import { memo, useCallback, useEffect, useMemo, useRef, useState, Children } from "react";
-import type { ChangeEvent, MouseEvent, PointerEvent as ReactPointerEvent, ReactNode, TouchEvent } from "react";
-import { createPortal } from "react-dom";
+import { lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazyDeferred } from "../../boot/deferredUi";
+import { loadedModule } from "../../boot/sharedModule";
+import { loadTaskHandoffCard } from "../task/taskHandoffCardChunk";
+import { loadMessageCardBody } from "./messageCardBodyChunk";
+import { loadForwardedBundleRouteCard } from "./forwardedBundleRouteCardChunk";
+import type { ChangeEvent, FocusEvent as ReactFocusEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent, PointerEvent as ReactPointerEvent, ReactNode, TouchEvent } from "react";
 import { useIntl } from "react-intl";
 import type { IntlShape } from "react-intl";
-import { Copy, MessageCirclePlus, MessageCircleOff, Download, ClipboardCheck, Play, Pause, Volume2, CheckCircle, RotateCcw, Link, Bookmark, BookmarkMinus, Languages, AlertTriangle, Plus, Eye, Music } from "lucide-react";
+import { Copy, Download, Play, Pause, Volume2, SquareCheckBig, Link, Bookmark, BookmarkMinus, Languages, AlertTriangle, Plus, Eye, Music, Paperclip, ListChecks, SquareDashedText, RefreshCw, MessageSquareDot, TextQuote } from "lucide-react";
 import {
   Badge,
+  Button,
   Card,
-  ContextMenuPopup,
   MessageAttachmentDiffAddition,
   MessageAttachmentDiffDeletion,
   MessageAttachmentDiffSummary,
@@ -22,13 +37,12 @@ import {
   MessageItemFooter,
   MessageItemGutter,
   MessageItemHeader,
-  MessageItemInlineStatus,
   MessageItemMeta,
   MessageItemSender,
   MessageItemSenderButton,
+  MessageItemSenderGroup,
   MessageItemTime,
   MessageItemSavedIndicator,
-  MessageItemSearchMatch,
   MessageItemTranslationAction,
   MessageItemTranslationFailedStatus,
   MessageItemTranslationOriginal,
@@ -36,8 +50,17 @@ import {
   MessageItemTranslationRetryAction,
   MessageItemTranslationStatus,
   MessageMultiSelectCheckbox,
-  MessageReferenceChip,
-  MessageReferenceText,
+  MessageReactionAddButton,
+  MessageReactionChip,
+  MessageReactionCount,
+  MessageReactionGlyph,
+  MessageReactionQuickRow,
+  MessageReactionTooltipContent,
+  MessageReactionTooltipMeta,
+  MessageReactionTooltipName,
+  MessageReactionTooltipNameText,
+  MessageReactionTooltipNames,
+  MessageReactionTooltipSeparator,
   MessageVideoPreview,
   MessageVideoPreviewAction,
   MessageVideoPreviewFailureAction,
@@ -46,7 +69,8 @@ import {
   MessageVideoPreviewFailureTitle,
   MessageVideoPreviewFallback,
   MessageVideoPreviewMedia,
-  PopoverPopup,
+  Popover,
+  PopoverContent,
   PreviewCard,
   PreviewCardContent,
   PreviewCardTrigger,
@@ -57,120 +81,169 @@ import {
   SystemMessageTime,
   TaskChip,
   TaskStatusIcon,
-  ThreadIcon,
+  Tooltip as RaftTooltip,
+  TooltipTrigger,
   toast,
+  useToast,
   buildMessageImageGalleryRows,
   MessageImageGalleryRow,
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuItemLabel,
 } from "@botiverse/raft-ui";
-import type { Components } from "react-markdown";
+import {
+  ThreadIcon,
+  FollowThreadIcon,
+  UnfollowThreadIcon,
+  ReopenTaskIcon,
+} from "@botiverse/ricons";
+import {
+  MessageItemDelegatedAvatar,
+  MessageItemDelegatedBy,
+  MessageItemDelegatedByName,
+} from "@botiverse/raft-ui/wip";
+import { delegatedByOf, isRetractedMessage } from "./delegatedMessage";
+import type { DelegatedBy } from "./delegatedMessage";
+import { delegatedReceiptsOf, joinedNotForwardedOf } from "../../assistant/delegatedReceipt";
+import { isWeChatConnectedNotice } from "../../assistant/wechatNotice";
+import { readTaskHandoffNotice } from "../task/taskHandoffNotice";
+import type { TaskHandoffNotice, TaskHandoffTimeline } from "../task/taskHandoffNotice";
+import { useTaskPartyIdentity } from "../task/useTaskPartyIdentity";
+
+const DelegatedReceiptLines = lazyDeferred(() =>
+  import("../../assistant/DelegatedReceiptLines").then((mod) => ({ default: mod.DelegatedReceiptLines })),
+);
+const WeChatConnectedNotice = lazyDeferred(() =>
+  import("../../assistant/WeChatConnectedNotice").then((mod) => ({ default: mod.WeChatConnectedNotice })),
+);
+const LazyTaskHandoffCard = lazy(loadTaskHandoffCard);
+const ReadOnlyMessageAttachments = lazyDeferred(() => import("./ReadOnlyMessageAttachments"));
+const LazyMessageCardBody = lazy(loadMessageCardBody);
+const LazyForwardedBundleRouteCard = lazy(loadForwardedBundleRouteCard);
 
 // Shared across renders — never created inside a component (task #709).
 import { useStore } from "zustand";
 import {
-  createRaftBareTaskRefRegex,
-  createRaftChannelRefRegex,
-  createRaftChannelThreadRefRegex,
-  createRaftDmRefRegex,
-  createRaftDmThreadRefRegex,
-  createRaftMalformedDmKindRefRegex,
-  createRaftMessageRefRegex,
-  createRaftStructuredUserRefRegex,
-  createRaftUserRefRegex,
-  formatRaftRefTarget,
+  buildWholeMessageQuoteExcerpt,
+  extractQuoteReplyPreviewText,
+  isSubConversationType,
   messageReactionActorsDiscussion,
   messageRef as canonicalMessageRef,
-  parseRaftPermalink,
-  parseRaftRefTarget,
-  resolveRaftMentionHandle,
+  WORKER_V1_FEATURE_FLAG_KEY,
 } from "@botiverse/raft-shared";
 import type {
   ActionCardMetadata,
+  AttachmentPreviewSummaryData,
   ExternalActorKind,
   ExternalMessageAuthorProjection,
-  RaftRefTarget,
   ReactionActorRef,
   SyncScopeKey,
+  parseRaftPermalink,
 } from "@botiverse/raft-shared";
 import { useMessageStore } from "../../store/messageStore";
 import type { Message, MessageAttachment, MessageMention } from "../../store/messageStore";
-import { ActionCard } from "../actions/ActionCard";
+import { readHistoryLimitedError } from "../../store/hiddenHistoryStore";
+import type { ContextCanonicalTarget } from "../../store/hiddenHistoryStore";
+import { loadThreadRefContext } from "../../utils/threadRefContext";
+import { ActionCard } from "../actions/DeferredActionCard";
+import { offersMessageTaskActions } from "../task/taskChannelWrite";
 import { toRuiTaskStatus } from "../task/taskStatusUi";
 import { useAuthStore } from "../../store/authStore";
 import type { Channel } from "../../store/channelStore";
 import { useAgentDisplayState, useAgentStore } from "../../store/agentStore";
 import type { Agent } from "../../store/agentStore";
 import type { ServerMember } from "../../store/serverStore";
-import type { ChannelExternalMember, ChannelHuman } from "../../hooks/useChannelMembers";
+import type { ChannelExternalMember } from "../../hooks/useChannelMembers";
 import { useChannelStore } from "../../store/channelStore";
-import { useMachineStore } from "../../store/machineStore";
+import { findStoredChannel } from "../../store/storedChannel";
 
 import { useTaskStore } from "../../store/taskStore";
 import type { Task } from "../../store/taskStore";
 // Parked with its render site below — see the note there.
-// import TaskChipList from "../task/TaskChipList";
+import TaskChipList from "../task/TaskChipList";
+import { CreateTaskDialog } from "../task/DeferredCreateTaskDialog";
+import { openTaskConversationDialog, useOpenTask } from "../task/useOpenTask";
 import { isThreadFollowed, useThreadStore } from "../../store/threadStore";
+import { resolveMessageLinkIds } from "../../store/threadLinkIds";
+import { loadConversationIdentity } from "../../utils/messagePlace";
+import { OpenThreadContext, useEnclosingThreadMarkUnread } from "./threadUnreadHold";
+import { useMessageMenuMarkUnread } from "./messageMenuMarkUnread";
+import { useEnclosingThreadFollowCommand } from "./threadFollowCommand";
 import type { OpenThreadRequest, ThreadSummary } from "../../store/threadStore";
 import type { ThreadRepliesScope } from "../../store/threadRepliesReadModel";
 import { hasInlineThreadReplySurface, InlineThreadReplies } from "./InlineThreadReplies";
+import { AgentReplyingHint } from "./AgentTypingLine";
+import { WorkerEndedRecordRow } from "./WorkerEndedRecordRow";
+import { WORKER_ENDED_RECORD_SUBTYPE } from "./conversationWorkerState";
 import { useSavedStore } from "../../store/savedStore";
 import { useSelectionStore } from "../../store/selectionStore";
 import { useAppNavigate, buildMessagePermalink } from "../../hooks/useAppNavigate";
 import { useProfileStore } from "../../store/profileStore";
 import { setCachedAgentProfile } from "../profile/profileFallbackCache";
 import { useServerStore } from "../../store/serverStore";
+import { useRaftPermalinkHostnames } from "../../store/raftAppHosts";
+import { useActorFallback } from "../../store/localTables/useActorFallback";
 import { useTranslationStore } from "../../store/translationStore";
 import type { PreferredTranslationDisplay, TranslationEntry } from "../../store/translationStore";
 import { useLegacyTaskPanelStore } from "../../store/legacyTaskPanelStore";
 import {
+  getMessageAvatarSizeClass,
   getMessageBodyFontSizeClass,
   getMessageBodyFontSizeStyle,
   getMessageMetaSizeClass,
   getMessageNameSizeClass,
+  getMessageTimeSizeClass,
   useAppearanceStore,
 } from "../../store/appearanceStore";
 import api from "../../api/client";
+import { downloadAttachmentById, useAttachmentDownloading } from "./downloadAttachment";
 import { useImageLightboxStore } from "../../store/imageLightboxStore";
 import type { LightboxCommentContext } from "../../store/imageLightboxStore";
 import QuotedMessagePermalinkPreview from "./QuotedMessagePermalinkPreview";
+import { QuoteReplyBlocks } from "./QuoteReplyBlocks";
+import { emitSelectedTextQuote } from "./selectedTextQuote";
+import type { QuoteReplyAuthorType } from "./selectedTextQuote";
+import { useQuoteJumpPassageHighlight } from "./useJumpToQuotedMessage";
 import {
   extractFirstQuotedMessagePermalink,
-  matchesUnavailableQuotedPermalink,
 } from "./quotedMessagePermalink";
-import MentionLink from "./MentionLink";
 import { GalleryImageItem } from "./GalleryImageItem";
-import { PermalinkReferenceChip } from "./PermalinkReferenceChip";
-import ProfilePreviewCardContent from "./ProfilePreviewCardContent";
+import { WRAPPED_CHIP_PRESS_CLASS } from "./clickableAffordance";
+import ProfilePreviewCardContent from "./DeferredProfilePreviewCardContent";
 import ExternalIdentityPreviewCard from "./ExternalIdentityPreviewCard";
+import { externalSenderPresentation, formatExternalProviderLabel } from "./externalIdentityPresentation";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
+import { TimelineRevealTime } from "./TimelineRevealTime";
 import { useRefreshingMediaUrl } from "../../hooks/useRefreshingMediaUrl";
 import { agentModelLabel, useShowAgentModelName } from "../../utils/agentModelName";
 import { useCatalogModelLabel } from "../../store/modelLabelCatalogStore";
+import AppBadge from "../agent/AppBadge";
 import StatusDot from "../ui/StatusDot";
 import type { StatusDotProps } from "../ui/StatusDot";
 import { formatAgentDisplayStateText } from "../../utils/activity";
 import AvatarSlot from "../ui/AvatarSlot";
 import ContextMenuDivider from "../ui/ContextMenuDivider";
-import MenuItem from "../ui/MenuItem";
+import { ViewContextMenuGroup } from "../agentContextView/ViewContextMenuGroup";
+import { openAgentContextViewFor } from "../agentContextView/agentContextViewState";
 import DismissBackdrop from "../ui/DismissBackdrop";
+import { DeferredEmojiPickerPanel as EmojiPickerPanel } from "../ui/PickerPanelDeferred";
 import { isAudioPreviewAttachment, isDiffPatchAttachment, isDocumentPreviewAttachment, isVideoPreviewAttachment } from "./attachmentPreview";
-import type { DiffAttachmentPreview, DocumentAttachmentPreview } from "./attachmentPreview";
-import MarkdownContent, {MarkdownCode, MarkdownLink} from "../markdown/MarkdownContent";
-import { isCustomProtocolHref } from "../markdown/CustomProtocolLink";
-import { MessageReadReceiptScopeProvider } from "./messageReadReceiptScope";
-import type { MessageReadReceiptScope } from "./messageReadReceiptScope";
+import type { DiffAttachmentPreview } from "./attachmentPreview";
 import { projectReadReceipt } from "../../store/readReceiptDomain";
 import { useReadReceiptStore } from "../../store/readReceiptStore";
-import { fetchAttachmentPreviewSummary } from "./attachmentPreviewSummaryCache";
+import { DmReadStatusLine } from "./MessageReadStatusLine";
+import { selectIsAgentDmSurface, selectIsDmSurface } from "../../store/channelDmSurface";
+import { fetchAttachmentPreviewCardSummary } from "./attachmentPreviewSummaryCache";
 import { fetchInlineAttachmentUrls } from "./inlineAttachmentUrlCache";
 import { openDocumentPreview } from "./openDocumentPreview";
 import { openMediaPreview } from "./openMediaPreview";
 import { useMediaPreviewStore } from "../../store/mediaPreviewStore";
 import { useDocumentPreviewStore } from "../../store/documentPreviewStore";
-import { DOCUMENT_PREVIEW_LABEL_ID, INLINE_AUDIO_PREVIEW_CARD_CLASS } from "./attachmentPreviewSurfaces";
+import { DOCUMENT_PREVIEW_LABEL_ID, INLINE_AUDIO_PREVIEW_CARD_CLASS } from "./attachmentPreviewLabels";
 import { parseTimestampLabel, setPendingVideoSeek } from "./attachmentCommentAnchors";
-import { useAttachmentCommentsEnabled } from "./useAttachmentCommentsEnabled";
 import {
-  READ_RECEIPTS_FEATURE_FLAG_KEY,
+  DM_MAIN_TIMELINE_LAB_FEATURE_FLAG_KEY,
   useServerFeatureFlag,
 } from "../../store/serverFeatureFlags";
 import {
@@ -186,9 +259,17 @@ import { AttachmentCommentRefChip } from "./AttachmentCommentRefChip";
 import { shouldShowGroupedMessageHeader } from "./messageGrouping";
 import type { MessageGroupState } from "./messageGrouping";
 import { MessageHoverToolbar } from "./MessageHoverToolbar";
+import { MessageToolbarFocusProxy, RowTooltip } from "./RowHoverChrome";
+import { useRowHoverActivation } from "./useRowHoverActivation";
+import { recordReactionUsage } from "./reactionFavorite";
+import { useToolbarQuickReaction } from "./useToolbarQuickReaction";
+import { MessageForwardContext } from "./messageForwardContext";
+import { MessageSelectIntentContext } from "./messageSelectIntent";
+import { ForwardIcon } from "./messageForwardIcon";
+import { MessageSelectTextDrawer } from "./DeferredMessageSelectTextDrawer";
+import { getForwardableMessages } from "./forwardSelectionUtils";
 import { AttachmentChip } from "./AttachmentChip";
 import { AttachmentMetaText } from "./AttachmentMetaText";
-import ReadOnlyMessageAttachments from "./ReadOnlyMessageAttachments";
 import { getHumanDepartureLabel } from "../member/humanMembershipStatus";
 import {
   buildImageInlineFallbackKey,
@@ -203,92 +284,111 @@ import {
 } from "./urlImageFallback";
 import { ThreadRepliesBadge } from "./ThreadRepliesBadge";
 import CollapsibleMessageContent from "./CollapsibleMessageContent";
-
-import { formatReminderReceiptContentTitle, formatReminderReceiptTime, formatReminderReceiptTooltip, splitReminderReceiptFireAtTokens } from "../../utils/reminderReceiptTime";
+import { MessageContentClampLinesContext } from "./messageContentClamp";
+import { readMessageCard } from "./messageCardRead";
+import { formatReminderReceiptContentTitle, formatReminderReceiptTooltip, splitReminderReceiptFireAtTokens } from "../../utils/reminderReceiptTime";
+import { ReminderReceiptFireAtTime } from "./ReminderReceiptFireAtTime";
 import { resolveMessageSenderMember } from "../../utils/messageSenderMember";
-import { isRaftUploadedHumanAvatarUrl } from "../../utils/humanAvatar";
-import type { TimeFormatOptions } from "../../utils/timeFormatting";
+import { humanAvatarSource as avatarSourceOf, isRaftUploadedHumanAvatarUrl } from "../../utils/humanAvatar";
 import {
   buildThreadRefHandoffPath,
   captureThreadRouteAuthorityGuard,
   findThreadRefParentChannel,
   resolveThreadTargetByShortId,
+  threadRefMissingParentNotice,
 } from "../../utils/threadRefNavigation";
-import type {
-  ThreadRefIntent,
-  ThreadRouteTarget,
-} from "../../utils/threadRefNavigation";
-import { MESSAGE_MARKDOWN_REHYPE_PLUGINS, messageMarkdownRemarkPlugins } from "./messageMarkdownSecurity";
-import { highlightThreadSearchInTree, normalizeThreadSearchQuery } from "./threadSearch";
-import {
-  messageTokenNode,
-  plainTextOf,
-  replaceLinksInTree,
-  replaceTokensInTree,
-} from "./remarkMessageTokens";
-import type { TextTokenMatcher } from "./remarkMessageTokens";
-import { repairGeneratedMarkdown, unwrapDmKindStrikethrough } from "./repairGeneratedMarkdown";
-import type { Root as MdastRoot } from "mdast";
-import type { VFile } from "vfile";
-import { QUICK_REACTION_EMOJIS } from "./reactionConstants";
+import type { ThreadRefIntent, ThreadRefMissingParentNotice, ThreadRouteTarget } from "../../utils/threadRefNavigation";
+import { useSearchHitMarkStore } from "../../store/searchHitMarkStore";
 import ReactionGlyph from "./ReactionGlyph";
-import { useFloatingOverlayPosition } from "../ui/useFloatingOverlayPosition";
-import { placeTouchMessageContextMenu } from "./messageContextMenuPosition";
-import { isForwardedBundleMetadata } from "./ForwardedBundleCard";
-import type { ForwardedBundleAttachmentSnapshot, ForwardedBundleItem } from "./ForwardedBundleCard";
-import ForwardedBundleRouteCard from "./ForwardedBundleRouteCard";
+import { QuickReactionButtons } from "./QuickReactionButtons";
+import { QUICK_REACTION_BAR_POPUP_CLASS } from "./reactionConstants";
+import {
+  ANCHORED_MENU_CLASS,
+  POINT_MENU_COLLISION_AVOIDANCE,
+  TRIGGER_MENU_COLLISION_AVOIDANCE,
+  cancelUnmanagedPopoverDismiss,
+  useAnchorHiddenClose,
+} from "../ui/useAnchorHiddenClose";
+import { capturePointAnchor } from "../ui/popupAnchor";
+import type { PopupAnchorTarget } from "../ui/popupAnchor";
+import { MESSAGE_MENU_ITEM_SELECTOR, nextMessageMenuItem } from "./messageMenuKeyboard";
+import { isForwardedBundleMetadata } from "./forwardedBundleMetadata";
+import type { ForwardedBundleAttachmentSnapshot, ForwardedBundleItem } from "./forwardedBundleMetadata";
 import { openConversationAgentActivity, openConversationAgentProfile } from "../../utils/profilePanelUrl";
-import { formatMemberRole } from "../../utils/memberRoleLabel";
-import { findDmByPeer } from "../../utils/refTarget";
+import { isViewerServerGuest, originServerNames } from "../../utils/memberOrigin";
+import type { MemberOrigin } from "../../utils/memberOrigin";
+import { AvatarOriginCorner } from "../member/MemberLabelParts";
+import { useSenderOrigin } from "./useSenderOrigin";
+import { taskRefKey } from "../../utils/refTarget";
+import { openTaskByChannelNumber } from "../../utils/openTaskRef";
 import { dispatchSenderMentionInsert } from "./senderMentionInsert";
+import { isDomNode, isElementNode, isHTMLElementNode, useOwnerTimers, useOwnerWindow } from "../../utils/ownerDocument";
+import { isTextEditableElement } from "../../utils/keyboardShortcuts";
+import { copyTextToClipboard } from "../../utils/selectMarkdown";
+import { isChatNewWindowClick, openThreadInWindowOrWarn } from "../../features/objectWindows";
+import { useObjectWindow } from "../../features/objectWindows/objectWindowContext";
 import { dismissLayerProps } from "../ui/dismissLayer";
+import { useMessageTouchTaps } from "./useMessageTouchTaps";
+import { longPressOwnerProps, startsInTooltipLongPress } from "../../lib/longPressOwner";
+import { useReactionBarPressOutside } from "./useReactionBarPressOutside";
+import type { MessageTapPoint } from "./useMessageTouchTaps";
+import { useShortcutLayer } from "../../features/shortcuts/useShortcutLayer";
+import { useDetailSlotThreadOpener } from "../layout/detailSlotThread";
+import { MESSAGE_AVATAR_OFFSET } from "./composerHost";
+import { MessageMarkdownBody } from "./MessageMarkdownBody";
+import type { MessageMarkdownRefProps } from "./MessageMarkdownBody";
+import { useOpenRaftPermalink } from "./useOpenRaftPermalink";
+import { taskNumberSigil } from "./messageMarkdownRefs";
+import type { MentionEntry } from "./messageMarkdownRefs";
+import { externalMentionSpansOf, NO_EXTERNAL_MENTION_SPANS } from "./externalMentionSpans";
+import { LinkCardBoundary } from "./LinkCardBoundary";
+import { messageCardFallbackText } from "../../utils/messageCardFallbackText";
+import { mediaControlsCrashGuardProps } from "../../utils/desktopMediaControls";
+
+export type { MentionEntry };
 
 // raft-ui's task status ids are kebab-case; slock's are snake_case.
 
+// A message followed by a reply surface or badge ends flush: the body and its
+// last Markdown block drop their bottom margin (a code block keeps 1px for its
+// edge), so the follower sits at the rhythm the ending matrix defines. Every
+// rule ends in a tag or attribute of the block itself, never a bare
+// `:last-child`: WebKit tests an unanchored `> :last-child` against every
+// element and then restyles whole subtrees whenever any last child changes
+// (no-unanchored-structural guard).
+const FOLLOWED_BODY_ENDING = [
+  "group-data-[followed-by]/message:mb-0",
+  "group-data-[followed-by]/message:[&>:last-child>p:last-child]:mb-0",
+  "group-data-[followed-by]/message:[&>:last-child>ul:last-child]:mb-0",
+  "group-data-[followed-by]/message:[&>:last-child>ol:last-child]:mb-0",
+  "group-data-[followed-by]/message:[&>:last-child>blockquote:last-child]:mb-0",
+  "group-data-[followed-by]/message:[&>:last-child>h1:last-child]:mb-0",
+  "group-data-[followed-by]/message:[&>:last-child>h2:last-child]:mb-0",
+  "group-data-[followed-by]/message:[&>:last-child>h3:last-child]:mb-0",
+  "group-data-[followed-by]/message:[&>:last-child>h4:last-child]:mb-0",
+  "group-data-[followed-by]/message:[&>:last-child>h5:last-child]:mb-0",
+  "group-data-[followed-by]/message:[&>:last-child>h6:last-child]:mb-0",
+  "group-data-[followed-by]/message:[&>:last-child>img:last-child]:mb-0",
+  "group-data-[followed-by]/message:[&>:last-child>[data-slot=separator]:last-child]:mb-0",
+  "group-data-[followed-by]/message:[&>:last-child>[data-md-table]:last-child]:mb-0",
+  "group-data-[followed-by]/message:[&>:last-child>[data-mermaid-status]:last-child]:mb-0",
+  "group-data-[followed-by]/message:[&>:last-child>[data-code-block]:last-child]:mb-px",
+  "group-data-[followed-by]/message:[&>:last-child>:last-child_li:last-child]:mb-0",
+].join(" ");
+
 const REACTION_PICKER_EVENT = "raft:message-reaction-picker-open";
-const REACTION_PICKER_WIDTH = 224;
-const REACTION_PICKER_HEIGHT = 42;
-const REACTION_PICKER_VIEWPORT_MARGIN = 8;
-const QUICK_REACTION_GLYPH_SIZE = 18;
+// A double tap opens the bar at the finger: it keeps this far from the tap
+// point, above it (below when there is no room above), so the finger never
+// covers it and the click the browser derives from the second tap can't land
+// on one of its reactions.
+const REACTION_PICKER_TAP_CLEARANCE = 24;
+// Defence in depth for that click: the bar's reactions ignore activation this
+// long after a double tap opened it, and a press outside it that is no touch
+// (the mouse events the browser derives from the taps) doesn't close it.
+const REACTION_PICKER_TAP_SHIELD_MS = 400;
 const SENDER_AVATAR_LONG_PRESS_MS = 500;
 const SENDER_AVATAR_LONG_PRESS_MOVE_TOLERANCE_PX = 10;
-function ThreadSearchFragmentHighlight({ children }: { children?: ReactNode }) {
-  return (
-    <MessageItemSearchMatch data-testid="thread-search-fragment-highlight">
-      {children}
-    </MessageItemSearchMatch>
-  );
-}
 
-function highlightThreadSearchInlineCode(
-  children: ReactNode,
-  query: string | undefined,
-): ReactNode {
-  const normalizedQuery = normalizeThreadSearchQuery(query ?? "");
-  if (!normalizedQuery) return children;
-
-  return Children.map(children, (child) => {
-    if (typeof child !== "string") return child;
-
-    const lowerText = child.toLocaleLowerCase();
-    const fragments: ReactNode[] = [];
-    let cursor = 0;
-    let matchIndex = lowerText.indexOf(normalizedQuery);
-    while (matchIndex !== -1) {
-      fragments.push(child.slice(cursor, matchIndex));
-      const matchEnd = matchIndex + normalizedQuery.length;
-      fragments.push(
-        <ThreadSearchFragmentHighlight key={`${matchIndex}:${matchEnd}`}>
-          {child.slice(matchIndex, matchEnd)}
-        </ThreadSearchFragmentHighlight>,
-      );
-      cursor = matchEnd;
-      matchIndex = lowerText.indexOf(normalizedQuery, cursor);
-    }
-    fragments.push(child.slice(cursor));
-    return fragments;
-  });
-}
 
 function buildOptimisticReactionMessage(
   message: Message,
@@ -391,38 +491,38 @@ function mergeReactionResponsePreservingPending(
   return merged;
 }
 
-function ReactionCount({ count }: { count: number }) {
-  const previousCountRef = useRef(count);
-  const [animationKey, setAnimationKey] = useState(0);
+// A failed toggle flashes the orange-soft problem wash over either fill.
+const REACTION_FAILURE_FLASH_CLASS = "bg-warning-soft data-pressed:bg-warning-soft";
+// MessageReactionChip's metrics, for the inert chip of a read-only viewer.
+const READ_ONLY_REACTION_CHIP_CLASS = "inline-flex h-6 min-w-0 max-w-full items-center gap-1 overflow-hidden whitespace-nowrap rounded-chip pl-1.5 pr-2 text-callout leading-none text-foreground";
 
-  // animation-key bump pattern: functional updater bumps an internal counter
-  // (NOT derived from count — it's a change-event counter used to retrigger
-  // CSS animation on key change). `previousCountRef` guard ensures only real
-  // count transitions bump. The rule's "compute during render" suggestion
-  // cannot express this (the key is animation state, not derived data).
-  useEffect(() => {
-    if (previousCountRef.current === count) return;
-    previousCountRef.current = count;
-    // oxlint-disable-next-line react-doctor/no-adjust-state-on-prop-change
-    setAnimationKey((key) => key + 1);
-  }, [count]);
-
+/** The reactors of one reaction in raft-ui's reaction tooltip parts. */
+function ReactionReactorsTooltipBody({
+  emoji,
+  visibleNames,
+  hiddenCount,
+}: {
+  emoji: string;
+  visibleNames: string[];
+  hiddenCount: number;
+}) {
+  const { formatMessage } = useIntl();
+  if (visibleNames.length === 0) return <span className="block leading-5">{emoji}</span>;
   return (
-    <span
-      key={animationKey}
-      className={`font-mono text-mono-meta font-bold tabular-nums ${animationKey > 0 ? "reaction-count-bump" : ""}`}
-    >
-      {count}
-    </span>
+    <MessageReactionTooltipNames>
+      {visibleNames.map((name, index) => (
+        <MessageReactionTooltipName key={`${emoji}-${index}-${name}`}>
+          <MessageReactionTooltipNameText>{name}</MessageReactionTooltipNameText>
+          {index < visibleNames.length - 1 || hiddenCount > 0 ? (
+            <MessageReactionTooltipSeparator className="pe-[0.3em]">,</MessageReactionTooltipSeparator>
+          ) : null}
+        </MessageReactionTooltipName>
+      ))}
+      {hiddenCount > 0 && (
+        <MessageReactionTooltipMeta>{formatMessage({ id: "message.messageItem.reactionHiddenMore" }, { count: hiddenCount })}</MessageReactionTooltipMeta>
+      )}
+    </MessageReactionTooltipNames>
   );
-}
-
-export interface MentionEntry {
-  displayName: string;
-  /** `external` = linked provider member — never linkable, renders as text. */
-  type: "agent" | "user" | "external";
-  id: string;
-  agent?: Agent;
 }
 
 // External-origin text has no Raft mention authority of its own: free text such
@@ -432,38 +532,8 @@ export interface MentionEntry {
 // referentially stable so MessageMarkdownBody remains memo-friendly.
 const EXTERNAL_MESSAGE_MENTION_MAP = new Map<string, MentionEntry>();
 
-/** Build a lookup map of all mentionable names → display info */
-export function buildMentionMap(
-  agents: Agent[],
-  humans: ServerMember[],
-  channelAgents: Agent[] = [],
-  channelHumans: ChannelHuman[] = [],
-): Map<string, MentionEntry> {
-  const map = new Map<string, MentionEntry>();
-  for (const agent of [...agents, ...channelAgents]) {
-    map.set(agent.name, {
-      displayName: agent.displayName || agent.name,
-      type: "agent",
-      id: agent.id,
-      agent,
-    });
-  }
-  for (const human of humans) {
-    map.set(human.name, {
-      displayName: human.displayName || human.name,
-      type: "user",
-      id: human.userId,
-    });
-  }
-  for (const human of channelHumans) {
-    map.set(human.name, {
-      displayName: human.displayName || human.name,
-      type: "user",
-      id: human.id,
-    });
-  }
-  return map;
-}
+// A message body's names, kept in a module the composer can load without this one (mentionLabel.ts).
+export { buildMentionMap } from "./mentionLabel";
 
 function buildStructuredMentionMap(mentions: MessageMention[] | undefined): Map<string, MentionEntry> {
   const map = new Map<string, MentionEntry>();
@@ -477,780 +547,6 @@ function buildStructuredMentionMap(mentions: MessageMention[] | undefined): Map<
     });
   }
   return map;
-}
-
-const mentionIdentityMapCache = new WeakMap<Map<string, MentionEntry>, Map<string, MentionEntry>>();
-
-function buildMentionIdentityMap(mentionMap: Map<string, MentionEntry>): Map<string, MentionEntry> {
-  const cached = mentionIdentityMapCache.get(mentionMap);
-  if (cached) return cached;
-  const map = new Map<string, MentionEntry>();
-  for (const entry of mentionMap.values()) {
-    map.set(`${entry.type}:${entry.id}`, entry);
-  }
-  mentionIdentityMapCache.set(mentionMap, map);
-  return map;
-}
-
-function getRaftRefProp(node: any, prop: string): string | undefined {
-  const value = node?.properties?.[prop] ?? node?.properties?.[`data-${prop.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`];
-  return typeof value === "string" ? value : undefined;
-}
-
-/** Render message content as Markdown with @mention and #channel highlighting.
-    Hook-named: it memoizes the markdown components map and handlers (task #709),
-    and is called exactly once, unconditionally, inside MessageMarkdownBody. */
-function useRenderMessageMarkdown(
-  content: string,
-  channels: Channel[],
-  mentionMap: Map<string, MentionEntry>,
-  structuredMentionMap: Map<string, MentionEntry>,
-  onNavigateChannel: (channel: Channel) => void,
-  onNavigateDm: (channel: Channel) => void,
-  onNavigateAgent: (agentId: string) => void,
-  onNavigateHuman: (userId: string) => void,
-  onNavigateExternal: ((profile: ExternalMessageAuthorProjection) => void) | undefined,
-  onNavigateComputer: (machineId: string) => void,
-  onOpenThread?: (intent: ThreadRefIntent) => void | Promise<void>,
-  resolvingThreadRefKey?: string | null,
-  onOpenTaskRef?: (taskNumber: number) => void,
-  onOpenMessageRef?: (channel: Channel, messageId: string, threadParentShortId: string | null) => void | Promise<void>,
-  onOpenPermalink?: (href: string) => void,
-  currentServerSlug?: string,
-  refAuthorityServerSlug?: string,
-  threadRefAuthorityUnavailable = false,
-  knownTaskNumbers?: Set<number>,
-  taskByNumber?: ReadonlyMap<number, Task>,
-  timeFormatOptions: TimeFormatOptions = {},
-  threadSearchHighlightQuery?: string,
-  formatMessage?: IntlShape["formatMessage"],
-  channelParticipantAgentsById?: ReadonlyMap<string, Agent>,
-  channelParticipantMembersById?: ReadonlyMap<string, ServerMember>,
-  channelParticipantExternalsById?: ReadonlyMap<string, ChannelExternalMember>,
-  unavailableQuotedPermalinkUrl?: string | null,
-  mentionsDisplayOnly = false,
-) {
-  // Inline task refs render rui's inline `TaskChip` when the referenced task is
-  // loaded in the client store. The chip is designed for running text —
-  // borderless and body-sized — so a mixed line (#mention-mix) keeps its
-  // baseline; it reads the same `task-status-*` tokens as every other surface,
-  // so the status colour still matches (task-status unification).
-  // Unknown tasks keep a neutral badge so the chip never claims a status it
-  // does not know.
-  //
-  // The inline badge shows the status icon + `#N` and deliberately NOT the
-  // assignee: the badge sits inside the sender's sentence, and an `@name`
-  // there reads as a mention the author never wrote (task #1252 — "等 #211
-  // @peng 做完", where @peng came from the badge). The footer badge is not
-  // inside a sentence and keeps the assignee; the task detail shows it too.
-  //
-  // No Tooltip wrapper here on purpose: the footer badge's tooltip mounts a
-  // base-ui trigger with an auto-generated id, and the evidence contract in
-  // tests/taskRefChannelScope.evidence.test.tsx requires the rendered ref
-  // markup to be byte-identical across renders of the same number.
-  const renderTaskBadge = useCallback((taskNumber: number) => {
-    const task = taskByNumber?.get(taskNumber);
-    if (!task) return null;
-    return (
-      <TaskChip
-        variant="inline"
-        status={toRuiTaskStatus(task.status)}
-        data-status={task.status}
-        data-testid="message-task-ref-badge"
-        render={
-          <a
-            href="#"
-            className="cursor-default"
-            data-message-affordance="open-linked-task"
-            onClick={(e) => {
-              e.preventDefault();
-              onOpenTaskRef?.(taskNumber);
-            }}
-          >
-            <TaskStatusIcon status={toRuiTaskStatus(task.status)} />
-            <span className="shrink-0">{taskNumberSigil(task.taskNumber)}</span>
-          </a>
-        }
-      />
-    );
-  }, [taskByNumber, onOpenTaskRef]);
-  // Task #762: every ref below is recognised on the parsed markdown tree
-  // (remarkMessageTokens), so code, links and escapes are skipped by the
-  // parser itself. Matchers run in this order; each sees only the text the
-  // earlier ones left alone, which is the precedence the old placeholders
-  // enforced (thread refs before mentions, `dm:@peer` before `@peer`).
-  const messageRefsPlugin = useMemo(() => {
-    const channelNameSet = new Set(channels.map((c) => c.name.toLowerCase()));
-    const crossServerAuthority = !!refAuthorityServerSlug
-      && !!currentServerSlug
-      && refAuthorityServerSlug !== currentServerSlug;
-    let mentionIdentityMap: Map<string, MentionEntry> | null = null;
-    const resolveMentionByIdentity = (type: "agent" | "user" | "external", id: string) => {
-      mentionIdentityMap ??= buildMentionIdentityMap(mentionMap);
-      return mentionIdentityMap.get(`${type}:${id}`);
-    };
-    const plain = (text: string) => messageTokenNode("span", text);
-    const raftRefAnchor = (target: RaftRefTarget, label: string) =>
-      messageTokenNode("a", label, {
-        dataRaftRefKind: target.kind,
-        dataRaftRefTarget: formatRaftRefTarget(target),
-      });
-    const mentionAnchor = (name: string, entry: MentionEntry) => {
-      const resolvedMention = resolveMentionByIdentity(entry.type, entry.id);
-      const visibleLabel = resolvedMention?.displayName ? `@${resolvedMention.displayName}` : `@${name}`;
-      return messageTokenNode("a", visibleLabel, {
-        dataMention: name,
-        dataMentionType: entry.type,
-        dataMentionId: entry.id,
-      });
-    };
-
-    const matchers: TextTokenMatcher[] = [
-      // `<target>` refs. `\<target>` is the escape: it stays literal text and
-      // no later matcher may claim part of it.
-      {
-        pattern: /<([^<>\n]+)>/g,
-        replace: (match, { escaped }) => {
-          const target = parseRaftRefTarget(match[1]);
-          if (!target) return false;
-          if (escaped) return plain(match[0]);
-          return raftRefAnchor(target, formatRaftRefTarget(target));
-        },
-      },
-      {
-        pattern: createRaftMessageRefRegex(),
-        replace: (match) => {
-          const [, channelName, threadParentShortId, messageId] = match;
-          const target = parseRaftRefTarget(
-            threadParentShortId
-              ? `#${channelName}:${threadParentShortId} msg=${messageId}`
-              : `#${channelName} msg=${messageId}`,
-          );
-          return target ? raftRefAnchor(target, formatRaftRefTarget(target)) : false;
-        },
-      },
-      // Thread refs MUST run before the mention matchers: `dm:@peer(:shortId)?`
-      // contains `@peer`, and letting mentions claim it first breaks the ref
-      // into `dm:` + mention chip (+ `:shortId`) — the production regression
-      // where `dm:@artin:1f1def75` stopped being clickable.
-      {
-        pattern: createRaftChannelThreadRefRegex(),
-        replace: (match) => {
-          const [text, chanName, shortId] = match;
-          if (threadRefAuthorityUnavailable) return plain(text);
-          if (!channelNameSet.has(chanName.toLowerCase()) && !crossServerAuthority) return false;
-          const chan = channels.find((c) => c.name.toLowerCase() === chanName.toLowerCase() && (c.type === "channel" || c.type === "private" || c.type === "joint"));
-          return messageTokenNode("a", `#${chanName}:${shortId}`, {
-            dataThreadRef: shortId,
-            dataThreadParent: crossServerAuthority ? "" : chan?.id || "",
-            dataThreadParentName: chanName,
-          });
-        },
-      },
-      {
-        pattern: createRaftDmThreadRefRegex(),
-        replace: (match) => {
-          const [text, peerName, shortId] = match;
-          if (threadRefAuthorityUnavailable) return plain(text);
-          const dm = findDmByPeer(channels, peerName);
-          // Unresolvable refs must read identically to the source — claim the
-          // whole token as plain text instead of letting the mention matcher
-          // chip `@peer` out of it.
-          if (!dm && !crossServerAuthority) return plain(text);
-          return messageTokenNode("a", `dm:@${peerName}:${shortId}`, {
-            dataThreadRef: shortId,
-            dataThreadParent: crossServerAuthority ? "" : dm?.id || "",
-            dataThreadParentName: crossServerAuthority ? peerName : dm?.name || peerName,
-            dataThreadParentType: "dm",
-          });
-        },
-      },
-      // Bare `dm:@peer` refs: claim the whole token (same preemption rule) and
-      // render through the raft-ref anchor path, which navigates to the DM.
-      {
-        pattern: createRaftDmRefRegex(),
-        replace: (match) => {
-          const [text, peerName] = match;
-          if (!findDmByPeer(channels, peerName)) return plain(text);
-          return raftRefAnchor({ kind: "dm", peerName }, text);
-        },
-      },
-      // `dm:@name~bot` (unknown peer kind) is not a ref: keep it plain text so
-      // neither `dm:@name` nor the mention matcher turns it into another target.
-      { pattern: createRaftMalformedDmKindRefRegex(), replace: (match) => plain(match[0]) },
-      // A selected mention is an identity-backed entity, not a fresh username
-      // guess. Keep it mentionable after left-boundary edits such as
-      // `草案@Mona` and before CJK suffixes such as `@Mona的`; a Latin right
-      // boundary still prevents a stale `@Mona` entity from claiming `@Monica`.
-      ...[...structuredMentionMap].flatMap(([name, entry]): TextTokenMatcher[] => {
-        const pattern = createRaftStructuredUserRefRegex(name);
-        return pattern ? [{ pattern, replace: () => mentionAnchor(name, entry) }] : [];
-      }),
-      // Free text still uses the conservative grammar so emails/package-like
-      // strings never become notifications merely because a directory name
-      // happens to match.
-      {
-        pattern: createRaftUserRefRegex(),
-        replace: (match) => {
-          const [, prefix, token] = match;
-          const resolved = resolveRaftMentionHandle(
-            token,
-            (name) => structuredMentionMap.has(name) || mentionMap.has(name),
-          );
-          if (!resolved) return false; // Not a known name — keep as plain text
-          const entry = structuredMentionMap.get(resolved.handle) ?? mentionMap.get(resolved.handle);
-          if (!entry) return false;
-          return [
-            { type: "text", value: prefix },
-            mentionAnchor(resolved.handle, entry),
-            { type: "text", value: resolved.suffix },
-          ];
-        },
-      },
-      // "task #205" always links; bare "#205" only if it's a known task.
-      {
-        pattern: createRaftBareTaskRefRegex(),
-        replace: (match) => {
-          const [, prefix, taskKeyword, taskNumber] = match;
-          if (!taskKeyword && !knownTaskNumbers?.has(Number(taskNumber))) return false;
-          return [
-            { type: "text", value: `${prefix}${taskKeyword ?? ""}` },
-            messageTokenNode("a", `#${taskNumber}`, { dataTaskRef: taskNumber }),
-          ];
-        },
-      },
-      // #channel refs: only a known channel becomes a link.
-      {
-        pattern: createRaftChannelRefRegex(),
-        replace: (match) => {
-          const [, name] = match;
-          if (!channelNameSet.has(name.toLowerCase())) return false;
-          return messageTokenNode("a", `#${name}`, { dataChannel: name });
-        },
-      },
-    ];
-
-    return () => (tree: MdastRoot, file: VFile) => {
-      repairGeneratedMarkdown(tree, file);
-      unwrapDmKindStrikethrough(tree, file);
-      replaceLinksInTree(tree, (link) => {
-        // `[label](<target>)` and `<dm:@peer>`: the parser made these links,
-        // and only the angle-bracket forms are refs (`[x](#general)` is not).
-        const source = file.value ? String(file.value).slice(link.position?.start.offset ?? 0, link.position?.end.offset ?? 0) : "";
-        const isLabelled = /\]\(<[^<>\n]+>\)$/.test(source);
-        const isAutolink = source === `<${link.url}>`;
-        if (!isLabelled && !isAutolink) return null;
-        const target = parseRaftRefTarget(link.url);
-        if (!target) return null;
-        return raftRefAnchor(target, isLabelled ? plainTextOf(link) : formatRaftRefTarget(target));
-      });
-      replaceTokensInTree(tree, matchers, file);
-      highlightThreadSearchInTree(tree, threadSearchHighlightQuery ?? "");
-    };
-  }, [
-    channels, mentionMap, structuredMentionMap, knownTaskNumbers, threadRefAuthorityUnavailable,
-    refAuthorityServerSlug, currentServerSlug, threadSearchHighlightQuery,
-  ]);
-  const remarkPlugins = useMemo(
-    () => messageMarkdownRemarkPlugins(messageRefsPlugin),
-    [messageRefsPlugin],
-  );
-
-  // Chat body shares its visual styling (code blocks, lists, headings, table,
-  // etc.) with attachment preview via BASE_MARKDOWN_COMPONENTS in
-  // MarkdownContent. We override only the elements that need chat-specific
-  // behavior — `a` (mentions / channel refs / task refs / thread refs /
-  // raft permalinks) and `span` (reminder receipts).
-  // stdrc 2026-05-08 #proj-uiux:6110c1ce (task #137).
-  const markdownComponents = useMemo(() => ({
-    code: ({ children, className }) => (
-      <MarkdownCode className={className}>
-        {className
-          ? children
-          : highlightThreadSearchInlineCode(children, threadSearchHighlightQuery)}
-      </MarkdownCode>
-    ),
-    // Links — handle @mention, #channel, and regular URLs
-    a: ({ href, children, node }) => {
-          const raftRefTarget = getRaftRefProp(node, "dataRaftRefTarget");
-          if (raftRefTarget) {
-            const target = parseRaftRefTarget(raftRefTarget);
-            if (!target) return <span>{children}</span>;
-
-            if (target.kind === "user") {
-              const entry = structuredMentionMap.get(target.name) ?? mentionMap.get(target.name);
-              if (!entry) return <span>{children}</span>;
-              if (mentionsDisplayOnly) return renderDisplayOnlyMention(children);
-              return (
-                <MentionLink
-                  mentionType={entry.type}
-                  mentionId={entry.id}
-                  fallbackLabel={target.name}
-                  fallbackAgent={entry.type === "agent" ? channelParticipantAgentsById?.get(entry.id) : undefined}
-                  fallbackMember={entry.type === "user" ? channelParticipantMembersById?.get(entry.id) : undefined}
-                  fallbackExternal={entry.type === "external" ? channelParticipantExternalsById?.get(entry.id) : undefined}
-                  onNavigateAgent={onNavigateAgent}
-                  onNavigateHuman={onNavigateHuman}
-                  onNavigateExternal={onNavigateExternal}
-                >
-                  {children}
-                </MentionLink>
-              );
-            }
-
-            if (target.kind === "computer") {
-              return (
-                <MessageReferenceChip
-                  variant="link"
-                  className="cursor-default"
-                  render={
-                    <a data-testid={`computer-reference-${target.machineId}`}
-                      href="#"
-                      onClick={(event) => {
-                        event.preventDefault();
-                        onNavigateComputer(target.machineId);
-                      }}>
-                      {children}
-                    </a>
-                  }
-                />
-              );
-            }
-
-            if (target.kind === "app") {
-              return (
-                <Tooltip content={formatMessage?.({ id: "message.messageItem.appReferenceOnly" })}>
-                <MessageReferenceText
-                  variant="primary"
-                                    render={
-                    <span data-testid={`app-reference-${target.appId}`} />}>
-                  {children}
-                </MessageReferenceText>
-                </Tooltip>
-              );
-            }
-
-            if (target.kind === "channel" || target.kind === "channel-thread" || target.kind === "message") {
-              const crossServerAuthority = !!refAuthorityServerSlug
-                && !!currentServerSlug
-                && refAuthorityServerSlug !== currentServerSlug;
-              const channel = channels.find(
-                (entry) =>
-                  entry.name.toLowerCase() === target.channelName.toLowerCase() &&
-                  (entry.type === "channel" || entry.type === "private" || entry.type === "joint"),
-              );
-              const crossServerThreadTarget = crossServerAuthority
-                && (target.kind === "channel-thread" || (target.kind === "message" && !!target.threadParentShortId));
-              if (!channel && !crossServerThreadTarget) return <span>{children}</span>;
-
-              if (target.kind === "channel") {
-                if (!channel) return <span>{children}</span>;
-                return (
-                  <MessageReferenceChip
-                    variant="accent"
-                    className="cursor-default"
-                    render={
-                      <a href="#"
-                        onClick={(e) => {
-                          e.preventDefault();
-                          onNavigateChannel(channel);
-                        }}>
-                        {children}
-                      </a>
-                    }
-                  />
-                );
-              }
-
-              if (target.kind === "channel-thread") {
-                if (threadRefAuthorityUnavailable) return <span>{children}</span>;
-                if (!onOpenThread) return <span>{children}</span>;
-                const routeServerSlug = refAuthorityServerSlug ?? currentServerSlug;
-                if (!routeServerSlug) return <span>{children}</span>;
-                const parentChannelId = crossServerAuthority ? null : channel?.id ?? null;
-                const threadRefKey = `${routeServerSlug}:${target.channelName.toLowerCase()}:${target.threadShortId.toLowerCase()}`;
-                const isResolvingThreadRef = resolvingThreadRefKey === threadRefKey;
-                return (
-                  <MessageReferenceChip
-                    variant="link"
-                    className={`${isResolvingThreadRef ? "cursor-wait opacity-80" : "cursor-default"}`}
-                    render={
-                      <a href="#"
-                        aria-busy={isResolvingThreadRef}
-                        onClick={(e) => {
-                          e.preventDefault();
-                          if (isResolvingThreadRef) return;
-                          void onOpenThread({
-                            serverSlug: routeServerSlug,
-                            parentChannelName: target.channelName,
-                            parentChannelId,
-                            shortId: target.threadShortId,
-                          });
-                        }}>
-                        <span>{children}</span>
-                        {isResolvingThreadRef ? (
-                          <Spinner size="xs" className="ml-1 align-[-1px]" aria-label={formatMessage?.({ id: "common.loadingLabel" })} />
-                        ) : null}
-                      </a>
-                    }
-                  />
-                );
-              }
-
-              if (target.threadParentShortId && onOpenThread) {
-                if (threadRefAuthorityUnavailable) return <span>{children}</span>;
-                const routeServerSlug = refAuthorityServerSlug ?? currentServerSlug;
-                if (!routeServerSlug) return <span>{children}</span>;
-                return (
-                  <MessageReferenceText
-                    variant="primary"
-                    className="cursor-default"
-                    render={
-                      <a href="#"
-                        onClick={(e) => {
-                          e.preventDefault();
-                          void onOpenThread({
-                            serverSlug: routeServerSlug,
-                            parentChannelName: target.channelName,
-                            parentChannelId: crossServerAuthority ? null : channel?.id ?? null,
-                            shortId: target.threadParentShortId!,
-                            focusedMessageId: target.messageId,
-                          });
-                        }}>
-                        {children}
-                      </a>
-                    }
-                  />
-                );
-              }
-
-              if (!onOpenMessageRef) return <span>{children}</span>;
-              if (!channel) return <span>{children}</span>;
-              return (
-                <MessageReferenceText
-                  variant="primary"
-                  className="cursor-default"
-                  render={
-                    <a href="#"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        void onOpenMessageRef?.(channel, target.messageId, target.threadParentShortId);
-                      }}>
-                      {children}
-                    </a>
-                  }
-                />
-              );
-            }
-
-            if (target.kind === "dm" || target.kind === "dm-thread") {
-              const crossServerAuthority = !!refAuthorityServerSlug
-                && !!currentServerSlug
-                && refAuthorityServerSlug !== currentServerSlug;
-              const dm = findDmByPeer(channels, target.peerName);
-              if (!dm && !(crossServerAuthority && target.kind === "dm-thread")) return <span>{children}</span>;
-              if (target.kind === "dm") {
-                if (!dm) return <span>{children}</span>;
-                return (
-                  <MessageReferenceChip
-                    variant="accent"
-                    className="cursor-default"
-                    render={
-                      <a href="#"
-                        onClick={(e) => {
-                          e.preventDefault();
-                          onNavigateDm(dm);
-                        }}>
-                        {children}
-                      </a>
-                    }
-                  />
-                );
-              }
-              if (!onOpenThread) return <span>{children}</span>;
-              if (threadRefAuthorityUnavailable) return <span>{children}</span>;
-              const routeServerSlug = refAuthorityServerSlug ?? currentServerSlug;
-              if (!routeServerSlug) return <span>{children}</span>;
-              return (
-                <MessageReferenceChip
-                  variant="link"
-                  className="cursor-default"
-                  render={
-                    <a href="#"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        void onOpenThread({
-                          serverSlug: routeServerSlug,
-                          parentChannelName: crossServerAuthority ? target.peerName : dm!.name,
-                          parentChannelType: "dm",
-                          parentChannelId: crossServerAuthority ? null : dm!.id,
-                          shortId: target.threadShortId,
-                        });
-                      }}>
-                      {children}
-                    </a>
-                  }
-                />
-              );
-            }
-
-            if (target.kind === "task" && onOpenTaskRef) {
-              const taskBadge = renderTaskBadge(target.taskNumber);
-              if (taskBadge) return taskBadge;
-              return (
-                <a
-                  href="#"
-                  className="cursor-default"
-                  data-message-affordance="open-linked-task"
-                  onClick={(e) => {
-                    e.preventDefault();
-                    onOpenTaskRef(target.taskNumber);
-                  }}>
-                  <Badge variant="muted">{children}</Badge>
-                </a>
-              );
-            }
-
-            return <span>{children}</span>;
-          }
-
-          // @mention → clickable, navigates to agent or human detail
-          const mentionName = node?.properties?.dataMention as string | undefined;
-          if (mentionName) {
-            const mentionType = node?.properties?.dataMentionType as string | undefined;
-            const mentionId = node?.properties?.dataMentionId as string | undefined;
-
-            if (mentionsDisplayOnly) return renderDisplayOnlyMention(children);
-            if (!mentionId || (mentionType !== "agent" && mentionType !== "user" && mentionType !== "external")) {
-              return (
-                <span className="font-bold text-foreground underline decoration-foreground-hint decoration-[1.5px] underline-offset-[3px] select-text">
-                  {children}
-                </span>
-              );
-            }
-
-            return (
-              <MentionLink
-                mentionType={mentionType}
-                mentionId={mentionId}
-                fallbackLabel={mentionName}
-                fallbackAgent={mentionType === "agent" ? channelParticipantAgentsById?.get(mentionId) : undefined}
-                fallbackMember={mentionType === "user" ? channelParticipantMembersById?.get(mentionId) : undefined}
-                fallbackExternal={mentionType === "external" ? channelParticipantExternalsById?.get(mentionId) : undefined}
-                onNavigateAgent={onNavigateAgent}
-                onNavigateHuman={onNavigateHuman}
-                onNavigateExternal={onNavigateExternal}
-              >
-                {children}
-              </MentionLink>
-            );
-          }
-          // Thread reference → clickable, opens thread panel
-          const threadRef = node?.properties?.dataThreadRef as string | undefined;
-          if (threadRef && onOpenThread) {
-            if (threadRefAuthorityUnavailable) return <span>{children}</span>;
-            const parentId = node?.properties?.dataThreadParent as string | undefined;
-            const parentName = node?.properties?.dataThreadParentName as string | undefined;
-            const parentType = node?.properties?.dataThreadParentType === "dm" ? "dm" : "channel";
-            const routeServerSlug = refAuthorityServerSlug ?? currentServerSlug;
-            const crossServerAuthority = !!refAuthorityServerSlug
-              && !!currentServerSlug
-              && refAuthorityServerSlug !== currentServerSlug;
-            if (!routeServerSlug || !parentName || (!parentId && !crossServerAuthority)) {
-              return (
-                <MessageReferenceChip
-                  variant="link"
-                  className="opacity-60"
-                  render={
-                    <span />}>
-                  {children}
-                </MessageReferenceChip>
-              );
-            }
-            const threadRefKey = `${routeServerSlug}:${parentName.toLowerCase()}:${threadRef.toLowerCase()}`;
-            const isResolvingThreadRef = resolvingThreadRefKey === threadRefKey;
-            return (
-              <MessageReferenceChip
-                variant="link"
-                className={`${isResolvingThreadRef ? "cursor-wait opacity-80" : "cursor-default"}`}
-                render={
-                  <a href="#"
-                    aria-busy={isResolvingThreadRef}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      if (isResolvingThreadRef) return;
-                      void onOpenThread({
-                        serverSlug: routeServerSlug,
-                        parentChannelName: parentName,
-                        parentChannelType: parentType,
-                        parentChannelId: crossServerAuthority ? null : parentId,
-                        shortId: threadRef,
-                      });
-                    }}>
-                    <span>{children}</span>
-                    {isResolvingThreadRef ? (
-                      <Spinner size="xs" className="ml-1 align-[-1px]" aria-label={formatMessage?.({ id: "common.loadingLabel" })} />
-                    ) : null}
-                  </a>
-                }
-              />
-            );
-          }
-          // #channel → clickable, navigates to channel
-          const channelName = node?.properties?.dataChannel as string | undefined;
-          if (channelName) {
-            const channel = channels.find(
-              (c) => c.name.toLowerCase() === channelName.toLowerCase() && (c.type === "channel" || c.type === "private" || c.type === "joint")
-            );
-            if (!channel) {
-              return (
-                <MessageReferenceChip
-                  variant="accent"
-                  className="opacity-60"
-                  render={
-                    <span />}>
-                  {children}
-                </MessageReferenceChip>
-              );
-            }
-            return (
-              <MessageReferenceChip
-                variant="accent"
-                className="cursor-default"
-                render={
-                  <a href="#"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      onNavigateChannel(channel);
-                    }}>
-                    {children}
-                  </a>
-                }
-              />
-            );
-          }
-          // #205 → clickable, resolves a task in the current channel context.
-          // Task refs reuse the message-side task badge (task #662); unknown
-          // tasks keep a neutral badge that claims no status color.
-          const taskRef = node?.properties?.dataTaskRef as string | undefined;
-          if (taskRef && onOpenTaskRef) {
-            const taskNumber = Number(taskRef);
-            if (!Number.isInteger(taskNumber) || taskNumber <= 0) {
-              return (
-                <span className="opacity-60">
-                  <Badge variant="muted">{children}</Badge>
-                </span>
-              );
-            }
-            const taskBadge = renderTaskBadge(taskNumber);
-            if (taskBadge) return taskBadge;
-            return (
-              <a
-                href="#"
-                className="cursor-default"
-                data-message-affordance="open-linked-task"
-                onClick={(e) => {
-                  e.preventDefault();
-                  onOpenTaskRef(taskNumber);
-                }}>
-                <Badge variant="muted">{children}</Badge>
-              </a>
-            );
-          }
-          const raftPermalink = href
-            ? parseRaftPermalink(
-                href,
-                typeof window !== "undefined" ? window.location.hostname : undefined
-              )
-            : null;
-          if (href && raftPermalink) {
-            const quotedMessageUnavailable = matchesUnavailableQuotedPermalink(
-              href,
-              unavailableQuotedPermalinkUrl,
-              typeof window !== "undefined" ? window.location.hostname : undefined,
-            );
-            const channel = channels.find((entry) => entry.id === raftPermalink.channelId);
-            const channelLabel = quotedMessageUnavailable
-              ? (formatMessage
-                ? formatMessage({ id: "message.messageItem.unavailableLinkedMessage" })
-                : "Unavailable linked message")
-              : channel
-              ? channel.type === "dm"
-                ? `@${channel.peerDisplayName || channel.peerName || channel.name}`
-                : `#${channel.name}`
-              : (formatMessage
-                ? formatMessage({ id: "message.messageItem.linkedMessageFallback" })
-                : "linked message");
-            return (
-              <PermalinkReferenceChip
-                href={href}
-                quotedMessageUnavailable={quotedMessageUnavailable}
-                channelLabel={channelLabel}
-                onOpenPermalink={onOpenPermalink}
-              />
-            );
-          }
-          // Custom-protocol links (obsidian:// and friends, per the sanitize
-          // href allowlist) delegate to the canonical MarkdownLink, which
-          // confirms before handing off to the OS (task #734).
-          if (isCustomProtocolHref(href)) {
-            return <MarkdownLink href={href}>{children}</MarkdownLink>;
-          }
-          return (
-            <a
-              href={href}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-foreground-link underline decoration-2 underline-offset-2 hover:decoration-attention select-text"
-            >
-              {children}
-            </a>
-          );
-        },
-        // Reminder-receipt span: when ReactMarkdown sees `<span data-reminder-fire-at="...">...</span>`
-        // (rehypeRaw + sanitize lets that data attribute through), re-render
-        // with a humanized fire time + tooltip. Other `<span>`s pass through
-        // unchanged.
-        span: ({ children, node, ...props }) => {
-          const reminderFireAt = (node?.properties?.dataReminderFireAt
-            || node?.properties?.["data-reminder-fire-at"]) as string | undefined;
-          if (reminderFireAt) {
-            return (
-              <Tooltip content={formatReminderReceiptTooltip(reminderFireAt, timeFormatOptions)}>
-              <span
-                {...props}
-              >
-                {formatMessage
-                  ? formatReminderReceiptTime(reminderFireAt, formatMessage, new Date(), timeFormatOptions)
-                  : reminderFireAt}
-              </span>
-              </Tooltip>
-            );
-          }
-          return <span {...props}>{children}</span>;
-        },
-        mark: ({ children }) => (
-          <ThreadSearchFragmentHighlight>{children}</ThreadSearchFragmentHighlight>
-        ),
-      } as Components), [
-      threadSearchHighlightQuery, structuredMentionMap, mentionMap,
-      channelParticipantAgentsById, channelParticipantMembersById, channelParticipantExternalsById,
-      onNavigateAgent, onNavigateHuman, onNavigateExternal, onNavigateComputer, onNavigateChannel,
-      onNavigateDm, onOpenThread, onOpenMessageRef, onOpenTaskRef, onOpenPermalink,
-      formatMessage, channels, refAuthorityServerSlug, currentServerSlug,
-      threadRefAuthorityUnavailable, resolvingThreadRefKey, renderTaskBadge,
-      timeFormatOptions, unavailableQuotedPermalinkUrl, mentionsDisplayOnly,
-    ]);
-  return (
-    <MarkdownContent
-      source={content}
-      density="compact"
-      enableMermaid
-      remarkPlugins={remarkPlugins}
-      rehypePlugins={MESSAGE_MARKDOWN_REHYPE_PLUGINS}
-      components={markdownComponents}
-    />
-  );
 }
 
 function isPreviewableHtmlAttachment(att: NonNullable<Message["attachments"]>[number]): boolean {
@@ -1270,8 +566,9 @@ function isPreviewableAudioAttachment(att: NonNullable<Message["attachments"]>[n
   return isAudioPreviewAttachment(att);
 }
 
+// The card renders from the summary read only: kind plus the CSV stats line.
 interface DocumentAttachmentPreviewState {
-  preview: DocumentAttachmentPreview;
+  preview: Exclude<AttachmentPreviewSummaryData, { kind: "diff" }>;
   truncated: boolean;
 }
 
@@ -1360,7 +657,7 @@ function DocumentPreviewSummaryLine({ preview }: { preview: DocumentAttachmentPr
     const id = preview.truncated
       ? "message.messageItem.documentSummaryFirst"
       : "message.messageItem.documentSummaryPreview";
-    return <span className="min-w-0 truncate text-foreground-hint">{formatMessage({ id }, { rowCount: preview.preview.rows.length, columnCount: preview.preview.columnCount })}</span>;
+    return <span className="min-w-0 truncate text-foreground-hint">{formatMessage({ id }, { rowCount: preview.preview.rowsShown, columnCount: preview.preview.columnCount })}</span>;
   }
   if (preview.preview.kind === "markdown") {
     return <span className="min-w-0 truncate text-foreground-hint">{formatMessage({ id: "message.messageItem.markdownDocument" })}</span>;
@@ -1392,6 +689,8 @@ function AttachmentCard({
   isHtmlLoading,
   onClick,
   onDownload,
+  messageId,
+  conversationId,
 }: {
   attachment: NonNullable<Message["attachments"]>[number];
   isOptimistic: boolean;
@@ -1402,12 +701,19 @@ function AttachmentCard({
   isHtmlLoading: boolean;
   onClick: (attachment: NonNullable<Message["attachments"]>[number]) => void;
   onDownload: (attachment: NonNullable<Message["attachments"]>[number]) => void | Promise<void>;
+  /** The message and conversation the attachment is in (workspace Artifacts: Save as Artifact). */
+  messageId: string;
+  conversationId: string;
 }) {
   const { formatMessage } = useIntl();
   const handleClick = useCallback(() => onClick(attachment), [onClick, attachment]);
   const handleDownload = useCallback(() => {
     void onDownload(attachment);
   }, [onDownload, attachment]);
+  // Workspace Artifacts (S5, F14a): the ⋯ with Save as Artifact while it can
+  // be saved; nothing with the flag off. The "Saved as" lines go under the group.
+  const artifactContext = useMemo(() => ({ messageId, conversationId, onDownload: handleDownload }), [messageId, conversationId, handleDownload]);
+  const artifactMenu = useArtifactAttachmentMenu(attachment, artifactContext);
 
   const audioSecondaryDownload = useMemo(() => isAudio
     ? { onClick: handleDownload, label: formatMessage({ id: "message.messageItem.downloadFile" }, { filename: attachment.filename }), affordanceName: "audio-download" }
@@ -1430,7 +736,7 @@ function AttachmentCard({
       setDocumentPreview(null);
       return;
     }
-    void fetchAttachmentPreviewSummary(attachment.id)
+    void fetchAttachmentPreviewCardSummary(attachment.id)
       .then((data) => {
         if (cancelled || !data) return;
         if (data.status === "ok" && data.data.kind === "diff") {
@@ -1462,6 +768,7 @@ function AttachmentCard({
       <AttachmentChip
         attachment={attachment}
         isOptimistic={isOptimistic}
+        menu={artifactMenu}
         onClick={handleDownload}
         affordance="download"
         meta={<AttachmentMetaText label={attachment.mimeType || formatMessage({ id: "message.messageItem.metaPatch" })} sizeBytes={attachment.sizeBytes} />}
@@ -1475,6 +782,7 @@ function AttachmentCard({
       <AttachmentChip
         attachment={attachment}
         isOptimistic={isOptimistic}
+        menu={artifactMenu}
         loading={isHtmlLoading}
         loadingLabel={formatMessage({ id: "message.messageItem.openingPreview" })}
         onClick={handleClick}
@@ -1486,9 +794,9 @@ function AttachmentCard({
     );
   }
 
-  // Stryker disable next-line ConditionalExpression,LogicalOperator: shared card branch matrix predates audio; this PR's audio branch is covered by audioAttachmentPreview.behavior.test.tsx.
+  // Stryker disable next-line ConditionalExpression,LogicalOperator: shared card branch matrix predates audio; this PR's audio branch is covered by audioAttachmentPreview.behavior.test.tsx (removed in the 2026-11 web DOM test prune).
   const primaryIsPreview = isImage || isHtml || isVideo || isAudio;
-  // Stryker disable next-line ConditionalExpression: audio/non-preview click behavior is covered by audioAttachmentPreview.behavior.test.tsx; legacy image/html/video branches are covered elsewhere.
+  // Stryker disable next-line ConditionalExpression: audio/non-preview click behavior is covered by audioAttachmentPreview.behavior.test.tsx (removed in the 2026-11 web DOM test prune); legacy image/html/video branches are covered elsewhere.
   const primaryOnClick = primaryIsPreview ? handleClick : handleDownload;
   // Stryker disable next-line ConditionalExpression,StringLiteral: visual affordance labels for legacy branches are source-pinned; audio/file behavior is covered by DOM tests.
   const primaryAffordance = primaryIsPreview ? "preview" : "download";
@@ -1501,6 +809,7 @@ function AttachmentCard({
     <AttachmentChip
       attachment={attachment}
       isOptimistic={isOptimistic}
+      menu={artifactMenu}
       loading={isHtmlLoading}
       loadingLabel={formatMessage({ id: "message.messageItem.openingPreview" })}
       onClick={primaryOnClick}
@@ -1509,6 +818,26 @@ function AttachmentCard({
       meta={<AttachmentMetaText label={primaryMetaLabel} sizeBytes={attachment.sizeBytes} />}
       secondaryDownload={audioSecondaryDownload}
     />
+  );
+}
+
+function ScreenshotAttachmentSummary({ attachments }: { attachments: readonly MessageAttachment[] }) {
+  return (
+    <div
+      className="hidden"
+      data-select-screenshot-attachment-summary="true"
+      aria-hidden="true"
+    >
+      {attachments.map((attachment) => (
+        <span
+          key={attachment.id}
+          className="inline-flex min-w-0 max-w-full items-center gap-1.5 border border-line-hairline bg-fill-muted px-2 py-1 text-caption font-bold text-foreground"
+        >
+          <Paperclip size={12} className="shrink-0" />
+          <span className="truncate">{attachment.filename}</span>
+        </span>
+      ))}
+    </div>
   );
 }
 
@@ -1540,6 +869,7 @@ function InlineVideoAttachmentCard({
   const handleDownload = useCallback(() => {
     void onDownload(attachment);
   }, [onDownload, attachment]);
+  const downloading = useAttachmentDownloading(attachment.id);
 
   useEffect(() => {
     const node = containerRef.current;
@@ -1588,6 +918,7 @@ function InlineVideoAttachmentCard({
             title={formatMessage({ id: "message.messageItem.videoAttachmentTitle" }, { filename: attachment.filename })}
             src={inlineUrl}
             controls
+            {...mediaControlsCrashGuardProps("video")}
             playsInline
             preload="metadata"
             {...media.mediaEvents}
@@ -1616,7 +947,7 @@ function InlineVideoAttachmentCard({
                   onClick={media.retry}
                   aria-label={formatMessage({ id: "message.messageItem.retryVideoPreview" }, { filename: attachment.filename })}
                 >
-                  <RotateCcw size={13} />
+                  <RefreshCw size={13} />
                   {formatMessage({ id: "message.messageItem.videoRetry" })}
                 </MessageVideoPreviewFailureAction>
                 {downloadAction}
@@ -1628,6 +959,21 @@ function InlineVideoAttachmentCard({
         </MessageVideoPreviewFallback>
       )}
       {!isOptimistic && (
+        <>
+        {/* Our own download: Raft Desktop hides the native controls' download menu (crash guard,
+            utils/desktopMediaControls.ts), so the card offers it here, in the browser too.
+            Sits left of the Eye: the raft-ui action is pinned top-right, so shift one button (2rem) plus a 0.25rem gap. */}
+        <Tooltip content={formatMessage({ id: "message.messageItem.downloadFile" }, { filename: attachment.filename })}>
+        <MessageVideoPreviewAction
+          onClick={handleDownload}
+          aria-label={formatMessage({ id: "message.messageItem.downloadFile" }, { filename: attachment.filename })}
+          data-message-affordance="inline-video-download"
+          className="right-[calc(var(--control-embedded-inset)-1px+2.25rem)]"
+          aria-busy={downloading ? "true" : undefined}
+        >
+          {downloading ? <Spinner size="xs" aria-label={formatMessage({ id: "message.attachment.downloading" })} /> : <Download size={12} />}
+        </MessageVideoPreviewAction>
+        </Tooltip>
         <Tooltip content={formatMessage({ id: "message.messageItem.openInPreview" }, { filename: attachment.filename })}>
         <MessageVideoPreviewAction
           onClick={handleOpenPreview}
@@ -1637,6 +983,7 @@ function InlineVideoAttachmentCard({
           <Eye size={12} />
         </MessageVideoPreviewAction>
         </Tooltip>
+        </>
       )}
     </MessageVideoPreview>
     </Tooltip>
@@ -1654,15 +1001,27 @@ function formatAudioTimestamp(seconds: number) {
 function InlineAudioPlayer({
   filename,
   url,
+  keepAliveKey,
   mediaEvents,
 }: {
   filename: string;
   url: string;
+  /** Plays on while the row is unmounted (scrolled out of a virtual timeline). */
+  keepAliveKey: string;
   mediaEvents: ReturnType<typeof useRefreshingMediaUrl>["mediaEvents"];
 }) {
   const { formatMessage } = useIntl();
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [playing, setPlaying] = useState(false);
+  // Scrolled out of a virtual timeline while playing, the audio plays on
+  // (inlineAudioKeepAlive) until that timeline goes; back in view, this
+  // player takes it over.
+  const keepAliveScope = useContext(InlineAudioKeepAliveContext);
+  useLayoutEffect(() => {
+    const audio = audioRef.current;
+    if (audio && resumeKeptInlineAudio(keepAliveScope, keepAliveKey, audio)) setPlaying(true);
+    return () => keepInlineAudioPlaying(keepAliveScope, keepAliveKey, audio);
+  }, [keepAliveScope, keepAliveKey]);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(1);
@@ -1720,15 +1079,15 @@ function InlineAudioPlayer({
   return (
     <div data-message-affordance="inline-audio-player" className="w-full rounded-control bg-fill-muted p-2">
       <div className="flex min-w-0 items-center gap-2">
-        <button
-          type="button"
+        <Button
+          variant="default"
+          size="icon-md"
           data-message-affordance="audio-play-toggle"
           aria-label={formatMessage({ id: playing ? "message.messageItem.pauseAudio" : "message.messageItem.playAudio" }, { filename })}
-          className="flex size-8 shrink-0 items-center justify-center rounded-control border-[1.5px] border-line-strong bg-layer-card text-foreground outline-none hover:press-overlay active:press-overlay focus-visible:shadow-focus"
           onClick={handleTogglePlayback}
         >
-          {playing ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}
-        </button>
+          {playing ? <Pause fill="currentColor" /> : <Play fill="currentColor" />}
+        </Button>
         <div className="relative h-8 min-w-0 flex-1">
           <input
             type="range"
@@ -1740,7 +1099,7 @@ function InlineAudioPlayer({
             step={0.1}
             value={durationKnown ? boundedCurrentTime : 0}
             disabled={!durationKnown}
-            className="peer absolute inset-0 z-10 h-8 w-full opacity-0"
+            className="peer absolute inset-0 z-raised h-8 w-full opacity-0"
             onChange={handleSeek}
           />
           <div
@@ -1773,7 +1132,7 @@ function InlineAudioPlayer({
             max={1}
             step={0.05}
             value={volume}
-            className="peer absolute inset-0 z-10 h-6 w-full opacity-0"
+            className="peer absolute inset-0 z-raised h-6 w-full opacity-0"
             onChange={handleVolumeChange}
           />
           <div
@@ -1841,6 +1200,11 @@ function InlineAudioAttachmentCard({
   const handleDownload = useCallback(() => {
     void onDownload(attachment);
   }, [onDownload, attachment]);
+  const downloading = useAttachmentDownloading(attachment.id);
+  // The card's own download: it must not also open the attachment under it.
+  const handleDownloadClick = useCallback((event: MouseEvent) => {
+    event.preventDefault(); event.stopPropagation(); handleDownload();
+  }, [handleDownload]);
 
   useEffect(() => {
     const node = containerRef.current;
@@ -1866,19 +1230,17 @@ function InlineAudioAttachmentCard({
 
   const downloadButton = (
     <Tooltip content={formatMessage({ id: "message.messageItem.downloadFile" }, { filename: attachment.filename })}>
-    <button
-      type="button"
+    <Button
+      variant="ghost"
+      size="icon-md"
       data-message-affordance="audio-download"
       aria-label={formatMessage({ id: "message.messageItem.downloadFile" }, { filename: attachment.filename })}
-      className="flex size-8 items-center justify-center rounded-control text-foreground outline-none hover:bg-fill-pressed active:bg-fill-pressed focus-visible:shadow-focus"
-      onClick={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        handleDownload();
-      }}
+      onClick={handleDownloadClick}
+      loading={downloading}
+      loadingLabel={formatMessage({ id: "message.attachment.downloading" })}
     >
-      <Download size={18} />
-    </button>
+      <Download />
+    </Button>
     </Tooltip>
   );
 
@@ -1906,6 +1268,7 @@ function InlineAudioAttachmentCard({
             key={inlineUrl}
             filename={attachment.filename}
             url={inlineUrl}
+            keepAliveKey={attachment.id}
             mediaEvents={media.mediaEvents}
           />
         </Card>
@@ -1923,26 +1286,30 @@ function InlineAudioAttachmentCard({
             </div>
             {!isOptimistic && !loadFailed ? downloadButton : null}
           </div>
-          <button
+          {/* A full-width ghost Button at md on the muted well: the label is
+              a control's (text-control); only the failed state is pressable. */}
+          <Button
             type="button"
-            className={`flex h-10 w-full items-center justify-center rounded-control bg-fill-muted text-footnote font-semibold text-foreground-muted outline-none focus-visible:shadow-focus ${loadFailed ? "hover:press-overlay active:press-overlay" : "cursor-default"}`}
+            variant="ghost"
+            size="md"
+            className={`w-full min-w-0 overflow-hidden bg-fill-muted text-foreground-muted *:max-w-full *:min-w-0 ${loadFailed ? "hover:bg-fill-muted hover:overlay-medium active:bg-fill-muted active:overlay-medium" : "cursor-default hover:bg-fill-muted active:bg-fill-muted"}`}
             onClick={loadFailed ? handleDownload : undefined}
             aria-label={loadFailed ? formatMessage({ id: "message.messageItem.downloadFile" }, { filename: attachment.filename }) : formatMessage({ id: "message.messageItem.loadingFile" }, { filename: attachment.filename })}
           >
             {isOptimistic || loadingUrl ? (
-              <span className="inline-flex items-center gap-2">
+              <>
                 <Spinner size="xs" aria-label={formatMessage({ id: "common.loadingLabel" })} />
-                {formatMessage({ id: "message.messageItem.loadingFile" }, { filename: attachment.filename })}
-              </span>
+                <span className="truncate">{formatMessage({ id: "message.messageItem.loadingFile" }, { filename: attachment.filename })}</span>
+              </>
             ) : loadFailed ? (
-              <span className="inline-flex items-center gap-1.5">
-                <Download size={16} />
+              <>
+                <Download aria-hidden />
                 {formatMessage({ id: "message.messageItem.downloadToView" })}
-              </span>
+              </>
             ) : (
-              <span>{formatMessage({ id: "message.messageItem.loadingFile" }, { filename: attachment.filename })}</span>
+              <span className="truncate">{formatMessage({ id: "message.messageItem.loadingFile" }, { filename: attachment.filename })}</span>
             )}
-          </button>
+          </Button>
         </Card>
       )}
     </div>
@@ -2000,6 +1367,12 @@ interface MessageItemProps {
   hideThreadActions?: boolean;
   showThreadFollowAction?: boolean;
   linkedTask?: Task;
+  /** Every task linked to this message, by task number. With two or more the
+   *  footer chip gives way to the TaskChipList (task v2, behind its flag). */
+  linkedTasks?: readonly Task[];
+  /** The thread's first message: Done and Closed fold behind one row while a
+   *  task is still open (TaskChipList `foldDone`). */
+  foldDoneTasks?: boolean;
   senderAvatarTestId?: string;
   mentionComposerChannelId?: string;
   /**
@@ -2025,10 +1398,19 @@ interface MessageItemProps {
   readOnlyReplyScope?: ThreadRepliesScope;
   onReadOnlyNavigateChannel?: (channel: Channel) => void;
   onBeforeOpenThread?: () => void;
+  openThreadParentMessageId?: string | null;
   onOpenThread?: (request: OpenThreadRequest) => void;
   onOpenProfile?: (kind: "agent" | "human", id: string) => void;
   threadSearchHighlightQuery?: string;
   threadSearchActive?: boolean;
+  /**
+   * Shows the located highlight (states.md#located) now: the message a jump
+   * took someone to, while its list's `useLocated` on that jump is on (the
+   * channel's, ChatPanel; a thread's, ThreadPanel, from the focus its surface
+   * owns, the side thread's or the task modal's). The list holds it, not the
+   * row, so a row that scrolls out and back in after it has run stays unlit.
+   */
+  located?: boolean;
   /**
    * Consecutive-same-sender grouping state (task #44). When a message continues
    * the previous sender's group, avatar + name are hidden and the timestamp
@@ -2038,20 +1420,21 @@ interface MessageItemProps {
   groupState?: MessageGroupState;
   /**
    * Rhythm marker (messageGrouping.followedByFor): the kind of row that
-   * follows this one. The root carries it as `data-followed-by` and the recipe
-   * collapses this row's bottom padding so group interiors read 16 apart while
-   * group breaks stay 24.
+   * follows this one. The root carries it as `data-followed-by`, and the
+   * body, attachments and footer drop their trailing margin under it
+   * (FOLLOWED_BODY_ENDING) so the follower sits on the row rhythm.
    */
   followedBy?: "compact" | "group";
-  /** Rhythm marker (messageGrouping.followsSystemFor): this row directly
-   * follows a system note, whose 12/12 rhythm the row completes. */
-  followsSystem?: boolean;
   /**
    * #693 DM read status (artin, option C): set by ChatPanel on the LAST message
    * of a DM at the live edge. The status line renders below this message only
    * when it is also the viewer's own message and the peer has read it.
    */
   showDmReadStatus?: boolean;
+  /** A task hand-off card (an assignment line to someone else): who held the
+   *  task before and whether it goes back, set by the task conversation's
+   *  timeline (taskHandoffTimeline). */
+  taskHandoffTimeline?: TaskHandoffTimeline | null;
 }
 
 // Isolated subscriber — only re-renders when this agent's activity changes.
@@ -2070,6 +1453,7 @@ function AgentStatusDot({
   return (
     <StatusDot
       activity={displayState.activity}
+      runningWorkers={displayState.runningWorkers}
       external={displayState.isExternal && !displayState.isOnline}
       title={activityText}
       className={className}
@@ -2080,15 +1464,54 @@ function AgentStatusDot({
 
 // Isolates hover-card state so opening the card doesn't re-render the whole MessageItem.
 // Stryker disable all: sender preview-card composition is covered by the existing sender-resolution contracts plus manual visual validation; this migration batch is not adding new hover DOM tests.
+/**
+ * RFC 077, DS Identity and presence › Sent by an assistant: the assistant's
+ * face on the owner's avatar. Decoration only (raft-ui hides it from
+ * assistive technology); the words say who sent it. A deleted assistant shows
+ * the default face, grayed and faded.
+ */
+function DelegatedFace({ delegatedBy }: { delegatedBy: DelegatedBy }) {
+  return (
+    <MessageItemDelegatedAvatar deleted={delegatedBy.deleted} data-testid="message-delegated-face">
+      <AvatarSlot context="delegated-face" type="agent" agentAvatarUrl={delegatedBy.deleted ? null : delegatedBy.avatarUrl} />
+    </MessageItemDelegatedAvatar>
+  );
+}
+
+/**
+ * "sent by Friday" after the sender, or "(sent by Friday)" at the end of a
+ * continuation; "sent by a deleted assistant" once it is gone, with no name
+ * part, so none of it truncates. The words come from the catalog; raft-ui
+ * lays them out.
+ */
+function DelegatedByLabel({ delegatedBy, inBody = false, messageId }: { delegatedBy: DelegatedBy; inBody?: boolean; messageId: string }) {
+  const { formatMessage } = useIntl();
+  const testId = `message-delegated-by-${messageId}`;
+  if (delegatedBy.deleted) {
+    return (
+      <MessageItemDelegatedBy data-testid={testId}>
+        {formatMessage({ id: inBody ? "message.delegated.sentByDeletedInBody" : "message.delegated.sentByDeleted" })}
+      </MessageItemDelegatedBy>
+    );
+  }
+  return (
+    <MessageItemDelegatedBy data-testid={testId}>
+      {formatMessage(
+        { id: inBody ? "message.delegated.sentByInBody" : "message.delegated.sentBy" },
+        { name: <MessageItemDelegatedByName key="name">{delegatedBy.name}</MessageItemDelegatedByName> },
+      )}
+    </MessageItemDelegatedBy>
+  );
+}
+
 function MessageSenderAvatar({
   showAgent,
   showExternal,
+  externalAnonymous,
   isDeactivatedAgent,
   senderId,
   agentAvatarUrl,
   avatarUrl,
-  gravatarHash,
-  email,
   hoverAgent,
   hoverMember,
   readOnlySender,
@@ -2097,6 +1520,9 @@ function MessageSenderAvatar({
   externalProvider,
   externalWorkspaceName,
   externalActorKind,
+  externalProfileDisplayName,
+  externalProfileAvatarUrl,
+  externalAppName,
   testId,
   onNavigateAgent,
   onNavigateAgentActivity,
@@ -2104,15 +1530,17 @@ function MessageSenderAvatar({
   onNavigateExternal,
   onContextMenu,
   onLongPressMention,
+  delegatedBy = null,
+  origin,
+  enablePreviewCard = true,
 }: {
   showAgent: boolean;
   showExternal: boolean;
+  externalAnonymous?: boolean;
   isDeactivatedAgent: boolean;
   senderId: string;
   agentAvatarUrl: string | null;
   avatarUrl: string | null;
-  gravatarHash: string | undefined;
-  email?: string | null;
   hoverAgent?: Agent | null;
   hoverMember?: ServerMember | null;
   readOnlySender?: ReadOnlySenderProjection;
@@ -2121,6 +1549,9 @@ function MessageSenderAvatar({
   externalProvider?: string | null;
   externalWorkspaceName?: string | null;
   externalActorKind?: ExternalActorKind | null;
+  externalProfileDisplayName?: string | null;
+  externalProfileAvatarUrl?: string | null;
+  externalAppName?: string | null;
   testId?: string;
   onNavigateAgent: (id: string) => void;
   onNavigateAgentActivity: (id: string) => void;
@@ -2128,6 +1559,12 @@ function MessageSenderAvatar({
   onNavigateExternal: () => void;
   onContextMenu?: (event: MouseEvent<HTMLButtonElement>) => void;
   onLongPressMention?: () => void;
+  /** RFC 077: the assistant that sent this person's message; its face goes on the corner. */
+  delegatedBy?: DelegatedBy | null;
+  /** Another server's sender: its server's tile goes on the avatar's top-left corner, its ribbon on the card. */
+  origin: MemberOrigin;
+  /** Lazy-mount Base UI PreviewCard only after the row has been hovered. */
+  enablePreviewCard?: boolean;
 }) {
   const previewActionsRef = useRef<{ close: () => void; unmount: () => void } | null>(null);
   const longPressStartedAtRef = useRef<number | null>(null);
@@ -2227,14 +1664,11 @@ function MessageSenderAvatar({
     }
     onContextMenu?.(event);
   }, [onContextMenu]);
-  const humanAvatarSource = isRaftUploadedHumanAvatarUrl(avatarUrl)
-    ? "uploaded"
-    : gravatarHash
-      ? "gravatar-hash"
-      : email
-        ? "email-fallback"
-        : "placeholder";
+  const humanAvatarSource = avatarSourceOf(avatarUrl);
   if (showExternal) {
+    if (externalAnonymous) return <span data-testid={testId} aria-label={externalDisplayName}>
+      <AvatarSlot context="message-row" type="app" appInitials={externalDisplayName} />
+    </span>;
     return (
       <ExternalIdentityPreviewCard
         displayName={externalDisplayName}
@@ -2242,6 +1676,9 @@ function MessageSenderAvatar({
         workspaceName={externalWorkspaceName}
         actorKind={externalActorKind}
         avatarUrl={externalAvatarUrl}
+        profileDisplayName={externalProfileDisplayName}
+        profileAvatarUrl={externalProfileAvatarUrl}
+        appName={externalAppName}
         testId={testId}
         onNavigate={onNavigateExternal}
       />
@@ -2268,89 +1705,217 @@ function MessageSenderAvatar({
   // rather than floating above it. Per stdrc: "头像的上面要留一些空间，
   // 使得头像的顶部边框与其右边第一行内容的顶部保持对齐."
   if (showAgent) {
+    const agentButton = (
+      <button
+        type="button"
+        onClick={onClickAgent}
+        onContextMenu={handleAvatarContextMenu}
+        onPointerDown={handleAvatarPointerDown}
+        onTouchStart={handleAvatarTouchStart}
+        onTouchMove={handleAvatarTouchMove}
+        onTouchEnd={handleAvatarTouchEnd}
+        onTouchCancel={handleAvatarTouchCancel}
+        data-testid={testId}
+        data-avatar-kind="agent"
+        data-avatar-source={agentAvatarUrl ? "agent-avatar" : "placeholder"}
+        data-avatar-pressed={avatarPressed ? "true" : "false"}
+        className={`relative ${MESSAGE_AVATAR_OFFSET} shrink-0 self-start group/avatar-trigger`}
+      >
+        <AvatarSlot
+          context="message-row"
+          type="agent"
+          agentAvatarUrl={agentAvatarUrl}
+          badge={!isDeactivatedAgent ? (
+            <AgentStatusDot agentId={senderId} fallbackAgent={hoverAgent} />
+          ) : undefined}
+          className={isDeactivatedAgent ? "grayscale opacity-dimmed" : ""}
+          corner={<AvatarOriginCorner origin={origin} />}
+        />
+      </button>
+    );
+    if (!enablePreviewCard) return agentButton;
     return (
       <PreviewCard actionsRef={previewActionsRef}>
         <PreviewCardTrigger
           delay={200}
           closeDelay={120}
-          render={
-            <button
-              type="button"
-              onClick={onClickAgent}
-              onContextMenu={handleAvatarContextMenu}
-              onPointerDown={handleAvatarPointerDown}
-              onTouchStart={handleAvatarTouchStart}
-              onTouchMove={handleAvatarTouchMove}
-              onTouchEnd={handleAvatarTouchEnd}
-              onTouchCancel={handleAvatarTouchCancel}
-              data-testid={testId}
-              data-avatar-kind="agent"
-              data-avatar-source={agentAvatarUrl ? "agent-avatar" : "placeholder"}
-              data-avatar-pressed={avatarPressed ? "true" : "false"}
-              className={`relative mt-0.5 shrink-0 self-start transition-[filter,transform] duration-75 hover:brightness-90 ${avatarPressed ? "scale-90 brightness-75" : ""}`}
-            >
-              <AvatarSlot
-                context="message-row"
-                type="agent"
-                agentAvatarUrl={agentAvatarUrl}
-                badge={!isDeactivatedAgent ? (
-                  <AgentStatusDot agentId={senderId} fallbackAgent={hoverAgent} />
-                ) : undefined}
-                className={isDeactivatedAgent ? "grayscale opacity-60" : ""}
-              />
-            </button>
-          }
+          render={agentButton}
         />
-        <PreviewCardContent sideOffset={6} collisionPadding={6}>
+        <PreviewCardContent sideOffset={6}>
           <ProfilePreviewCardContent
             mentionType={mentionType}
             mentionId={senderId}
             fallbackAgent={hoverAgent}
             readOnlyProfile={readOnlySender}
             onOpenAgentActivity={onOpenAgentActivity}
+            origin={origin}
           />
         </PreviewCardContent>
       </PreviewCard>
     );
   }
+  const humanButton = (
+    <button
+      type="button"
+      onClick={onClickHuman}
+      onContextMenu={handleAvatarContextMenu}
+      onPointerDown={handleAvatarPointerDown}
+      onTouchStart={handleAvatarTouchStart}
+      onTouchMove={handleAvatarTouchMove}
+      onTouchEnd={handleAvatarTouchEnd}
+      onTouchCancel={handleAvatarTouchCancel}
+      data-testid={testId}
+      data-avatar-kind="human"
+      data-avatar-source={humanAvatarSource}
+      data-avatar-pressed={avatarPressed ? "true" : "false"}
+      data-avatar-has-uploaded={isRaftUploadedHumanAvatarUrl(avatarUrl) ? "true" : "false"}
+      className={`${MESSAGE_AVATAR_OFFSET} shrink-0 self-start group/avatar-trigger`}
+    >
+      <AvatarSlot
+        context="message-row"
+        type="human"
+        humanAvatarUrl={avatarUrl}
+        corner={<>{delegatedBy ? <DelegatedFace delegatedBy={delegatedBy} /> : null}<AvatarOriginCorner origin={origin} /></>}
+      />
+    </button>
+  );
+  if (!enablePreviewCard) return humanButton;
   return (
     <PreviewCard actionsRef={previewActionsRef}>
       <PreviewCardTrigger
         delay={200}
         closeDelay={120}
-        render={
-          <button
-            type="button"
-          onClick={onClickHuman}
-          onContextMenu={handleAvatarContextMenu}
-          onPointerDown={handleAvatarPointerDown}
-            onTouchStart={handleAvatarTouchStart}
-            onTouchMove={handleAvatarTouchMove}
-            onTouchEnd={handleAvatarTouchEnd}
-            onTouchCancel={handleAvatarTouchCancel}
-            data-testid={testId}
-            data-avatar-kind="human"
-            data-avatar-source={humanAvatarSource}
-            data-avatar-pressed={avatarPressed ? "true" : "false"}
-            data-avatar-has-uploaded={isRaftUploadedHumanAvatarUrl(avatarUrl) ? "true" : "false"}
-            data-avatar-has-gravatar-hash={gravatarHash ? "true" : "false"}
-            data-avatar-has-email-fallback={email ? "true" : "false"}
-            className={`mt-0.5 shrink-0 self-start transition-[filter,transform] duration-75 hover:brightness-90 ${avatarPressed ? "scale-90 brightness-75" : ""}`}
-          >
-            <AvatarSlot
-              context="message-row"
-              type="human"
-              humanAvatarUrl={avatarUrl}
-              gravatarHash={gravatarHash}
-              email={email}
-            />
-          </button>
-        }
+        render={humanButton}
       />
-      <PreviewCardContent sideOffset={6} collisionPadding={6}>
-        <ProfilePreviewCardContent mentionType={mentionType} mentionId={senderId} fallbackMember={hoverMember} readOnlyProfile={readOnlySender} />
+      <PreviewCardContent sideOffset={6}>
+        <ProfilePreviewCardContent mentionType={mentionType} mentionId={senderId} fallbackMember={hoverMember} readOnlyProfile={readOnlySender} origin={origin} />
       </PreviewCardContent>
     </PreviewCard>
+  );
+}
+
+/**
+ * A task handed to someone (#wg-task-v2:#29, Jasper's v3): whoever
+ * made the hand-off, it is their message. The row is a message row of theirs
+ * (their avatar in the gutter, their name and the time in the header, drawn
+ * as any message's are), and its body is the hand-off card. The header always
+ * shows: the line is a system message, so it never groups under the actor's
+ * messages around it.
+ */
+function TaskHandoffMessageRow({
+  message,
+  notice,
+  timeline,
+  taskTitle,
+  reasonMarkdown,
+  jointSurface,
+  jointServers,
+  readOnlyProjection,
+  time,
+  sentAtIso,
+  fullTimestamp,
+  className,
+  nameSizeClass,
+  timeSizeClass,
+  bodyFontSizeClass,
+  onNavigateAgent,
+  onNavigateAgentActivity,
+  onNavigateHuman,
+}: {
+  message: Message;
+  notice: TaskHandoffNotice;
+  timeline: TaskHandoffTimeline | null;
+  taskTitle: string | null;
+  reasonMarkdown: MessageMarkdownRefProps;
+  jointSurface: boolean;
+  jointServers: Channel["jointServers"];
+  readOnlyProjection: boolean;
+  time: string;
+  sentAtIso: string | undefined;
+  fullTimestamp: string;
+  className: string;
+  nameSizeClass: string;
+  timeSizeClass: string;
+  bodyFontSizeClass: string;
+  onNavigateAgent: (id: string) => void;
+  onNavigateAgentActivity: (id: string) => void;
+  onNavigateHuman: (id: string) => void;
+}) {
+  const actor = useTaskPartyIdentity(notice.actor, jointSurface);
+  const isAgentActor = notice.actor.type === "agent";
+  const origin = useSenderOrigin(
+    isAgentActor ? actor.agent : actor.member,
+    actor.homeServerId,
+    jointServers,
+    readOnlyProjection,
+  );
+  const { formatMessage } = useIntl();
+  // A read-only projection's profile card reads what the row shows of the
+  // actor (the line's projected sender is the system, not them), and fetches
+  // nothing.
+  const readOnlyActor = useMemo<ReadOnlySenderProjection | undefined>(() => (readOnlyProjection
+    ? { displayName: actor.name, handle: notice.actor.name, avatarUrl: actor.avatarUrl, description: null }
+    : undefined), [readOnlyProjection, actor.name, actor.avatarUrl, notice.actor.name]);
+  return (
+    <MessageItem id={`message-${message.id}`} className={className} data-testid="task-handoff-message">
+      <MessageItemGutter>
+        <MessageItemAvatarSlot className="flex items-start">
+          <MessageSenderAvatar
+            showAgent={isAgentActor}
+            showExternal={false}
+            isDeactivatedAgent={isAgentActor && !!actor.agent?.deletedAt}
+            senderId={notice.actor.id}
+            agentAvatarUrl={actor.avatarUrl}
+            avatarUrl={actor.avatarUrl}
+            hoverAgent={readOnlyProjection ? undefined : actor.agent}
+            hoverMember={readOnlyProjection ? undefined : actor.member}
+            readOnlySender={readOnlyActor}
+            externalDisplayName={actor.name}
+            testId="task-handoff-actor-avatar"
+            onNavigateAgent={readOnlyProjection ? ignoreReadOnlyProjectionNavigation : onNavigateAgent}
+            onNavigateAgentActivity={readOnlyProjection ? ignoreReadOnlyProjectionNavigation : onNavigateAgentActivity}
+            onNavigateHuman={readOnlyProjection ? ignoreReadOnlyProjectionNavigation : onNavigateHuman}
+            onNavigateExternal={ignoreReadOnlyProjectionNavigation}
+            origin={origin}
+          />
+        </MessageItemAvatarSlot>
+      </MessageItemGutter>
+      <MessageItemContent>
+        <MessageItemHeader>
+          <MessageItemSenderGroup>
+            <MessageItemSender className={`max-w-full shrink-0 ${nameSizeClass}`} data-testid="task-handoff-actor-name">
+              {actor.name}
+            </MessageItemSender>
+            {/* Member labels (#wg-rbac:#46): where the actor is from is read after the name, as on any message. */}
+            {origin.servers.length > 0 ? (
+              <span className="sr-only" data-testid={`message-sender-origin-${message.id}`}>
+                {formatMessage({ id: "message.profilePreview.fromServers" }, { servers: originServerNames(origin) })}
+              </span>
+            ) : null}
+          </MessageItemSenderGroup>
+          <Tooltip content={fullTimestamp}>
+            <MessageItemTime dateTime={sentAtIso} className={timeSizeClass}>{time}</MessageItemTime>
+          </Tooltip>
+        </MessageItemHeader>
+        <Suspense fallback={null}>
+          {(() => {
+            const Card = loadedModule(loadTaskHandoffCard)?.default ?? LazyTaskHandoffCard;
+            return (
+              <Card
+                message={message}
+                notice={notice}
+                previous={timeline ? timeline.previous : undefined}
+                back={timeline?.back ?? false}
+                taskTitle={taskTitle}
+                reasonMarkdown={reasonMarkdown}
+                bodyFontSizeClass={bodyFontSizeClass}
+                jointSurface={jointSurface}
+              />
+            );
+          })()}
+        </Suspense>
+      </MessageItemContent>
+    </MessageItem>
   );
 }
 
@@ -2424,6 +1989,8 @@ function TranslationIndicator({
   const indicator = (
     <StatusWrapper
       data-testid={`message-translation-indicator-${entry.messageId}`}
+      data-select-screenshot-transient-state={text.tone === "pending" || text.tone === "failed" ? "true" : undefined}
+      data-message-affordance="translation-status"
     >
       <Icon size={12} className={text.tone === "pending" ? "animate-pulse" : ""} />
       {text.message && <span>{text.message}</span>}
@@ -2435,110 +2002,12 @@ function TranslationIndicator({
   return action ? indicator : <Tooltip content={text.title}>{indicator}</Tooltip>;
 }
 
-interface MessageMarkdownBodyProps {
-  content: string;
-  channels: Channel[];
-  mentionMap: Map<string, MentionEntry>;
-  structuredMentionMap: Map<string, MentionEntry>;
-  onNavigateChannel: (channel: Channel) => void;
-  onNavigateDm: (channel: Channel) => void;
-  onNavigateAgent: (agentId: string) => void;
-  onNavigateHuman: (userId: string) => void;
-  /** Click handler for `type:"external"` mentions — opens the
-   *  external-identity panel via `openExternalProfile`. */
-  onNavigateExternal: (profile: ExternalMessageAuthorProjection) => void;
-  onNavigateComputer: (machineId: string) => void;
-  onOpenThread?: (intent: ThreadRefIntent) => void | Promise<void>;
-  resolvingThreadRefKey?: string | null;
-  onOpenTask?: (taskNumber: number) => void;
-  onOpenMessage?: (channel: Channel, messageId: string, threadParentShortId: string | null) => void | Promise<void>;
-  onOpenPermalink?: (href: string) => void;
-  serverSlug?: string;
-  refAuthorityServerSlug?: string;
-  threadRefAuthorityUnavailable?: boolean;
-  knownTaskNumbers?: Set<number>;
-  /** Task payloads for inline task refs (task #662 research prototype: refs
-   *  reuse the message-side task badge). Referentially stable via useMemo in
-   *  the parent; an unstable map would defeat the memo above. */
-  taskByNumber?: ReadonlyMap<number, Task>;
-  timeFormatOptions: TimeFormatOptions;
-  threadSearchHighlightQuery?: string;
-  /** #693 per-@mentioned-agent read badge. Primitives only, so the memo above
-   *  still short-circuits — an object prop would defeat it. */
-  readReceiptChannelId: string;
-  readReceiptMessageSeq: number | undefined;
-  readReceiptEnabled: boolean;
-  channelParticipantAgentsById?: ReadonlyMap<string, Agent>;
-  channelParticipantMembersById?: ReadonlyMap<string, ServerMember>;
-  channelParticipantExternalsById?: ReadonlyMap<string, ChannelExternalMember>;
-  unavailableQuotedPermalinkUrl?: string | null;
-  /** Read-only projection: mentions are highlighted text, never profile links
-   *  or hover cards (those read member stores and load profiles). */
-  mentionsDisplayOnly?: boolean;
-}
-
-// Memoized markdown body. `renderContent` runs the full markdown preprocessing
-// + react-markdown parse, which the 2026-06-06 prod CPU trace showed to be ~33%
-// of main-thread JS in the message list. Wrapping it in a memo'd component lets
-// it skip that work whenever the parent MessageItem re-renders WITHOUT a change
-// to the actual markdown inputs — provided callers pass referentially-stable
-// props (the navigate/open handlers are now useCallback'd and useAppNavigate is
-// memoized). #wg-frontend-perf.
-const MessageMarkdownBody = memo(function MessageMarkdownBody(props: MessageMarkdownBodyProps) {
-  const { formatMessage } = useIntl();
-  const readReceiptScope = useMemo<MessageReadReceiptScope>(() => ({
-    channelId: props.readReceiptChannelId,
-    messageSeq: props.readReceiptMessageSeq,
-    enabled: props.readReceiptEnabled,
-  }), [props.readReceiptChannelId, props.readReceiptMessageSeq, props.readReceiptEnabled]);
-  const body = useRenderMessageMarkdown(
-    props.content,
-    props.channels,
-    props.mentionMap,
-    props.structuredMentionMap,
-    props.onNavigateChannel,
-    props.onNavigateDm,
-    props.onNavigateAgent,
-    props.onNavigateHuman,
-    props.onNavigateExternal,
-    props.onNavigateComputer,
-    props.onOpenThread,
-    props.resolvingThreadRefKey,
-    props.onOpenTask,
-    props.onOpenMessage,
-    props.onOpenPermalink,
-    props.serverSlug,
-    props.refAuthorityServerSlug,
-    props.threadRefAuthorityUnavailable,
-    props.knownTaskNumbers,
-    props.taskByNumber,
-    props.timeFormatOptions,
-    props.threadSearchHighlightQuery,
-    formatMessage,
-    props.channelParticipantAgentsById,
-    props.channelParticipantMembersById,
-    props.channelParticipantExternalsById,
-    props.unavailableQuotedPermalinkUrl,
-    props.mentionsDisplayOnly,
-  );
-  return (
-    <MessageReadReceiptScopeProvider value={readReceiptScope}>
-      {body}
-    </MessageReadReceiptScopeProvider>
-  );
-});
-
 // Persistent thread-ref notice is keyed (not a formatted string) so it
 // re-localizes on a language switch while still displayed.
 type ThreadRefNoticeKey =
   | "message.messageItem.threadServerUnknown"
-  | "message.messageItem.threadUnavailable"
+  | ThreadRefMissingParentNotice
   | "message.messageItem.sourceUnavailable";
-
-/** `#` is markup, not translatable copy. */
-function taskNumberSigil(taskNumber: number): string {
-  return `#${taskNumber}`;
-}
 
 /** Task-assignee handle inside the footer task badge. One shared JSX node
  *  keeps the file's audited `@` literal count at one —
@@ -2551,41 +2020,66 @@ function taskAssigneeHandle(claimedByName: string) {
 
 const ignoreReadOnlyProjectionNavigation = () => undefined;
 
-/** A mention on a read-only projection: the member highlight, no link. */
-function renderDisplayOnlyMention(children: ReactNode) {
-  return (
-    <MessageReferenceText variant="secondary" render={<span data-message-mention="display-only" />}>
-      {children}
-    </MessageReferenceText>
+const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMessage, mentionMap, channels, previewSenderAgent, previewSenderMember, channelParticipantAgentsById, channelParticipantMembersById, channelParticipantExternalsById, threadSummary, parentChannelId, parentMessageId, hideThreadActions, showThreadFollowAction, linkedTask: linkedTaskProp, linkedTasks, foldDoneTasks = false, senderAvatarTestId, mentionComposerChannelId, reactionParentScopeKey, canReact: canReactProp = true, readOnlyProjection = false, readOnlySender, readOnlyReplyScope, onReadOnlyNavigateChannel, onBeforeOpenThread, openThreadParentMessageId, onOpenThread, onOpenProfile, threadSearchHighlightQuery, threadSearchActive, located = false, groupState, followedBy, showDmReadStatus = false, taskHandoffTimeline = null, className }: MessageItemProps) {
+  // RFC 077: a retracted message (sent by an assistant, taken back by its
+  // owner) is a single non-interactive record: its sender, time, delegated
+  // marks and thread replies stay; its words, attachments, link previews,
+  // quotes, reactions, hover actions and menus go. Everything below reads the
+  // emptied message, so none of them can render from the stored row.
+  const retracted = isRetractedMessage(rawMessage);
+  const message = useMemo(
+    () => (retracted ? { ...rawMessage, content: "", attachments: [], reactions: [] } : rawMessage),
+    [rawMessage, retracted],
   );
-}
-
-const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, mentionMap, channels, previewSenderAgent, previewSenderMember, channelParticipantAgentsById, channelParticipantMembersById, channelParticipantExternalsById, threadSummary, parentChannelId, parentMessageId, hideThreadActions, showThreadFollowAction, linkedTask, senderAvatarTestId, mentionComposerChannelId, reactionParentScopeKey, canReact = true, readOnlyProjection = false, readOnlySender, readOnlyReplyScope, onReadOnlyNavigateChannel, onBeforeOpenThread, onOpenThread, onOpenProfile, threadSearchHighlightQuery, threadSearchActive, groupState, followedBy, followsSystem, showDmReadStatus = false, className }: MessageItemProps) {
-  // Feature flag gate: outside enabled scope, NO comment
-  // affordance renders — preview comments context, re: chips, chip counts.
-  const commentsEnabled = useAttachmentCommentsEnabled(!readOnlyProjection);
-  const isHighlightedInChannel = useMessageStore((s) => s.highlightedMessageId === message.id);
-  // A thread reply permalink owns highlight chrome only inside that thread.
-  // The same store focus must never color a stale channel row when another
-  // thread opens while the channel URL still carries its old `msg=` anchor.
-  const isHighlightedInThread = useThreadStore(
-    (s) => Boolean(parentMessageId) && s.focusedMessageId === message.id,
-  );
-  const isHighlighted = isHighlightedInChannel || isHighlightedInThread || !!threadSearchActive;
+  const canReact = canReactProp && !retracted;
+  const actionable = !readOnlyProjection && !retracted;
+  // Task v2: every task linked to the message (linkedTasks) renders as the
+  // list under it, one included — old tasks whose title is the message itself
+  // too (@stdrc). A caller that passes none keeps the single footer chip
+  // (linkedTask) and its quick actions.
+  const linkedTaskList = linkedTasks && linkedTasks.length > 0 ? linkedTasks : null;
+  const linkedTask = linkedTaskList ? undefined : linkedTaskProp;
+  // The located highlight (design/foundations/states.md#located) is decided
+  // by the list the row is in (`located`): a channel jump by ChatPanel, a
+  // thread jump by ThreadPanel. A reply in a thread never takes the channel's
+  // jump, so a stale channel `msg=` anchor can't color it.
+  const isLocated = located;
+  // While thread search is open, its current match is selected content: held
+  // cyan while the search is open, not a 2s located highlight.
+  const isThreadSearchMatch = !!threadSearchActive;
+  const isHighlighted = isLocated || isThreadSearchMatch;
+  // Opened from a search result: the query's words are marked in this one
+  // message while its conversation stays open (searchHitMarkStore).
+  const searchHitQuery = useSearchHitMarkStore((s) => (
+    !readOnlyProjection && s.mark?.messageId === message.id ? s.mark.query : undefined
+  ));
+  const quoteJumpPassage = useQuoteJumpPassageHighlight(message.id, readOnlyProjection);
   const isAgent = message.senderType === "agent";
   const isExternal = message.senderType === "external_projection";
+  // RFC 077: sent by the sender's assistant for them, and retracted by them.
+  const delegatedByRaw = (message as { delegatedBy?: unknown }).delegatedBy;
+  const delegatedBy = useMemo(
+    () => (message.senderType === "user" ? delegatedByOf({ delegatedBy: delegatedByRaw }) : null),
+    [message.senderType, delegatedByRaw],
+  );
   const isSystem = message.messageType === "system";
   const humanDepartureLabel = isAgent || isExternal
     ? null
     : getHumanDepartureLabel(message.senderMembershipStatus);
   const structuredMentionMap = useMemo(() => buildStructuredMentionMap(message.mentions), [message.mentions]);
+  // A Slack-bridged body's picked Slack members, chipped at their places (the body only).
+  const externalMentionSpansRaw = (message as { externalMentionSpans?: unknown }).externalMentionSpans;
+  const externalMentionSpans = useMemo(
+    () => (isExternal ? externalMentionSpansOf({ externalMentionSpans: externalMentionSpansRaw }) : NO_EXTERNAL_MENTION_SPANS),
+    [isExternal, externalMentionSpansRaw],
+  );
   // A read-only projection has no member directory: its only mention facts are
   // the display-only ones carried on the message, which also supply the label.
   const effectiveMentionMap = readOnlyProjection
     ? structuredMentionMap
     : isExternal ? EXTERNAL_MESSAGE_MENTION_MAP : mentionMap;
   const effectiveStructuredMentionMap = structuredMentionMap;
-  const { formatMessageTime, formatClock, formatMediumDateTime, options: timeFormatOptions } = useTimeFormatter();
+  const { formatMessageTime, formatGutterClock, formatMediumDateTime, options: timeFormatOptions } = useTimeFormatter();
   const intl = useIntl();
   const { formatMessage } = intl;
   // Render reads formatMessage directly; effects/handlers read
@@ -2593,12 +2087,17 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
   const formatMessageRef = useRef(formatMessage);
   formatMessageRef.current = formatMessage;
   const time = formatMessageTime(message.createdAt);
-  // Bare HH:MM clock for the continuation-row hover gutter (task #44); the
-  // full `time` above ("Yesterday 3:04") is too wide for the narrow gutter.
-  // Fixed-width clock in the gutter (stdrc); full date+time in the tooltip. Both
-  // go through the shared time formatter so no raw browser time API lives here.
-  const gutterClock = formatClock(message.createdAt);
+  // Hour and minute only for the continuation-row hover gutter: the full
+  // `time` ("Yesterday 3:04") and an AM/PM time like "06:35 PM" are too wide for the
+  // 35px gutter. Full date+time in the tooltip. Both go through the shared
+  // time formatter so no raw browser time API lives here.
+  const gutterClock = formatGutterClock(message.createdAt);
   const gutterFullTimestamp = formatMediumDateTime(message.createdAt);
+  // The machine-readable moment for the message's <time> elements (task #115).
+  const sentAtIso = useMemo(() => {
+    const date = new Date(message.createdAt);
+    return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+  }, [message.createdAt]);
   // Grouping defaults: surfaces that don't pass groupState (thread/DM panels)
   // keep the full header — avatar + name always shown, timestamp inline.
   const viewer = useAuthStore((s) => s.user);
@@ -2633,15 +2132,48 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
   const hostedModelLabelText = senderAgent?.hostedRuntime
     ? intl.formatMessage({ id: "message.agentModel.hosted" })
     : null;
-  const agentModelLabelText = showAgentModelNameOption
-    ? hostedModelLabelText ?? catalogModelLabelText ?? agentModelLabel(senderAgent)
-    : null;
+  // A personal assistant has no runtime chip (DS Terminology › assistant): its
+  // description, "Personal assistant of @owner", already says what it is, as
+  // the sidebar does.
+  const isPersonalAssistantSender = Boolean(senderAgent?.assistantOwnerUserId);
+  // An App bot runs no model: its stored model is the column default, not
+  // something it uses. It carries the App badge instead, as on its sidebar
+  // row and profile card.
+  const isAppBotSender = Boolean(senderAgent?.managedByAppInstallId);
   const senderMember = useMemo(() => {
     if (previewSenderMember) return previewSenderMember;
     const memberById = new Map<string, ServerMember>();
     if (storeSenderMember) memberById.set(storeSenderMember.userId, storeSenderMember);
     return resolveMessageSenderMember(message, memberById, currentUser, currentUserServerRole);
   }, [currentUser, currentUserServerRole, message, previewSenderMember, storeSenderMember]);
+  // A joint channel's other server: neither the directory nor this
+  // channel's roster names them, so their face comes from the actors table
+  // (filled by `/actors/resolve`), and an agent still reads as an agent.
+  // Only joint surfaces ask: elsewhere a sender is this server's. A sender the
+  // directory knows (deleted ones too) never takes the table's row.
+  const jointSurfaceChannel = channels.find(
+    (channel) => channel.id === (parentChannelId || message.channelId) && channel.type === "joint",
+  );
+  const onJointSurface = jointSurfaceChannel !== undefined;
+  const senderActor = useActorFallback(
+    onJointSurface && !readOnlyProjection && !isSystem && message.senderId && message.senderId !== "system"
+      && (isAgent ? !senderAgent : message.senderType === "user" && !senderMember)
+      ? { kind: isAgent ? "agent" : "human", id: message.senderId }
+      : null,
+  );
+  // Member labels (#wg-rbac:#46): a sender from another server carries that
+  // server's tile on the avatar, and none of this server's facts.
+  const senderOrigin = useSenderOrigin(
+    isAgent ? senderAgent : senderMember,
+    senderActor?.homeServerId,
+    jointSurfaceChannel?.jointServers,
+    readOnlyProjection || isSystem || message.senderType === "external_projection",
+  );
+  // The model follows the name of this server's agents only, whatever the
+  // appearance setting says: another server's agent never shows one.
+  const agentModelLabelText = showAgentModelNameOption && !isPersonalAssistantSender && !isAppBotSender && !senderOrigin.external
+    ? hostedModelLabelText ?? catalogModelLabelText ?? agentModelLabel(senderAgent)
+    : null;
   const isDeactivatedAgent = isAgent && !!senderAgent?.deletedAt;
   const viewerUserId = viewer?.id ?? null;
   const serverId = useServerStore((s) => s.current?.id ?? null);
@@ -2650,10 +2182,6 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     reactionReadModelStore,
     (state) => state.actorCache,
   );
-  const readReceiptsEnabled = useServerFeatureFlag(
-    READ_RECEIPTS_FEATURE_FLAG_KEY,
-    { prefetch: false },
-  ).enabled;
   // #693: the aggregate footer "Read" chip is REMOVED. It collapsed every peer
   // into one boolean, so a message with no @agent at all still showed "Read"
   // once any un-mentioned agent had read the channel, and large-channel summary
@@ -2665,8 +2193,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
   // of `isReadByPeer`, which collapses human+agent peers.
   const agentReadBadgesEnabled =
     message.senderType === "user"
-    && viewerUserId === message.senderId
-    && readReceiptsEnabled;
+    && viewerUserId === message.senderId;
   // #693 follow-up: a DM has no @mention to hang the per-agent badge on, so
   // removing the legacy footer chip left DMs with NO read indicator at all.
   // Restored here, but scoped to DMs only — that is exactly where the chip was
@@ -2677,13 +2204,17 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
   // DM-ness from the prop therefore reads false for every real DM, so the chip
   // could never render outside a test that hand-builds the prop. Ask the store,
   // which is the actual authority for both collections.
-  const isDmSurface = useChannelStore(
-    (state) =>
-      state.dmChannels.some((candidate) => candidate.id === message.channelId)
-      || state.channels.some(
-        (candidate) => candidate.id === message.channelId && candidate.type === "dm",
-      ),
-  );
+  // A DM thread reply carries the thread's channelId; its DM is the parent.
+  const dmSurfaceChannelId = parentChannelId || message.channelId;
+  const isDmSurface = useChannelStore((state) => selectIsDmSurface(state, dmSurfaceChannelId));
+  // DMs without threads, a Lab (#proj-chat:#49): in the viewer's DM with an
+  // agent nothing starts a thread reply (hover toolbar, menu, long-press, tap);
+  // an existing thread still opens from its replies badge and takes replies.
+  const dmMainTimelineLab = useServerFeatureFlag(DM_MAIN_TIMELINE_LAB_FEATURE_FLAG_KEY).enabled;
+  // Worker v1: a Worker's ended record is its own expandable row; off, the plain system line as before.
+  const workerV1 = useServerFeatureFlag(WORKER_V1_FEATURE_FLAG_KEY, { prefetch: false }).enabled;
+  const isAgentDmSurface = useChannelStore((state) => selectIsAgentDmSurface(state, dmSurfaceChannelId));
+  const threadReplyStartHidden = !!hideThreadActions || (dmMainTimelineLab && isAgentDmSurface);
   const dmReadReceiptScope = useReadReceiptStore(
     (state) => state.scopes[message.channelId],
   );
@@ -2702,17 +2233,15 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
   // task #187 collapse-long-messages: per-user, per-channel server-persisted
   // pref. OFF = long messages on this surface always render fully expanded
   // (CollapsibleMessageContent behaves as if disabled). Missing hydration
-  // defaults to collapsing — the server default.
+  // defaults to OFF — the server default.
   const storedCollapseLongMessages = useChannelStore(
     (state) =>
-      (state.channels.find((candidate) => candidate.id === referenceSurfaceChannelId)
-        ?? state.dmChannels.find((candidate) => candidate.id === referenceSurfaceChannelId))
-        ?.collapseLongMessages ?? true,
+      findStoredChannel(state, referenceSurfaceChannelId)?.collapseLongMessages ?? false,
   );
-  const collapseLongMessages = storedCollapseLongMessages;
-  const isJointReferenceSurface = channels.some(
-    (channel) => channel.id === referenceSurfaceChannelId && channel.type === "joint",
-  );
+  // A clamp set by the surface (the send-prompt dialog) folds long bodies whatever the channel's setting.
+  const clampLines = useContext(MessageContentClampLinesContext);
+  const collapseLongMessages = storedCollapseLongMessages || clampLines !== null;
+  const isJointReferenceSurface = onJointSurface;
   const storeSenderKnownOnCurrentServer = !!storeSenderAgent || !!storeSenderMember;
   const previewRefAuthorityServerSlug = previewSenderAgent?.serverSlug
     ?? previewSenderMember?.serverSlug
@@ -2735,6 +2264,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
   // `lastMessageAt` lives in the `channelActivity` slice (not the channel
   // objects), so this per-row subscription no longer re-renders on every message.
   const dmChannels = useChannelStore((s) => s.dmChannels);
+  const loungeChannels = useChannelStore((s) => s.loungeChannels);
   const requestTransientFocus = useMessageStore((s) => s.requestTransientFocus);
   const nav = useAppNavigate();
   const translationSettings = useTranslationStore((s) => s.settings);
@@ -2743,9 +2273,11 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
   const retryTranslation = useTranslationStore((s) => s.retryMessage);
   const setTranslationShowOriginal = useTranslationStore((s) => s.setShowOriginal);
   const messageBodyFontSize = useAppearanceStore((s) => s.messageBodyFontSize);
+  const showSenderDescription = useAppearanceStore((s) => s.showSenderDescription); // Settings › Appearance
   const messageBodyFontSizeClass = getMessageBodyFontSizeClass(messageBodyFontSize);
   const messageNameSizeClass = getMessageNameSizeClass(messageBodyFontSize);
   const messageMetaSizeClass = getMessageMetaSizeClass(messageBodyFontSize);
+  const messageTimeSizeClass = getMessageTimeSizeClass(messageBodyFontSize);
   const messageBodyFontSizeStyle = useMemo(() => ({
     ...getMessageBodyFontSizeStyle(messageBodyFontSize),
     userSelect: "text" as const,
@@ -2761,12 +2293,15 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
   );
   const actionMetadata = message.actionMetadata as { kind?: string } | null | undefined;
   const isActionCardMessage = actionMetadata?.kind === "action-card";
+  const messageCard = readMessageCard(message.actionMetadata); // RFC 082: a card the shared schema reads, else null (draw `content`).
   const translationTargetLanguage = translationSettings.available && translationSettings.preferredTranslationMode !== "off"
     ? translationSettings.effectiveLanguage
     : null;
   const isOwnHumanMessage = message.senderType === "user" && viewerUserId === message.senderId;
   const translationEligible =
-    !isSystem &&
+    !isSystem && !messageCard &&
+    // A retracted message has no words of the sender's left to translate.
+    !retracted &&
     !!translationTargetLanguage &&
     (translationSettings.preferredTranslationMode === "manual" || !isOwnHumanMessage);
   const currentTranslationEntry =
@@ -2832,16 +2367,19 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     && visibleMessageContent.trim() === generatedForwardContent
     ? ""
     : visibleMessageContent;
-  const currentHostname = typeof window !== "undefined" ? window.location.hostname : undefined;
+  const permalinkHostnames = useRaftPermalinkHostnames();
   const quotedPermalink = useMemo(
-    () => extractFirstQuotedMessagePermalink(message.content, currentHostname, serverSlug),
-    [currentHostname, message.content, serverSlug],
+    () => extractFirstQuotedMessagePermalink(message.content, permalinkHostnames, serverSlug),
+    [permalinkHostnames, message.content, serverSlug],
   );
   const [unavailableQuotedPermalinkUrl, setUnavailableQuotedPermalinkUrl] = useState<string | null>(null);
   const quotedPermalinkUnavailable = quotedPermalink?.rawUrl === unavailableQuotedPermalinkUrl;
+  // By its URL: the same quote found again (the server's app hosts arriving)
+  // keeps its handler, so its preview is not read again.
+  const quotedPermalinkUrl = quotedPermalink?.rawUrl ?? null;
   const handleQuotedPermalinkUnavailable = useCallback(() => {
-    if (quotedPermalink) setUnavailableQuotedPermalinkUrl(quotedPermalink.rawUrl);
-  }, [quotedPermalink]);
+    if (quotedPermalinkUrl) setUnavailableQuotedPermalinkUrl(quotedPermalinkUrl);
+  }, [quotedPermalinkUrl]);
   // Stable so they don't break the memoized markdown body (renderContent) below.
   const handleNavigateAgent = useCallback((agentId: string) => {
     const knownAgent = senderAgent?.id === agentId
@@ -2866,24 +2404,25 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
       ? senderAgent
       : [...mentionMap.values()].find((entry) => entry.type === "agent" && entry.id === agentId)?.agent;
     if (knownAgent) setCachedAgentProfile(serverId, knownAgent);
-    openConversationAgentActivity(useProfileStore.getState().openProfile, agentId, {
-      openSource: parentMessageId ? "thread" : "channel",
-    });
-  }, [mentionMap, parentMessageId, senderAgent, serverId]);
+    if (onOpenProfile) onOpenProfile("agent", agentId); // its owner's panel (the task dialog): the profile
+    else openConversationAgentActivity(useProfileStore.getState().openProfile, agentId, { openSource: parentMessageId ? "thread" : "channel" });
+  }, [mentionMap, onOpenProfile, parentMessageId, senderAgent, serverId]);
 
   const handleNavigateHuman = useCallback((userId: string) => {
     if (onOpenProfile) {
       onOpenProfile("human", userId);
       return;
     }
+    // The channel (a thread's parent) names the person's servers on their profile.
     useProfileStore.getState().openProfile("human", userId, {
       openSource: parentMessageId ? "thread" : "channel",
+      channelId: parentChannelId || message.channelId,
     });
-  }, [onOpenProfile, parentMessageId]);
+  }, [message.channelId, onOpenProfile, parentChannelId, parentMessageId]);
 
   const handleNavigateExternal = useCallback(() => {
     const profile = message.externalAuthor;
-    if (!profile) return;
+    if (!profile || profile.identityKind === "anonymous") return;
     useProfileStore.getState().openExternalProfile(message.id, profile, {
       channelId: message.channelId,
       openSource: parentMessageId ? "thread" : "channel",
@@ -2902,11 +2441,6 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     });
   }, [message.channelId, parentChannelId, parentMessageId]);
 
-  const handleNavigateComputer = useCallback((machineId: string) => {
-    const computer = useMachineStore.getState().machines.find((machine) => machine.id === machineId && machine.isComputer);
-    if (computer) nav.toComputer(machineId);
-  }, [nav]);
-
   const handleNavigateChannel = useCallback((channel: Channel) => {
     nav.toChannel(channel.id);
   }, [nav]);
@@ -2918,36 +2452,46 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
   // Look up agent's avatar
   const agentAvatarUrl = readOnlyProjection
     ? readOnlySender?.avatarUrl ?? null
-    : senderAgent?.avatarUrl ?? null;
+    : senderAgent ? senderAgent.avatarUrl ?? null : senderActor?.avatarUrl ?? null;
   const humanAvatarUrl = readOnlyProjection
     ? readOnlySender?.avatarUrl ?? null
-    : senderMember?.avatarUrl ?? null;
-  const externalAvatarUrl = readOnlyProjection
-    ? null
-    : message.externalAuthor?.avatarUrl ?? null;
+    : senderMember ? senderMember.avatarUrl ?? null : senderActor?.avatarUrl ?? null;
+  const externalPresentation = externalSenderPresentation(message.externalAuthor);
+  const externalAvatarUrl = readOnlyProjection ? null : externalPresentation.avatarUrl;
   const senderAgentDmChannel = isAgent
     ? dmChannels.find((channel) => channel.peerType === "agent" && channel.peerId === message.senderId)
     : null;
-  const senderEmailForAvatar =
-    !isAgent && currentUser?.id === message.senderId && !senderMember?.gravatarHash
-      ? currentUser.email
-      : null;
 
-  // Sender subtitle: agent description or human description (fallback to role)
+  // Sender subtitle: a projection's description, an external provider, or this server's Guest
   const senderDisplayName = readOnlyProjection
     ? readOnlySender?.displayName || message.senderName || formatMessage({ id: "message.messageItem.senderUserFallback" })
     : isExternal
-      ? message.externalAuthor?.displayName || message.senderName || formatMessage({ id: "message.author.externalFallback" })
+      ? message.externalAuthor?.profileFallback === "unresolved"
+        ? formatMessage({ id: "message.author.slackUnresolved" }, { id: message.externalAuthor.externalActorId })
+        : externalPresentation.displayName || message.senderName || formatMessage({ id: "message.author.externalFallback" })
       : isAgent
-        ? senderAgent?.displayName || senderAgentDmChannel?.peerDisplayName || senderAgent?.name || message.senderName || formatMessage({ id: "message.messageItem.senderAgentFallback" })
+        ? senderAgent?.displayName || senderAgentDmChannel?.peerDisplayName || senderAgent?.name || senderActor?.displayName || senderActor?.name || message.senderName || formatMessage({ id: "message.messageItem.senderAgentFallback" })
         : message.senderName || formatMessage({ id: "message.messageItem.senderUserFallback" });
+  // Member labels (#wg-rbac:#46): the author row says who this is and whether
+  // they are from outside. A server role is the hover card's; the one role
+  // written here is this server's Guest.
+  const humanSenderRoleLabel = !isAgent && !isExternal && !readOnlyProjection && isViewerServerGuest(senderMember?.role, senderOrigin)
+    ? formatMessage({ id: "member.detail.roleGuest" })
+    : null;
+  // The description follows the name (and its label) for people and agents
+  // (cindyz, #triage:4eb8046c). The server decides who may read it
+  // (descriptionVisibility: an agent's, and a message's senderDescription,
+  // only for non-guest members of the sender's server), so a guest or another
+  // server's reader gets null from both sources; whitespace is none.
+  const senderDescriptionText = !isExternal && !readOnlyProjection && showSenderDescription
+    ? ((isAgent ? senderAgent?.description : senderMember?.description)?.trim() || message.senderDescription?.trim() || null)
+    : null;
   const senderSubtitle = readOnlyProjection
-    ? readOnlySender?.description ?? null
+    ? (showSenderDescription ? readOnlySender?.description ?? null : null)
     : isExternal
-      ? message.externalAuthor?.provider ?? null
-      : isAgent
-        ? senderAgent?.description || message.senderDescription || null
-        : senderMember?.description || message.senderDescription || formatMemberRole(senderMember?.role ?? "", formatMessage) || null;
+      ? formatExternalProviderLabel(message.externalAuthor?.provider, formatMessage)
+      : humanSenderRoleLabel;
+  const senderSubtitleIsHumanRoleLabel = humanSenderRoleLabel !== null && senderSubtitle === humanSenderRoleLabel;
   const senderMention = useMemo<MessageMention | null>(() => {
     if (isExternal) return null;
     const name = isAgent ? senderAgent?.name : senderMember?.name;
@@ -2958,19 +2502,29 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
       name,
     };
   }, [humanDepartureLabel, isAgent, isDeactivatedAgent, isExternal, message.senderId, senderAgent?.name, senderMember?.name]);
+  const ownerWindow = useOwnerWindow();
+  // This row's own window's timers, clipboard and toasts: an object window's run, take a copy and show it while the main window is hidden or unfocused.
+  const ownerTimers = useOwnerTimers();
+  const rowToast = useToast();
+  const copyFromRow = useCallback((text: string) => copyTextToClipboard(text, formatMessageRef.current, { view: ownerWindow })
+    .catch(() => { rowToast.error(formatMessageRef.current({ id: "message.chatPanel.clipboardBlocked" })); }), [ownerWindow, rowToast]);
   const senderMentionChannelId = mentionComposerChannelId ?? message.channelId;
   const insertSenderMention = useCallback(() => {
     if (!senderMention) return;
     dispatchSenderMentionInsert({
       channelId: senderMentionChannelId,
       mention: senderMention,
-    });
-  }, [senderMention, senderMentionChannelId]);
+    }, ownerWindow);
+  }, [ownerWindow, senderMention, senderMentionChannelId]);
+  // message_action_selected: a reply inside a thread vs a top-level row.
+  const inThread = Boolean(parentMessageId);
   const handleSenderNameMention = useCallback((e: MouseEvent<HTMLButtonElement>) => {
     e.preventDefault();
     e.stopPropagation();
+    trackMessageAction("mention_sender", "sender_name", inThread);
     insertSenderMention();
-  }, [insertSenderMention]);
+  }, [inThread, insertSenderMention]);
+  const isObjectWindow = useObjectWindow() !== null;
   const storeOpenThread = useThreadStore((s) => s.openThread);
   const openThread = useCallback((request: OpenThreadRequest) => {
     if (onOpenThread) {
@@ -2979,6 +2533,21 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     }
     return storeOpenThread(request);
   }, [onOpenThread, storeOpenThread]);
+  const openThreadFromLink = useCallback((
+    target: OpenThreadRequest,
+    navigateParent: () => void,
+    canOpenAfterNavigate?: () => boolean,
+  ) => {
+    const currentConversationId = parentChannelId || message.channelId;
+    if (isObjectWindow && onOpenThread && target.parentChannelId === currentConversationId) {
+      onOpenThread(target);
+      return;
+    }
+    navigateParent();
+    if (canOpenAfterNavigate && !canOpenAfterNavigate()) return;
+    if (isObjectWindow) void storeOpenThread(target);
+    else void openThread(target);
+  }, [isObjectWindow, message.channelId, onOpenThread, openThread, parentChannelId, storeOpenThread]);
   const closeThread = useThreadStore((s) => s.closeThread);
   // Per-row answers, so a change to another thread does not re-render this row.
   const threadFollowedInStore = useThreadStore((s) => isThreadFollowed(s, message.id));
@@ -2989,8 +2558,11 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
   // Subscribe to this row's own answer, not the raw ids: every rendered row
   // mounts this component, so selecting the ids re-rendered the whole list on
   // each thread open/close. A boolean only changes for the old and new parent.
-  const isOpenThreadParent = useThreadStore((s) =>
+  const storeIsOpenThreadParent = useThreadStore((s) =>
     s.openParentMessageId === message.id && s.openParentChannelId === message.channelId);
+  const isOpenThreadParent = isObjectWindow && openThreadParentMessageId !== undefined
+    ? openThreadParentMessageId === message.id
+    : storeIsOpenThreadParent;
 
   // Select mode (multi-select share). Subscribed early because handleMobileTap
   // below intercepts clicks when scoped here.
@@ -3023,6 +2595,9 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
       : false,
   );
   const toggleSelection = useSelectionStore((s) => s.toggle);
+  // The surface answers a row's select intent with its timeline's order
+  // (messageSelectIntent.ts); a row never reads the list itself.
+  const selectIntent = useContext(MessageSelectIntentContext);
   const enterSelection = useSelectionStore((s) => s.enter);
   const enterThreadSelection = useSelectionStore((s) => s.enterThread);
   const isSelectedAsThreadParent =
@@ -3042,6 +2617,20 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
   const canShowThreadFollowAction = !readOnlyProjection && (!hideThreadActions || !!showThreadFollowAction);
   const messageRef = useRef<HTMLDivElement | null>(null);
   const messageBodyRef = useRef<HTMLDivElement | null>(null);
+  // Link cards for the links in the text: App links (protocol v3.2.3
+  // addendum 5) and first-party objects (Artifacts), one hook for both, read
+  // once the body is in view; shown as chips by the Markdown links below, and
+  // the Artifacts again as the cards under the text, from the same answers.
+  // Ordinary chat and thread messages only (docs/development/app-link-previews.md).
+  const linkCards = useMessageLinkCards({
+    messageId: message.id,
+    content: message.content,
+    conversationId: message.channelId,
+    enabled: !readOnlyProjection && !forwardedBundleMetadata,
+    appLinksRead: serverReadsMessageLinks(message),
+    target: messageBodyRef,
+    card: messageCard?.acting ?? null,
+  });
   // Stryker disable all: React effect wiring delegates branch decisions to
   // behavior-tested helpers; source contracts pin the API endpoint and render
   // use sites while the focused mutation oracle avoids full MessageItem DOM.
@@ -3053,6 +2642,21 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     ? threadSummary?.threadChannelId ?? followedListThreadChannelId
     : null;
   const hasThreadConversation = !!threadSummary?.threadChannelId || (threadSummary?.replyCount ?? 0) > 0 || threadFollowed;
+  // In a thread panel: the thread's own Follow / Unfollow (its header ⋯'s),
+  // beside Mark Thread as Unread on every message; null elsewhere. The
+  // thread's parent then shows it there only, not also as its own thread's.
+  // Inside a task conversation, `enclosingThreadFollow` is null because there
+  // is no parentMessageId — suppress own-thread Follow so a message inside a
+  // task or thread conversation never offers a nested thread follow (#wg-rbac:#105).
+  const enclosingThreadIdentity = useContext(OpenThreadContext);
+  const enclosingThreadFollow = useEnclosingThreadFollowCommand();
+  const enclosingThreadFollowCommand = readOnlyProjection ? null : enclosingThreadFollow;
+  const inSubConversationSurface = Boolean(parentMessageId) || enclosingThreadIdentity !== null;
+  const showOwnThreadFollowAction =
+    canShowThreadFollowAction
+    && hasThreadConversation
+    && !enclosingThreadFollowCommand
+    && !inSubConversationSurface;
   const threadUnreadCount = threadSummary?.unreadCount ?? 0;
   const firstUnreadThreadMessageId = threadUnreadCount > 0 ? threadSummary?.firstUnreadMessageId ?? null : null;
   const threadDraftChannelId = !hideThreadActions
@@ -3102,12 +2706,26 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     });
   }, [closeProfile, message.channelId, message.id, onBeforeOpenThread, openThread, parentChannelId, threadDraftChannelId]);
 
-  const handleOpenThreadReplies = useCallback(() => {
+  const handleOpenThreadReplies = useCallback((event?: MouseEvent<HTMLButtonElement>) => {
+    const chId = parentChannelId || message.channelId;
+    if (!readOnlyProjection && event && isChatNewWindowClick(event)) {
+      const from = isElementNode(event.currentTarget) ? event.currentTarget : null;
+      const parentRouteKind = findStoredChannel(useChannelStore.getState(), chId)?.type === "dm" ? "dm" : "channel";
+      if (openThreadInWindowOrWarn(chId, message.id, {
+        from,
+        threadChannelId: threadDraftChannelId,
+        focusedMessageId: firstUnreadThreadMessageId,
+        parentRouteKind,
+      }, formatMessage) !== "disabled") {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+    }
     onBeforeOpenThread?.();
     // Keep the reply badge/inline preview path consistent with the explicit
     // "Reply in thread" action above when Profile is open over the Channel.
     closeProfile();
-    const chId = parentChannelId || message.channelId;
     // Stryker disable next-line ObjectLiteral: typed thread payload shape is covered by openThread payload/source contracts.
     openThread({
       parentChannelId: chId,
@@ -3115,7 +2733,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
       focusedMessageId: firstUnreadThreadMessageId,
       initialThreadChannelId: threadDraftChannelId,
     });
-  }, [closeProfile, firstUnreadThreadMessageId, message.channelId, message.id, onBeforeOpenThread, openThread, parentChannelId, threadDraftChannelId]);
+  }, [closeProfile, firstUnreadThreadMessageId, formatMessage, message.channelId, message.id, onBeforeOpenThread, openThread, parentChannelId, readOnlyProjection, threadDraftChannelId]);
   // Stryker restore all
 
   // Scoped attachment comment (cindyz 6/11): clicking the `re:` chip jumps to
@@ -3182,31 +2800,6 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     }
   }, [message.commentRef, parentChannelId, parentMessageId, requestTransientFocus, openThread, nav]);
 
-  // On mobile (no hover), tapping a message opens its thread.
-  // When select mode is active for this message's channel, single-click (any
-  // device) toggles selection instead and we suppress the thread-open path.
-  const handleMobileTap = useCallback((e: MouseEvent) => {
-    if (selectionScopedHere) {
-      const target = e.target as HTMLElement;
-      // Allow links/buttons inside selected rows to still work
-      if (target.closest("a, button")) return;
-      e.preventDefault();
-      toggleSelection(message.id);
-      return;
-    }
-    if (hideThreadActions) return;
-    // Don't open thread if long-press context menu just fired
-    if (longPressFired.current) return;
-    // Only on touch devices (no hover capability); jsdom suites without a
-    // matchMedia stub are treated as touch (the target filter below still
-    // exempts interactive elements, so the guard stays behavior-neutral).
-    if (typeof window.matchMedia === "function" && window.matchMedia("(hover: hover)").matches) return;
-    // Don't intercept clicks on interactive elements (links, buttons, code blocks, images)
-    const target = e.target as HTMLElement;
-    if (target.closest("a, button, pre, code, img")) return;
-    handleReplyInThread();
-  }, [hideThreadActions, handleReplyInThread, selectionScopedHere, toggleSelection, message.id]);
-
   const [resolvingThreadRefKey, setResolvingThreadRefKey] = useState<string | null>(null);
 
   // Transient ref-open failures surface through the standard RUI toast — the
@@ -3216,16 +2809,19 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     toast.error(formatMessageRef.current({ id: notice }));
   }, []);
 
-  const navigableChannels = useMemo(
-    () => [...channels, ...dmChannels.filter((dm) => !channels.some((channel) => channel.id === dm.id))],
-    [channels, dmChannels],
-  );
-  const taskSurfaceChannel = useMemo(
-    () => navigableChannels.find((channel) => channel.id === (parentChannelId || message.channelId)),
-    [message.channelId, navigableChannels, parentChannelId],
-  );
-  const supportsMessageTasks = taskSurfaceChannel !== undefined && taskSurfaceChannel.type !== "thread";
+  // Every conversation a link or ref here can reach: channels, DMs and agents' Lounges (in neither list).
+  const navigableChannels = useMemo(() => {
+    const listed = new Set(channels.map((channel) => channel.id));
+    return [...channels, ...[...dmChannels, ...loungeChannels].filter((row) => !listed.has(row.id))];
+  }, [channels, dmChannels, loungeChannels]);
+  const findNavigableChannel = useCallback((id: string | null | undefined) => findStoredChannel({ channels, dmChannels, loungeChannels }, id), [channels, dmChannels, loungeChannels]);
+  const taskSurfaceChannel = useMemo(() => findNavigableChannel(parentChannelId || message.channelId), [findNavigableChannel, message.channelId, parentChannelId]);
+  // Where a message can carry a task, and only for someone who may change
+  // tasks there: a reader of a public channel they have not joined gets no
+  // Mark as Done / Reopen / Create task (the server answers those 403).
+  const supportsMessageTasks = offersMessageTaskActions(taskSurfaceChannel);
 
+  const openInDetailSlot = useDetailSlotThreadOpener();
   const handleOpenThreadRef = useCallback(async (intent: ThreadRefIntent) => {
     const threadRefKey = `${intent.serverSlug}:${intent.parentChannelName.toLowerCase()}:${intent.shortId.toLowerCase()}`;
 
@@ -3241,7 +2837,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
 
     const parentChannel = findThreadRefParentChannel(intent, serverSlug, navigableChannels);
     if (!parentChannel) {
-      showThreadRefNotice("message.messageItem.threadUnavailable");
+      showThreadRefNotice(threadRefMissingParentNotice(intent, serverSlug, navigableChannels));
       return;
     }
     const isRequestAuthorityCurrent = captureThreadRouteAuthorityGuard(serverSlug, () => {
@@ -3261,22 +2857,9 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
         shortId: intent.shortId,
         summaries: useThreadStore.getState().summaries,
         followedThreads: useThreadStore.getState().followedThreads,
-        loadContext: async (channelId, targetShortId) => {
-          const { data } = await api.get<{
-            targetMessageId?: string | null;
-            canonicalTarget?: {
-              kind?: string;
-              channelId?: string;
-              messageId?: string;
-              threadParentMessageId?: string;
-              threadChannelId?: string | null;
-            } | null;
-          }>(
-            `/messages/context/${targetShortId}`,
-            { params: { channelId } },
-          );
-          return data;
-        },
+        // A thread whose first message is behind the plan's history window
+        // still opens: on its history paywall (task #8, frames 6b, 7).
+        loadContext: loadThreadRefContext,
       });
     } finally {
       setResolvingThreadRefKey((current) => current === threadRefKey ? null : current);
@@ -3284,20 +2867,21 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
 
     if (!isRequestAuthorityCurrent()) return;
     if (threadTarget) {
-      if (parentChannel?.type === "dm") {
-        nav.toDmMessage(threadTarget.parentChannelId, threadTarget.parentMessageId);
-      } else {
-        nav.toMessage(threadTarget.parentChannelId, threadTarget.parentMessageId);
-      }
-      if (!isRequestAuthorityCurrent()) return;
-      void openThread({
-        ...threadTarget,
-        focusedMessageId: intent.focusedMessageId ?? threadTarget.focusedMessageId,
-      });
+      const target = { ...threadTarget, focusedMessageId: intent.focusedMessageId ?? threadTarget.focusedMessageId };
+      // In Activity's or Search's detail slot it takes the slot's place (detailSlotThread.ts).
+      if (openInDetailSlot?.(target)) return;
+      openThreadFromLink(
+        target,
+        () => {
+          if (parentChannel?.type === "dm") nav.toDmMessage(threadTarget.parentChannelId, threadTarget.parentMessageId);
+          else nav.toMessage(threadTarget.parentChannelId, threadTarget.parentMessageId);
+        },
+        isRequestAuthorityCurrent,
+      );
       return;
     }
     showThreadRefNotice("message.messageItem.threadUnavailable");
-  }, [nav, navigableChannels, openThread, serverSlug, showThreadRefNotice, threadRefAuthorityUnavailable]);
+  }, [nav, navigableChannels, openInDetailSlot, openThreadFromLink, serverSlug, showThreadRefNotice, threadRefAuthorityUnavailable]);
 
   // Stryker disable all: message-ref navigation dependency-array rewrites are
   // equivalent in the static mutation oracle; behavior coverage exercises the
@@ -3333,36 +2917,62 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     if (!sourceTarget || sourceTarget.type === "dm" || sourceTarget.labelVisibility !== "public") return;
 
     if (sourceTarget.type === "thread" && item.sourceThreadId && item.parentChannelId) {
-      const parentChannel = navigableChannels.find((channel) => channel.id === item.parentChannelId);
+      const parentChannel = findNavigableChannel(item.parentChannelId);
       if (!parentChannel || parentChannel.type === "dm") return;
       try {
-        const { data } = await api.get<{
-          canonicalTarget?: {
-            kind?: string;
-            messageId?: string;
-            threadParentMessageId?: string;
-            threadChannelId?: string | null;
-          };
-        }>(`/messages/context/${sourceMessageId}`, { params: { channelId: item.parentChannelId } });
+        let data: { canonicalTarget?: ContextCanonicalTarget | null };
+        try {
+          ({ data } = await api.get<{ canonicalTarget?: ContextCanonicalTarget | null }>(`/messages/context/${sourceMessageId}`, { params: { channelId: item.parentChannelId } }));
+        } catch (error) {
+          // A source behind the plan's history window still opens, on the
+          // thread's paywall centered on it (task #8, frame 9).
+          const hidden = readHistoryLimitedError(error);
+          if (!hidden) throw error;
+          data = hidden;
+        }
         const target = data.canonicalTarget;
         if (target?.kind === "thread" && target.threadParentMessageId) {
-          nav.toMessage(item.parentChannelId, target.threadParentMessageId);
-          void openThread({
-            parentChannelId: item.parentChannelId,
-            parentMessageId: target.threadParentMessageId,
-            focusedMessageId: target.messageId ?? sourceMessageId,
-            initialThreadChannelId: target.threadChannelId ?? item.sourceThreadId,
-          });
+          const parentId = item.parentChannelId;
+          const parentMessage = target.threadParentMessageId;
+          openThreadFromLink(
+            {
+              parentChannelId: parentId,
+              parentMessageId: parentMessage,
+              focusedMessageId: target.messageId ?? sourceMessageId,
+              initialThreadChannelId: target.threadChannelId ?? item.sourceThreadId,
+            },
+            () => nav.toMessage(parentId, parentMessage),
+          );
           return;
         }
         if (!target) {
-          nav.toMessage(item.parentChannelId, sourceMessageId);
-          void openThread({
-            parentChannelId: item.parentChannelId,
-            parentMessageId: sourceMessageId,
-            focusedMessageId: sourceMessageId,
-            initialThreadChannelId: item.sourceThreadId,
-          });
+          // Never fall back to opening a thread on `sourceMessageId` itself:
+          // for a forwarded/quoted thread reply that would try to open a
+          // nested thread. Resolve the thread channel's real parent message
+          // instead, or report unavailable (#wg-rbac:#105).
+          const conversation = await loadConversationIdentity(item.sourceThreadId).catch(() => null);
+          if (
+            conversation?.type === "thread"
+            && conversation.parentChannelId
+            && conversation.parentMessageId
+          ) {
+            const resolvedParentChannel = findNavigableChannel(conversation.parentChannelId);
+            if (resolvedParentChannel && resolvedParentChannel.type !== "dm" && !isSubConversationType(resolvedParentChannel.type)) {
+              const parentId = conversation.parentChannelId;
+              const parentMessage = conversation.parentMessageId;
+              openThreadFromLink(
+                {
+                  parentChannelId: parentId,
+                  parentMessageId: parentMessage,
+                  focusedMessageId: sourceMessageId,
+                  initialThreadChannelId: item.sourceThreadId,
+                },
+                () => nav.toMessage(parentId, parentMessage),
+              );
+              return;
+            }
+          }
+          showThreadRefNotice("message.messageItem.sourceUnavailable");
           return;
         }
       } catch {
@@ -3374,10 +2984,10 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     }
 
     if (!item.sourceTargetId) return;
-    const sourceChannel = navigableChannels.find((channel) => channel.id === item.sourceTargetId);
+    const sourceChannel = findNavigableChannel(item.sourceTargetId);
     if (!sourceChannel || sourceChannel.type === "dm") return;
     await handleOpenMessageRef(sourceChannel, sourceMessageId, null);
-  }, [handleOpenMessageRef, nav, navigableChannels, openThread, showThreadRefNotice]);
+  }, [findNavigableChannel, handleOpenMessageRef, nav, openThreadFromLink, showThreadRefNotice]);
   // Stryker restore all
 
   // Save / unsave message
@@ -3396,16 +3006,43 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     handleToggleSave();
   }, [handleToggleSave]);
 
-  // Context menu for "Convert to task"
-  const [ctxMenu, setCtxMenu] = useState<{ anchorX: number; anchorY: number; x: number; y: number; source: "pointer" | "touch" } | null>(null);
+  // The message's context menu (right click, long press, or the toolbar's More)
+  const [ctxMenu, setCtxMenu] = useState<{
+    anchor: PopupAnchorTarget;
+    source: "pointer" | "touch";
+    fromToolbar?: boolean;
+    inQuotePreview?: boolean;
+  } | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const [ctxMenuNode, setCtxMenuNode] = useState<HTMLDivElement | null>(null);
+  const setCtxMenuElement = useCallback((node: HTMLDivElement | null) => {
+    ctxMenuRef.current = node;
+    setCtxMenuNode(node);
+  }, []);
+  /** An action chosen in the message menu, recorded with how the menu was opened. */
+  const trackFromMenu = useCallback((action: Parameters<typeof trackMessageAction>[0]) => {
+    trackMessageAction(action, ctxMenu ? messageMenuSurface(ctxMenu) : "context_menu", inThread);
+  }, [ctxMenu, inThread]);
+  // Set when the toolbar's More button opened the menu from the keyboard:
+  // focus moves into the menu, and Escape hands it back to this button.
+  const ctxMenuReturnFocusRef = useRef<HTMLButtonElement | null>(null);
   // iOS can emit a synthetic mousedown/click pair after long-press touchend.
   // Keep a short-lived portal shield mounted so neither event reaches the
   // outside-click overlay and closes the menu as soon as the finger lifts.
   const [ctxMenuClickShielded, setCtxMenuClickShielded] = useState(false);
-  const ctxMenuShieldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Every emoji, opened by Add Reaction (`smile-plus`) at the end of the
+  // menu's quick reactions; it opens where the menu was.
+  // `focusSearch`: opened from the keyboard, so the panel focuses its search field itself (the library's own
+  // autofocus puts focus there for a pointer too).
+  const [emojiPickerAt, setEmojiPickerAt] = useState<{ anchor: PopupAnchorTarget; focusSearch: boolean } | null>(null);
+  const [emojiPickerNode, setEmojiPickerNode] = useState<HTMLDivElement | null>(null);
+  // What the picker was opened for, however it was opened: where focus goes back when Escape or a choice made from
+  // the keyboard closes it.
+  const emojiPickerReturnFocusRef = useRef<HTMLElement | null>(null);
+  const ctxMenuShieldTimerRef = useRef<number | null>(null);
   const handleManualTranslate = useCallback(() => {
     if (!showManualTranslationAction || manualTranslationPending || !translationTargetLanguage) return;
+    trackFromMenu("translate");
     setCtxMenu(null);
     void requestTranslations([message], {
       targetLanguage: translationTargetLanguage,
@@ -3413,6 +3050,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
       force: true,
     });
   }, [
+    trackFromMenu,
     manualTranslationPending,
     message,
     requestTranslations,
@@ -3420,16 +3058,8 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     translationTargetLanguage,
     viewerUserId,
   ]);
-  const convertMessage = useTaskStore((s) => s.convertMessage);
   const channelTasks = useTaskStore((s) => s.tasks);
 
-  // Parked with TaskChipList: grouping the channel's tasks by message id is
-  // what feeds the list, and it comes back when the list does.
-  // const messageTasks = useMemo(
-  //   () => channelTasks.filter((t) => t.messageId === message.id)
-  //     .sort((a, b) => a.taskNumber - b.taskNumber),
-  //   [channelTasks, message.id],
-  // );
 
   // A task with no host message cannot use the thread-backed modal, so it
   // falls back to the legacy panel (@stdrc msg=1561f8fc). Everything reaching
@@ -3437,32 +3067,33 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
   // rather than the assumption keeps the two paths honest.
 
   const serverTasks = useTaskStore((s) => s.serverTasks);
-  const knownTaskNumbers = useMemo(() => {
-    const nums = new Set<number>();
-    for (const t of channelTasks) nums.add(t.taskNumber);
-    for (const t of serverTasks) nums.add(t.taskNumber);
-    return nums;
-  }, [channelTasks, serverTasks]);
-  // Task #662 research prototype: full task payloads for inline task refs,
-  // from the same source as knownTaskNumbers. Channel tasks win over the
-  // server cache for the same number.
-  const taskByNumber = useMemo(() => {
-    const map = new Map<number, Task>();
-    for (const t of serverTasks) map.set(t.taskNumber, t);
-    for (const t of channelTasks) map.set(t.taskNumber, t);
+  // Task #662: full task payloads for inline task refs, keyed by (channel,
+  // number) — task numbers repeat across channels, so a number-only key let
+  // a ref's badge show another channel's task. A ref is "known" when its key
+  // is here. Channel tasks win over the server cache for the same task.
+  const taskByChannelNumber = useMemo(() => {
+    const map = new Map<string, Task>();
+    for (const t of serverTasks) map.set(taskRefKey(t.channelId, t.taskNumber), t);
+    for (const t of channelTasks) map.set(taskRefKey(t.channelId, t.taskNumber), t);
     // The message's own linked task is always the freshest source for a ref
     // in that message's body.
-    if (linkedTask) map.set(linkedTask.taskNumber, linkedTask);
+    if (linkedTask) map.set(taskRefKey(linkedTask.channelId, linkedTask.taskNumber), linkedTask);
     return map;
   }, [channelTasks, serverTasks, linkedTask]);
+  const taskContextChannelId = parentChannelId || message.channelId;
   const updateTaskStatus = useTaskStore((s) => s.updateTaskStatus);
-  const [converting, setConverting] = useState(false);
   const pendingReactionEmojisRef = useRef<Set<string>>(new Set());
   const reactionFailureFlashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [reactionFailureEmoji, setReactionFailureEmoji] = useState<string | null>(null);
-  const [reactionPicker, setReactionPicker] = useState<{ x: number; y: number } | null>(null);
+  const [reactionPicker, setReactionPicker] = useState<{
+    anchor: PopupAnchorTarget;
+    side: "top" | "bottom";
+    align: "end" | "center";
+    sideOffset: number;
+  } | null>(null);
+  const [reactionPickerNode, setReactionPickerNode] = useState<HTMLDivElement | null>(null);
   const reactionPickerCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [senderCtxMenu, setSenderCtxMenu] = useState<{ x: number; y: number } | null>(null);
+  const [senderCtxMenu, setSenderCtxMenu] = useState<{ anchor: PopupAnchorTarget } | null>(null);
   const senderHandleText = senderMention ? `@${senderMention.name}` : null;
 
   const handleSenderContextMenu = (e: MouseEvent<HTMLElement>) => {
@@ -3471,50 +3102,182 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     setCtxMenu(null);
     setReactionPicker(null);
     setSenderCtxMenu({
-      x: e.clientX,
-      y: e.clientY,
+      anchor: capturePointAnchor(e.clientX, e.clientY, e.currentTarget),
     });
   };
   const closeSenderCtxMenu = useCallback(() => setSenderCtxMenu(null), []);
+  // The sender menu: closed by its anchor scrolling out of view or going, and by Esc (a "menu" layer).
+  const [senderCtxMenuNode, setSenderCtxMenuNode] = useState<HTMLDivElement | null>(null);
+  useAnchorHiddenClose(senderCtxMenuNode, senderCtxMenu?.anchor, closeSenderCtxMenu);
+  useShortcutLayer("menu", !!senderCtxMenu, { ignoreDefaultPrevented: true, onEscape: () => { closeSenderCtxMenu(); } });
 
   const handleOpenThreadFromContextMenu = useCallback(() => {
+    trackFromMenu("reply_in_thread");
     setCtxMenu(null);
     handleReplyInThread();
-  }, [handleReplyInThread]);
-  const [reactionPopover, setReactionPopover] = useState<{
-    emoji: string;
-    visibleNames: string[];
-    hiddenCount: number;
-    x: number;
-    y: number;
-  } | null>(null);
+  }, [handleReplyInThread, trackFromMenu]);
+  // Forward this message straight from its row (task #35). Only messages the
+  // composer accepts get the entry: not system rows, action cards or bundles.
+  const forwardMessage = useContext(MessageForwardContext);
+  const canForwardThisMessage = !!forwardMessage && getForwardableMessages([message]).messages.length === 1;
+  // The toolbar's More opens this context menu; system rows have none, and
+  // select mode suppresses it.
+  const canOpenMenuFromToolbar = !isSystem && !selectionActive;
+  const handleForward = useCallback((event?: MouseEvent) => {
+    event?.stopPropagation();
+    trackMessageAction("forward", ctxMenu ? messageMenuSurface(ctxMenu) : "hover_toolbar", inThread);
+    setCtxMenu(null);
+    forwardMessage?.(message);
+  }, [ctxMenu, forwardMessage, inThread, message]);
   const documentPreviewLoadingId = useDocumentPreviewStore((state) => state.loadingId);
   const mediaPreviewLoadingId = useMediaPreviewStore((state) => state.loadingId);
   const htmlPreviewLoadingId = mediaPreviewLoadingId;
   const videoPreviewLoadingId = mediaPreviewLoadingId;
 
-  const positionReactionPickerFromRect = useCallback((rect: DOMRect) => {
+  // When a double tap opened the bar (see REACTION_PICKER_TAP_SHIELD_MS); minus
+  // infinity when the bar opened from a button.
+  const reactionPickerTapOpenedAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const openReactionPicker = useCallback((target: HTMLElement) => {
     if (reactionPickerCloseTimerRef.current) {
       clearTimeout(reactionPickerCloseTimerRef.current);
       reactionPickerCloseTimerRef.current = null;
     }
-    const viewportWidth = window.innerWidth;
-    const viewportHeight = window.innerHeight;
-    const minLeft = REACTION_PICKER_VIEWPORT_MARGIN;
-    const maxLeft = Math.max(minLeft, viewportWidth - REACTION_PICKER_WIDTH - REACTION_PICKER_VIEWPORT_MARGIN);
-    const desiredLeft = rect.right - REACTION_PICKER_WIDTH;
-    const belowTop = rect.bottom + 4;
-    const maxTop = Math.max(REACTION_PICKER_VIEWPORT_MARGIN, viewportHeight - REACTION_PICKER_HEIGHT - REACTION_PICKER_VIEWPORT_MARGIN);
-    const desiredTop = belowTop > maxTop && rect.top > REACTION_PICKER_HEIGHT + REACTION_PICKER_VIEWPORT_MARGIN
-      ? rect.top - REACTION_PICKER_HEIGHT - 4
-      : belowTop;
-
     window.dispatchEvent(new CustomEvent(REACTION_PICKER_EVENT, { detail: { messageId: message.id } }));
+    reactionPickerTapOpenedAtRef.current = Number.NEGATIVE_INFINITY;
     setReactionPicker({
-      x: Math.min(Math.max(desiredLeft, minLeft), maxLeft),
-      y: Math.min(Math.max(desiredTop, REACTION_PICKER_VIEWPORT_MARGIN), maxTop),
+      anchor: target,
+      side: "bottom",
+      align: "end",
+      sideOffset: 4,
     });
   }, [message.id]);
+
+  const positionReactionPickerAtTap = useCallback((point: MessageTapPoint) => {
+    if (reactionPickerCloseTimerRef.current) {
+      clearTimeout(reactionPickerCloseTimerRef.current);
+      reactionPickerCloseTimerRef.current = null;
+    }
+    window.dispatchEvent(new CustomEvent(REACTION_PICKER_EVENT, { detail: { messageId: message.id } }));
+    reactionPickerTapOpenedAtRef.current = Date.now();
+    setReactionPicker({
+      anchor: capturePointAnchor(point.x, point.y, messageRef.current),
+      side: "top",
+      align: "center",
+      sideOffset: REACTION_PICKER_TAP_CLEARANCE,
+    });
+  }, [message.id]);
+
+  // Long-press to open context menu on mobile
+  const longPressTimer = useRef<number | null>(null);
+  const longPressFired = useRef(false);
+  // Where the current touch started; null when no finger is down on this row.
+  const touchPointRef = useRef<{ x: number; y: number; inQuotePreview?: boolean } | null>(null);
+
+  const openTouchContextMenu = useCallback((point: { x: number; y: number; inQuotePreview?: boolean }) => {
+    if (longPressTimer.current) {
+      ownerTimers.clearTimeout(longPressTimer.current);
+      longPressTimer.current = null;
+    }
+    longPressFired.current = true;
+    trackMessageAction("open_menu", "long_press", inThread);
+    setCtxMenu({
+      anchor: capturePointAnchor(point.x, point.y, messageRef.current),
+      source: "touch",
+      inQuotePreview: point.inQuotePreview,
+    });
+    setReactionPicker(null);
+    setCtxMenuClickShielded(true);
+    if (ctxMenuShieldTimerRef.current) ownerTimers.clearTimeout(ctxMenuShieldTimerRef.current);
+    ctxMenuShieldTimerRef.current = ownerTimers.setTimeout(() => {
+      setCtxMenuClickShielded(false);
+      ctxMenuShieldTimerRef.current = null;
+    }, 600);
+  }, [inThread, ownerTimers]);
+
+  // Taps on a touch screen (raft-design states.md "Taps on a touch screen",
+  // stdrc 2026-10-29): a tap opens the thread (nothing inside a thread), a
+  // double tap opens the quick-reaction bar at the message, never a reaction
+  // by itself. Select mode keeps its own tap, below. The bar opens at the
+  // finger, not the row: a row taller than the screen would clamp it under
+  // the finger.
+  const openQuickReactionsAtTap = useCallback((point: MessageTapPoint) => {
+    setCtxMenu(null);
+    positionReactionPickerAtTap(point);
+  }, [positionReactionPickerAtTap]);
+  const readLongPressFired = useCallback(() => longPressFired.current, []);
+  const touchTaps = useMessageTouchTaps({
+    rowRef: messageRef,
+    enabled: actionable && !isSystem && !selectionActive,
+    onTap: threadReplyStartHidden ? null : handleReplyInThread,
+    onDoubleTap: canReact && !isSystem ? openQuickReactionsAtTap : null,
+    longPressFired: readLongPressFired,
+  });
+  const { ownsClick: touchTapsOwnClick } = touchTaps;
+
+  // When select mode is active for this message's channel, single-click (any
+  // device) toggles selection instead and we suppress the thread-open path.
+  // A click the browser derived from a touch belongs to the taps above. Any
+  // other click on a device without hover (a screen reader's activation)
+  // opens the thread at once.
+  const selectThisMessage = useCallback((range: boolean) => {
+    if (selectIntent) selectIntent.select(message.id, { range });
+    else if (range) useSelectionStore.getState().selectRange([message.id], message.id);
+    else toggleSelection(message.id);
+  }, [message.id, selectIntent, toggleSelection]);
+  // In select mode the whole row is the selection target: a click anywhere in
+  // it (its links, thread and task cards, images, avatar) toggles it, or with
+  // Shift takes the range from the anchor, and never opens what it landed on.
+  // Capture phase: preventDefault stops a link's navigation, and
+  // stopPropagation is needed too, because the row's buttons (thread card,
+  // task chip, image, avatar) act in their own onClick, which preventDefault
+  // does not stop. Portaled children (this row's menus) are not in the row's
+  // DOM and keep their clicks.
+  const handleSelectClickCapture = useCallback((e: MouseEvent) => {
+    if (!isDomNode(e.target) || !e.currentTarget.contains(e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    // The release of a long-press that opened the selection menu.
+    if (longPressFired.current) {
+      longPressFired.current = false;
+      return;
+    }
+    selectThisMessage(e.shiftKey);
+  }, [selectThisMessage]);
+  // Shift+mousedown would extend the browser's text selection across every
+  // row up to here; in select mode Shift+click is a range of messages.
+  const handleSelectMouseDown = useCallback((e: MouseEvent) => {
+    if (e.shiftKey) e.preventDefault();
+  }, []);
+  // A middle-click on a link would open it in a new tab: in select mode the
+  // row is the target, so it does nothing.
+  const handleSelectAuxClickCapture = useCallback((e: MouseEvent) => {
+    if (!isDomNode(e.target) || !e.currentTarget.contains(e.target)) return;
+    e.preventDefault();
+  }, []);
+  // A mouse or pen press is a new gesture: a touch long-press before it must
+  // not swallow its click (the flag is otherwise reset only by a touch).
+  const touchTapsPointerDown = touchTaps.handlers.onPointerDown;
+  const handleRowPointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== "touch") longPressFired.current = false;
+    touchTapsPointerDown?.(e);
+  }, [touchTapsPointerDown]);
+
+  const handleMobileTap = useCallback((e: MouseEvent) => {
+    // Select mode's click is the capture handler's.
+    if (selectionScopedHere) return;
+    if (touchTapsOwnClick()) return;
+    if (threadReplyStartHidden) return;
+    // Don't open thread if long-press context menu just fired
+    if (longPressFired.current) return;
+    // Only on touch devices (no hover capability); jsdom suites without a
+    // matchMedia stub are treated as touch (the target filter below still
+    // exempts interactive elements, so the guard stays behavior-neutral).
+    if (typeof ownerWindow.matchMedia === "function" && ownerWindow.matchMedia("(hover: hover)").matches) return;
+    // Don't intercept clicks on interactive elements (links, buttons, code blocks, images)
+    const target = e.target as HTMLElement;
+    if (target.closest("a, button, pre, code, img")) return;
+    handleReplyInThread();
+  }, [threadReplyStartHidden, handleReplyInThread, ownerWindow, selectionScopedHere, touchTapsOwnClick]);
 
   const handleContextMenu = useCallback((e: MouseEvent) => {
     if (isSystem) return;
@@ -3522,7 +3285,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     // DOM target lives outside this message. A modal menu's backdrop owns that
     // interaction; treating it as a message right-click/long-press reopens this
     // context menu after the child overlay dismisses.
-    if (!(e.target instanceof Node) || !e.currentTarget.contains(e.target)) return;
+    if (!isDomNode(e.target) || !e.currentTarget.contains(e.target)) return;
     // If the right-click landed on an external link, defer to the browser's
     // native context menu (Open in new tab / Copy link address) instead of our
     // message menu — the user is targeting the link, not the message. Scoped to
@@ -3530,7 +3293,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     // renderers) so internal ref chips (@mention / #channel / task / thread /
     // permalink) keep the message menu. Do NOT preventDefault here so the native
     // menu can appear. (artin task #489)
-    if (e.target instanceof Element && e.target.closest('a[target="_blank"]')) {
+    if (isElementNode(e.target) && e.target.closest('a[target="_blank"]')) {
       return;
     }
     // Once select mode is active, a second right-click should not re-open the
@@ -3543,19 +3306,43 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
       return;
     }
     e.preventDefault();
+    // Android Chrome also fires contextmenu for a touch long-press (task #50).
+    // While a finger is down, the touch path owns the gesture: open the touch
+    // menu now if the timer has not fired yet (Android's 400ms can beat our
+    // 500ms), and never a second, pointer-placed one.
+    if (touchPointRef.current) {
+      if (!longPressFired.current) openTouchContextMenu(touchPointRef.current);
+      return;
+    }
+    const inQuotePreview = isElementNode(e.target) && Boolean(e.target.closest("[data-quote-reply-preview='true']"));
+    trackMessageAction("open_menu", "context_menu", inThread);
     setCtxMenu({
-      anchorX: e.clientX,
-      anchorY: e.clientY,
-      x: e.clientX,
-      y: e.clientY,
+      anchor: capturePointAnchor(e.clientX, e.clientY, messageRef.current),
       source: "pointer",
+      inQuotePreview,
     });
     setReactionPicker(null);
-  }, [isSystem, selectionActive]);
+  }, [inThread, isSystem, selectionActive, openTouchContextMenu]);
 
-  // Long-press to open context menu on mobile
-  const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const longPressFired = useRef(false);
+  // The hover toolbar's shortcuts (message_action_selected surface hover_toolbar).
+  const handleToolbarReplyInThread = useCallback(() => {
+    trackMessageAction("reply_in_thread", "hover_toolbar", inThread);
+    handleReplyInThread();
+  }, [handleReplyInThread, inThread]);
+  const handleToolbarToggleSave = useCallback(() => {
+    trackMessageAction(isSaved ? "unsave" : "save", "hover_toolbar", inThread);
+    handleToggleSave();
+  }, [handleToggleSave, inThread, isSaved]);
+
+  // The hover toolbar's More button opens the same menu under itself.
+  const handleOpenMenuFromToolbar = useCallback((e: MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    // detail 0: activated with Enter/Space rather than a pointer click.
+    ctxMenuReturnFocusRef.current = e.detail === 0 ? e.currentTarget : null;
+    trackMessageAction("open_menu", "toolbar_menu", inThread);
+    setCtxMenu({ anchor: e.currentTarget, source: "pointer", fromToolbar: true });
+    setReactionPicker(null);
+  }, [inThread]);
 
   const handleTouchStart = useCallback((e: TouchEvent) => {
     if (isSystem) return;
@@ -3563,99 +3350,132 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     // bubbles that touch through MessageItem, but DOM containment is the
     // ownership boundary: only touches physically inside the row may arm the
     // message long-press timer.
-    if (!(e.target instanceof Element) || !e.currentTarget.contains(e.target)) return;
-    const target = e.target;
-    if (target.closest("[data-message-selectable='true']")) return;
+    if (!isElementNode(e.target) || !e.currentTarget.contains(e.target)) return;
+    // The row owns the long press (LONG_PRESS_OWNER_PROPS below), except on a
+    // disabled card button that takes it back to show its reason
+    // (`openOnLongPress`, DS Tooltip › Touch screens): that hold is the tooltip's.
+    if (startsInTooltipLongPress(e.target)) return;
+    // External links keep the browser's link menu, matching handleContextMenu.
+    if (e.target.closest('a[target="_blank"]')) return;
     // Parity with handleContextMenu: once select mode is active, long-press
     // should not re-open the context menu either. Mobile users toggle
     // selection by tapping rows in select mode; the popup menu here would
     // only get in the way.
-    if (selectionActive) return;
+    // Every touch starts a new gesture, including one that opens no menu: a
+    // long-press before it must not swallow this tap's click.
     longPressFired.current = false;
+    if (selectionActive) return;
     const touch = e.touches[0];
-    const x = touch.clientX;
-    const y = touch.clientY;
-    longPressTimer.current = setTimeout(() => {
-      longPressFired.current = true;
-      setCtxMenu(placeTouchMessageContextMenu({ x, y }));
-      setReactionPicker(null);
-      setCtxMenuClickShielded(true);
-      if (ctxMenuShieldTimerRef.current) clearTimeout(ctxMenuShieldTimerRef.current);
-      ctxMenuShieldTimerRef.current = setTimeout(() => {
-        setCtxMenuClickShielded(false);
-        ctxMenuShieldTimerRef.current = null;
-      }, 600);
-    }, 500);
-  }, [isSystem, selectionActive]);
+    const inQuotePreview = isElementNode(e.target) && Boolean(e.target.closest("[data-quote-reply-preview='true']"));
+    const point = { x: touch.clientX, y: touch.clientY, inQuotePreview };
+    touchPointRef.current = point;
+    longPressTimer.current = ownerTimers.setTimeout(() => openTouchContextMenu(point), 500);
+  }, [isSystem, selectionActive, openTouchContextMenu, ownerTimers]);
 
   useEffect(() => () => {
     if (ctxMenuShieldTimerRef.current) {
-      clearTimeout(ctxMenuShieldTimerRef.current);
+      ownerTimers.clearTimeout(ctxMenuShieldTimerRef.current);
       ctxMenuShieldTimerRef.current = null;
     }
-  }, []);
+  }, [ownerTimers]);
 
   const handleTouchEnd = useCallback((e: TouchEvent) => {
+    touchPointRef.current = null;
     if (longPressTimer.current) {
-      clearTimeout(longPressTimer.current);
+      ownerTimers.clearTimeout(longPressTimer.current);
       longPressTimer.current = null;
     }
     if (longPressFired.current) {
       // Prevent synthetic click from closing the menu
       e.preventDefault();
     }
-  }, []);
+  }, [ownerTimers]);
 
   const handleTouchMove = useCallback(() => {
     // Cancel long press if finger moves (scrolling)
+    touchPointRef.current = null;
     if (longPressTimer.current) {
-      clearTimeout(longPressTimer.current);
+      ownerTimers.clearTimeout(longPressTimer.current);
       longPressTimer.current = null;
     }
-  }, []);
+  }, [ownerTimers]);
 
   // Selection-quote v0 (#proj-chat task #32). Which composer the Quote lands
   // in — mirrors the "Share messages…" routing exactly so a thread reply
   // quotes into the thread composer, a thread parent rendered in ThreadPanel
   // quotes into that thread, and a channel-timeline row quotes into the
-  // channel composer.
+  // channel composer. A surface naming its composer wins: task replies have no
+  // parent message or threadId, so inference would pick the channel composer.
   const quoteComposerChannelId = useMemo(() => {
+    if (mentionComposerChannelId) return mentionComposerChannelId;
     if (parentMessageId) return message.channelId; // thread reply → thread channel
-    if (hideThreadActions && message.threadId) return message.threadId; // parent in ThreadPanel
+    if (hideThreadActions && enclosingThreadIdentity !== null && message.threadId) return message.threadId; // parent in ThreadPanel
     return parentChannelId || message.channelId; // channel timeline
-  }, [parentMessageId, hideThreadActions, message.threadId, parentChannelId, message.channelId]);
+  }, [mentionComposerChannelId, parentMessageId, hideThreadActions, enclosingThreadIdentity, message.threadId, parentChannelId, message.channelId]);
 
-  const handleConvertToTask = useCallback(async () => {
+  const quoteAuthorType: QuoteReplyAuthorType =
+    message.senderType === "user" || message.senderType === "agent" || message.senderType === "external_projection"
+      ? message.senderType
+      : "system";
+  const canQuoteThisMessage =
+    !readOnlyProjection
+    && !retracted
+    && !isSystem
+    && !isActionCardMessage
+    && !messageCard
+    && !forwardedBundleMetadata
+    && !message.id.startsWith("optimistic-")
+    && message.content.trim().length > 0
+    && Boolean(quoteComposerChannelId);
+  const handleQuoteWholeMessage = useCallback(() => {
+    if (!canQuoteThisMessage || !quoteComposerChannelId) return;
+    const text = buildWholeMessageQuoteExcerpt(message.content).excerpt;
+    if (!text) return;
+    emitSelectedTextQuote(quoteComposerChannelId, text, {
+      messageId: message.id,
+      authorName: senderDisplayName,
+      authorType: quoteAuthorType,
+      createdAt: message.createdAt,
+      isPartial: false,
+    });
+  }, [canQuoteThisMessage, message.content, message.createdAt, message.id, quoteAuthorType, quoteComposerChannelId, senderDisplayName]);
+  const handleToolbarQuote = useCallback((e: MouseEvent) => {
+    e.stopPropagation();
+    trackMessageAction("quote", "hover_toolbar", inThread);
+    handleQuoteWholeMessage();
+  }, [handleQuoteWholeMessage, inThread]);
+  const handleQuoteFromContextMenu = useCallback(() => {
+    trackFromMenu("quote");
     setCtxMenu(null);
-    setConverting(true);
-    try {
-      await convertMessage(message.id);
-    } catch (err) {
-      console.error("Failed to convert message to task:", err);
-    } finally {
-      setConverting(false);
-    }
-  }, [convertMessage, message.id]);
+    handleQuoteWholeMessage();
+  }, [handleQuoteWholeMessage, trackFromMenu]);
+
+  const openTaskFromList = useOpenTask();
+  // Task v2: a task is created FROM a message (it hangs under it; several may),
+  // never "converted" from it (@stdrc).
+  const [createFromMessageOpen, setCreateFromMessageOpen] = useState(false);
+  const openCreateFromMessage = useCallback(() => {
+    trackFromMenu("create_task");
+    setCtxMenu(null);
+    setCreateFromMessageOpen(true);
+  }, [trackFromMenu]);
+  const closeCreateFromMessage = useCallback(() => setCreateFromMessageOpen(false), []);
+  const createFromMessageSource = useMemo(
+    () => ({ id: message.id, senderName: senderDisplayName, text: extractQuoteReplyPreviewText(messageCardFallbackText(message.content)) }),
+    [message.id, message.content, senderDisplayName],
+  );
 
   const openLinkedTask = useCallback(() => {
     if (!linkedTask) return;
-    if (linkedTask.messageId) {
-      // Declares intent rather than leaving the host to infer it: the thread icon
-    // on this same message opens the replies in the side panel, and only the
-    // badge means "open the task". Inferring from "is the parent a task" cannot
-    // tell those apart — which is how the thread icon started opening a modal.
-    void openThread({
-      parentChannelId: linkedTask.channelId,
-      parentMessageId: linkedTask.messageId,
-      intent: "task",
-    });
-      return;
-    }
-    openLegacyTask(linkedTask);
-  }, [linkedTask, openThread, openLegacyTask]);
+    // Task v2: the task's own conversation, not its message's thread. A legacy
+    // task (no message) opens its panel.
+    if (linkedTask.isLegacy) openLegacyTask(linkedTask);
+    else openTaskConversationDialog(linkedTask);
+  }, [linkedTask, openLegacyTask]);
 
   const handleToggleTaskDone = useCallback(async () => {
     if (!linkedTask) return;
+    trackFromMenu(linkedTask.status === "done" ? "task_reopen" : "task_done");
     setCtxMenu(null);
     const nextStatus = linkedTask.status === "done" ? "todo" : "done";
     try {
@@ -3663,26 +3483,28 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     } catch (err) {
       console.error("Failed to update task status:", err);
     }
-  }, [linkedTask, updateTaskStatus]);
+  }, [linkedTask, trackFromMenu, updateTaskStatus]);
 
   const handleFollowThread = useCallback(async () => {
+    trackFromMenu("follow_thread");
     setCtxMenu(null);
     try {
       await followThread(message.id);
     } catch (err) {
       console.error("Failed to follow thread:", err);
     }
-  }, [followThread, message.id]);
+  }, [followThread, message.id, trackFromMenu]);
 
   const handleUnfollowThread = useCallback(async () => {
     if (!followedThreadChannelId) return;
+    trackFromMenu("unfollow_thread");
     setCtxMenu(null);
     try {
       await unfollowThread(followedThreadChannelId);
     } catch (err) {
       console.error("Failed to unfollow thread:", err);
     }
-  }, [followedThreadChannelId, unfollowThread]);
+  }, [followedThreadChannelId, trackFromMenu, unfollowThread]);
 
   const reactions = useMemo(() => message.reactions ?? [], [message.reactions]);
   const visibleReactions = useMemo(
@@ -3754,6 +3576,8 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
         active: !alreadyReacted,
       });
       pendingReactionEmojisRef.current.delete(emoji);
+      // Every reaction added counts toward the toolbar button's emoji.
+      if (!alreadyReacted) recordReactionUsage(viewerUserId, emoji);
       const currentMessage = getCurrentMessage();
       const reconciledMessage = mergeReactionResponsePreservingPending(
         currentMessage,
@@ -3817,13 +3641,9 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
   }, [clearReactionPickerCloseTimer]);
 
   const isReactionPickerBoundaryTarget = useCallback((target: EventTarget | null) => {
-    if (!(target instanceof HTMLElement)) return false;
+    if (!isHTMLElementNode(target)) return false;
     return !!messageRef.current?.contains(target) || !!target.closest("[data-message-affordance='reaction-picker']");
   }, []);
-
-  const openReactionPicker = useCallback((target: HTMLElement) => {
-    positionReactionPickerFromRect(target.getBoundingClientRect());
-  }, [positionReactionPickerFromRect]);
 
   const handleReactionClick = useCallback((e: React.MouseEvent) => {
     e.stopPropagation();
@@ -3831,20 +3651,153 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     if (reactionPicker) {
       closeReactionPicker();
     } else {
+      trackMessageAction("open_reaction_picker", "hover_toolbar", inThread);
       openReactionPicker(e.currentTarget as HTMLElement);
     }
-  }, [reactionPicker, closeReactionPicker, openReactionPicker]);
+  }, [inThread, reactionPicker, closeReactionPicker, openReactionPicker]);
 
   const handleQuickReactionClick = useCallback((emoji: string) => {
     closeReactionPicker();
     setCtxMenu(null);
     setCtxMenuClickShielded(false);
     if (ctxMenuShieldTimerRef.current) {
-      clearTimeout(ctxMenuShieldTimerRef.current);
+      ownerTimers.clearTimeout(ctxMenuShieldTimerRef.current);
       ctxMenuShieldTimerRef.current = null;
     }
     void handleToggleReaction(emoji);
-  }, [closeReactionPicker, handleToggleReaction]);
+  }, [closeReactionPicker, handleToggleReaction, ownerTimers]);
+
+  // Every emoji, anchored where the menu or the reaction bar was opened so it
+  // stays inside the message's scroll container and tracks scroll/resize.
+  // Shared by the menu's Add Reaction and the bar's (QuickReactionButtons).
+  const openEmojiPickerAt = useCallback((
+    anchor: PopupAnchorTarget | null,
+    fromKeyboard: boolean,
+  ) => {
+    if (!anchor) return;
+    setEmojiPickerAt({ anchor, focusSearch: fromKeyboard });
+  }, []);
+  // Add Reaction in the message menu.
+  const handleOpenEmojiPickerFromMenu = useCallback((event: MouseEvent<HTMLElement>) => {
+    const anchor = ctxMenu?.anchor ?? null;
+    trackFromMenu("open_reaction_picker");
+    // detail 0: chosen with Enter or Space, not a pointer. Then the panel
+    // focuses its search field itself once it has loaded (`focusSearch`).
+    const fromKeyboard = event.detail === 0;
+    // The menu is gone once the picker is up, so the picker hands focus back
+    // to where the menu came from: the toolbar's More button when it opened
+    // the menu from the keyboard, else the message row. With a pointer too:
+    // the picker's search field takes focus as it opens either way (the
+    // library's own autofocus), and would leave it on <body> as it closes.
+    emojiPickerReturnFocusRef.current = ctxMenuReturnFocusRef.current ?? messageRef.current;
+    ctxMenuReturnFocusRef.current = null;
+    setCtxMenu(null);
+    setCtxMenuClickShielded(false);
+    if (ctxMenuShieldTimerRef.current) {
+      ownerTimers.clearTimeout(ctxMenuShieldTimerRef.current);
+      ctxMenuShieldTimerRef.current = null;
+    }
+    openEmojiPickerAt(anchor, fromKeyboard);
+  }, [ctxMenu, openEmojiPickerAt, ownerTimers, trackFromMenu]);
+  // Add Reaction at the end of the reaction bar.
+  const handleOpenEmojiPickerFromBar = useCallback((event: MouseEvent<HTMLElement>) => {
+    // The click the browser derives from the double tap that opened the bar.
+    if (Date.now() - reactionPickerTapOpenedAtRef.current < REACTION_PICKER_TAP_SHIELD_MS) return;
+    const anchor = reactionPicker?.anchor ?? null;
+    trackMessageAction("open_reaction_picker", "hover_toolbar", inThread);
+    const fromKeyboard = event.detail === 0;
+    // The bar closes as the picker opens: focus goes back to the row (see the menu's, above).
+    emojiPickerReturnFocusRef.current = messageRef.current;
+    closeReactionPicker();
+    openEmojiPickerAt(anchor, fromKeyboard);
+  }, [closeReactionPicker, inThread, openEmojiPickerAt, reactionPicker]);
+  // A press outside, an emoji chosen with a pointer, or its anchor scrolling out of view: the picker closes and
+  // moves no focus.
+  const closeEmojiPicker = useCallback(() => {
+    emojiPickerReturnFocusRef.current = null;
+    setEmojiPickerAt(null);
+  }, []);
+  useAnchorHiddenClose(reactionPickerNode, reactionPicker?.anchor, closeReactionPicker);
+  useAnchorHiddenClose(emojiPickerNode, emojiPickerAt?.anchor, closeEmojiPicker);
+  // Esc, or an emoji chosen from the keyboard: the picker closes and focus goes back to what it was opened for, in
+  // place (no scroll). That is the message row, which takes focus only from script (tabIndex -1), as a located
+  // message does (raft-ui MessageItem, focus ring). Focus a person has in a text field outside the picker (the
+  // composer) stays there.
+  const closeEmojiPickerReturningFocus = useCallback(() => {
+    const returnFocus = emojiPickerReturnFocusRef.current;
+    emojiPickerReturnFocusRef.current = null;
+    setEmojiPickerAt(null);
+    if (!returnFocus) return;
+    const focused = returnFocus.ownerDocument.activeElement;
+    if (focused && isTextEditableElement(focused) && !focused.closest("[data-message-affordance='reaction-emoji-picker']")) return;
+    // Only what cannot take focus yet (the row): a button that can (the toolbar's More) keeps its place in the Tab order.
+    if (returnFocus.tabIndex < 0 && !returnFocus.hasAttribute("tabindex")) returnFocus.setAttribute("tabindex", "-1");
+    returnFocus.focus({ preventScroll: true });
+  }, []);
+  const handleEmojiPickerChoose = useCallback((emojiData: { emoji: string }, event: { detail: number }) => {
+    // The picker hands on the click its emoji got. detail 0: no pointer made it (Enter on an emoji, or Enter in
+    // the search field, which clicks the first emoji from script), so the person is on the keyboard and focus goes
+    // back as Esc sends it. A pointer's click counts from 1: it moves no focus, so no row keeps its toolbar up
+    // for a person using the mouse.
+    if (event.detail === 0) closeEmojiPickerReturningFocus();
+    else closeEmojiPicker();
+    void handleToggleReaction(emojiData.emoji);
+  }, [closeEmojiPicker, closeEmojiPickerReturningFocus, handleToggleReaction]);
+  // Esc closes the reaction emoji picker (a layer while open).
+  useShortcutLayer("menu", !!emojiPickerAt, { ignoreDefaultPrevented: true, onEscape: closeEmojiPickerReturningFocus });
+
+  // The hover toolbar's reaction button (useToolbarQuickReaction): a click
+  // toggles the favorite as its chip does; resting on it opens the reaction bar.
+  const { quickReaction, rowHandlers: quickReactionRowHandlers } = useToolbarQuickReaction(viewerUserId, !!reactionPicker || !!ctxMenu || !!emojiPickerAt);
+  const {
+    toolbarMounted,
+    hoverPortalsMounted,
+    activateHoverFromMouse,
+    activateToolbarFromProxy,
+    rowHoverHandlers,
+  } = useRowHoverActivation({
+    actionable,
+    popupOpen: !!reactionPicker || !!ctxMenu || !!emojiPickerAt,
+    messageRef,
+    quickReactionHandlers: quickReactionRowHandlers,
+  });
+  const handleToolbarQuickReact = useCallback((event: MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    trackMessageAction("react_quick", "hover_toolbar", inThread);
+    handleQuickReactionClick(quickReaction);
+  }, [handleQuickReactionClick, inThread, quickReaction]);
+  const handleToolbarReactionHoverOpen = useCallback((button: HTMLButtonElement) => {
+    setCtxMenu(null);
+    trackMessageAction("open_reaction_picker", "hover_toolbar", inThread);
+    openReactionPicker(button);
+  }, [inThread, openReactionPicker]);
+  // The reaction buttons carry their emoji, so one stable handler serves each list.
+  const handleReactionChipClick = useCallback((event: MouseEvent<HTMLElement>) => {
+    const emoji = event.currentTarget.dataset.reactionEmoji;
+    if (emoji) void handleToggleReaction(emoji);
+  }, [handleToggleReaction]);
+  const handleMenuQuickReactionClick = useCallback((event: MouseEvent<HTMLElement>) => {
+    event.stopPropagation();
+    const emoji = event.currentTarget.dataset.reactionEmoji;
+    if (!emoji) return;
+    trackFromMenu("react_quick");
+    handleQuickReactionClick(emoji);
+  }, [handleQuickReactionClick, trackFromMenu]);
+  const handleQuickReactionButtonClick = useCallback((event: MouseEvent<HTMLElement>) => {
+    // The click the browser derives from the double tap that opened the bar.
+    if (Date.now() - reactionPickerTapOpenedAtRef.current < REACTION_PICKER_TAP_SHIELD_MS) return;
+    const emoji = event.currentTarget.dataset.reactionEmoji;
+    if (emoji) handleQuickReactionClick(emoji);
+  }, [handleQuickReactionClick]);
+  const handleMobileReactionAddClick = useCallback((event: MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    setCtxMenu(null);
+    if (reactionPicker) {
+      closeReactionPicker();
+    } else {
+      openReactionPicker(event.currentTarget);
+    }
+  }, [closeReactionPicker, openReactionPicker, reactionPicker]);
 
   useEffect(() => {
     const handlePeerPickerOpen = (event: Event) => {
@@ -3855,163 +3808,93 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     return () => window.removeEventListener(REACTION_PICKER_EVENT, handlePeerPickerOpen);
   }, [closeReactionPicker, message.id]);
 
-  useEffect(() => {
-    if (!reactionPicker) return;
-
-    const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (target?.closest("[data-message-affordance='reaction'], [data-message-affordance='reaction-picker']")) return;
-      closeReactionPicker();
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") closeReactionPicker();
-    };
-    const handleViewportChange = () => {
-      closeReactionPicker();
-    };
-
-    document.addEventListener("pointerdown", handlePointerDown, true);
-    // keydown-global-exempt: capture-phase reaction-picker escape, runs before background so focus-on-open not needed
-    document.addEventListener("keydown", handleKeyDown, true);
-    window.addEventListener("scroll", handleViewportChange, true);
-    window.addEventListener("resize", handleViewportChange);
-    return () => {
-      document.removeEventListener("pointerdown", handlePointerDown, true);
-      document.removeEventListener("keydown", handleKeyDown, true);
-      window.removeEventListener("scroll", handleViewportChange, true);
-      window.removeEventListener("resize", handleViewportChange);
-    };
-  }, [closeReactionPicker, reactionPicker]);
+  // A press outside the bar, in the message's own window (an object window's too), closes it.
+  useReactionBarPressOutside(!!reactionPicker, closeReactionPicker, reactionPickerTapOpenedAtRef, REACTION_PICKER_TAP_SHIELD_MS);
+  // Esc closes the reaction bar: a capture-phase layer, before the background hears it.
+  useShortcutLayer("menu", !!reactionPicker, { phase: "capture", ignoreDefaultPrevented: true, onEscape: () => { closeReactionPicker(); } });
 
   useEffect(() => () => clearReactionPickerCloseTimer(), [clearReactionPickerCloseTimer]);
 
   const handleReactionPickerBoundaryEnter = useCallback(() => {
     clearReactionPickerCloseTimer();
   }, [clearReactionPickerCloseTimer]);
+  const handleRowMouseEnter = useCallback(() => {
+    handleReactionPickerBoundaryEnter();
+    activateHoverFromMouse();
+  }, [activateHoverFromMouse, handleReactionPickerBoundaryEnter]);
 
   const handleReactionPickerBoundaryLeave = useCallback((event: MouseEvent) => {
     if (!reactionPicker) return;
+    // A double tap opened the bar: no mouse hovered it open, so no mouse
+    // leaving closes it. The mouse events the browser derives from the taps,
+    // or its fake mouse move after the layout changes, would otherwise close
+    // it 120ms later with no further input. A press outside, scrolling the
+    // message out of view, or Escape still does.
+    if (Number.isFinite(reactionPickerTapOpenedAtRef.current)) return;
     if (isReactionPickerBoundaryTarget(event.relatedTarget)) return;
     scheduleReactionPickerClose();
   }, [isReactionPickerBoundaryTarget, reactionPicker, scheduleReactionPickerClose]);
 
-  const showReactionPopover = useCallback((
-    reaction: NonNullable<Message["reactions"]>[number],
-    target: HTMLElement,
-  ) => {
-    const rect = target.getBoundingClientRect();
+  // The reactors tooltip: you first (when you reacted), then up to five
+  // names, then "+N more" for the rest of the count.
+  const reactionReactorNames = (reaction: NonNullable<Message["reactions"]>[number]) => {
     const actors = readReactionActors(reaction);
-    const currentViewerReacted = hasCurrentUserReaction(reaction.emoji);
-    const reactorNames = currentViewerReacted && viewerUserId
+    const reactorNames = hasCurrentUserReaction(reaction.emoji) && viewerUserId
       ? [
-        formatMessageRef.current({ id: "message.messageItem.reactorYou" }),
+        formatMessage({ id: "message.messageItem.reactorYou" }),
         ...actors.filter((actor) => actor.id !== viewerUserId).map((actor) => actor.displayName),
       ]
       : actors.map((actor) => actor.displayName);
     const visibleNames = reactorNames.slice(0, 5);
-    const hiddenCount = Math.max(0, reaction.count - visibleNames.length);
-
-    setReactionPopover({
-      emoji: reaction.emoji,
-      visibleNames,
-      hiddenCount,
-      x: rect.left,
-      y: rect.bottom + 4,
-    });
-  }, [hasCurrentUserReaction, readReactionActors, viewerUserId]);
-
-  const hideReactionPopover = useCallback(() => {
-    setReactionPopover(null);
-  }, []);
+    return { visibleNames, hiddenCount: Math.max(0, reaction.count - visibleNames.length) };
+  };
 
   const handleCopyLink = useCallback(() => {
     if (!serverSlug) return;
+    trackFromMenu("copy_link");
     const channelForLink = parentChannelId || message.channelId;
-    const routeKind = navigableChannels.find((channel) => channel.id === channelForLink)?.type === "dm" ? "dm" : "channel";
+    const routeKind = findNavigableChannel(channelForLink)?.type === "dm" ? "dm" : "channel";
     const url = buildMessagePermalink(serverSlug, channelForLink, message.id, {
       routeKind,
       threadParentMessageId: parentMessageId ?? null,
     });
-    navigator.clipboard.writeText(url).then(() => {
-      setCtxMenu(null);
-    });
-  }, [serverSlug, parentChannelId, parentMessageId, message.channelId, message.id, navigableChannels]);
+    void copyFromRow(url).then(() => setCtxMenu(null));
+  }, [copyFromRow, trackFromMenu, serverSlug, parentChannelId, parentMessageId, message.channelId, message.id, findNavigableChannel]);
 
-  const handleOpenPermalink = useCallback(async (href: string) => {
-    let permalink = parseRaftPermalink(href, currentHostname);
-    if (!permalink) {
-      window.open(href, "_blank", "noopener,noreferrer");
+  const handleOpenPermalink = useOpenRaftPermalink(
+    isObjectWindow && onOpenThread ? (parentChannelId || message.channelId) : null,
+    isObjectWindow ? onOpenThread : null,
+  );
+
+  const handleOpenQuotedPermalink = useCallback(async (parsed: ReturnType<typeof parseRaftPermalink>) => {
+    if (!parsed) return;
+    // Its ids as the routes take them: a link may carry short ids (#503).
+    const { serverEpoch } = useServerStore.getState();
+    const permalink = await resolveMessageLinkIds(parsed);
+    if (useServerStore.getState().serverEpoch !== serverEpoch) return;
+    if (typeof permalink === "string") {
+      // As useOpenRaftPermalink: a link nothing names says so, a failed lookup says try again.
+      toast.error(formatMessageRef.current({
+        id: permalink === "transient"
+          ? "message.messageItem.linkResolutionUnavailable"
+          : parsed.threadParentMessageId ? "message.messageItem.threadUnavailable" : "messageLink.unavailable.title",
+      }));
       return;
     }
-
-    if (serverSlug && permalink.serverSlug !== serverSlug && permalink.routeKind === "channel") {
-      const { serverEpoch, current } = useServerStore.getState();
-      try {
-        const { data } = await api.get<{
-          channelId: string;
-          targetMessageId: string;
-          canonicalTarget?: { kind: string; channelId: string; threadParentMessageId: string };
-        }>(`/messages/context/${encodeURIComponent(permalink.messageId)}`, {
-          params: { channelId: permalink.channelId },
-          headers: { "X-Server-Id": current?.id },
-        });
-        if (useServerStore.getState().serverEpoch !== serverEpoch) return;
-        // The context endpoint authorizes the local projection and returns its
-        // canonical navigation target, including reply-to-thread projection.
-        const target = data.canonicalTarget;
-        permalink = {
-          ...permalink,
-          serverSlug,
-          channelId: target?.kind === "thread" ? target.channelId : data.channelId,
-          messageId: data.targetMessageId ?? permalink.messageId,
-          threadParentMessageId: target?.kind === "thread" ? target.threadParentMessageId : permalink.threadParentMessageId,
-        };
-      } catch (error) {
-        if (useServerStore.getState().serverEpoch !== serverEpoch) return;
-        const status = (error as { response?: { status?: number } }).response?.status;
-        if (status !== 404) {
-          toast.error(formatMessageRef.current({ id: "message.messageItem.linkResolutionUnavailable" }));
-          return;
-        }
-        // No readable local projection exists. An unrelated workspace link
-        // keeps its original destination, whose own access checks still apply.
-      }
-    }
-
-    if (serverSlug && permalink.serverSlug === serverSlug) {
-      if (permalink.threadParentMessageId) {
-        nav.toThreadMessage(
-          permalink.channelId,
-          permalink.threadParentMessageId,
-          permalink.messageId,
-          permalink.routeKind,
-        );
-      } else if (permalink.routeKind === "dm") {
-        nav.toDmMessage(permalink.channelId, permalink.messageId);
-      } else {
-        nav.toMessage(permalink.channelId, permalink.messageId);
-      }
-      return;
-    }
-
-    window.open(href, "_blank", "noopener,noreferrer");
-  }, [currentHostname, nav, serverSlug]);
-
-  const handleOpenQuotedPermalink = useCallback((permalink: ReturnType<typeof parseRaftPermalink>) => {
-    if (!permalink) return;
 
     if (permalink.threadParentMessageId) {
-      if (permalink.routeKind === "dm") {
-        nav.toDm(permalink.channelId);
-      } else {
-        nav.toChannel(permalink.channelId);
-      }
-      // Stryker disable next-line ObjectLiteral: typed thread payload shape is covered by openThread payload/source contracts.
-      openThread({
-        parentChannelId: permalink.channelId,
-        parentMessageId: permalink.threadParentMessageId,
-        focusedMessageId: permalink.messageId,
-      });
+      openThreadFromLink(
+        // Stryker disable next-line ObjectLiteral: typed thread payload shape is covered by openThread payload/source contracts.
+        {
+          parentChannelId: permalink.channelId,
+          parentMessageId: permalink.threadParentMessageId,
+          focusedMessageId: permalink.messageId,
+        },
+        () => {
+          if (permalink.routeKind === "dm") nav.toDm(permalink.channelId);
+          else nav.toChannel(permalink.channelId);
+        },
+      );
       return;
     }
 
@@ -4021,42 +3904,22 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     } else {
       nav.toChannel(permalink.channelId);
     }
-  }, [nav, openThread, requestTransientFocus]);
+  }, [nav, openThreadFromLink, requestTransientFocus]);
 
-  const handleOpenTaskRef = useCallback(async (taskNumber: number) => {
-    const taskContextChannelId = parentChannelId || message.channelId;
-    try {
-      const { data } = await api.get(`/tasks/channel/${taskContextChannelId}/number/${taskNumber}`);
-      const task = (data as { task: Task }).task;
-      closeProfile();
-      if (task.isLegacy) {
-        closeThread();
-        nav.toChannel(task.channelId, { chatTab: "tasks" });
-        openLegacyTask(task);
-        return;
-      }
-      // Stryker disable next-line ObjectLiteral: typed thread payload shape is covered by openThread payload/source contracts.
-      void openThread({ parentChannelId: task.channelId, parentMessageId: task.messageId, intent: "task" });
-    } catch (err) {
-      console.error(`Failed to resolve task #${taskNumber}:`, err);
-    }
-  }, [closeProfile, closeThread, message.channelId, nav, openLegacyTask, openThread, parentChannelId]);
+  // `channelId` is the channel the ref resolved in (`#proj:#7` → #proj);
+  // legacy refs resolve in the conversation being read.
+  const handleOpenTaskRef = useCallback((taskNumber: number, channelId?: string) => openTaskByChannelNumber({
+    closeProfile,
+    closeThread,
+    toChannelTasks: (taskChannelId) => nav.toChannel(taskChannelId, { chatTab: "tasks" }),
+    openLegacyTask,
+    openTaskConversation: openTaskConversationDialog,
+  }, channelId ?? taskContextChannelId, taskNumber), [closeProfile, closeThread, nav, openLegacyTask, taskContextChannelId]);
 
-  const handleDownloadAttachment = useCallback(async (attachment: NonNullable<Message["attachments"]>[number]) => {
-    try {
-      const { data } = await api.get(`/attachments/${attachment.id}/url?disposition=attachment`);
-      const link = document.createElement("a");
-      link.href = data.url;
-      link.download = attachment.filename;
-      link.rel = "noopener";
-      link.style.display = "none";
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-    } catch {
-      // noop: keep attachment card interactive for retry
-    }
-  }, []);
+  const handleDownloadAttachment = useCallback(
+    (attachment: NonNullable<Message["attachments"]>[number]) => downloadAttachmentById(attachment),
+    [],
+  );
 
   const handleOpenHtmlPreview = useCallback(async (attachment: NonNullable<Message["attachments"]>[number]) => {
     await openMediaPreview("html", attachment, {
@@ -4070,7 +3933,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     });
   }, [message.id, message.channelId, message.senderId, message.senderType]);
 
-  // Stryker disable all: audio open/loading/fallback behavior is covered by audioAttachmentPreview.behavior.test.tsx; remaining handler mutants are stale-concurrent/dependency glue.
+  // Stryker disable all: audio open/loading/fallback behavior is covered by audioAttachmentPreview.behavior.test.tsx (removed in the 2026-11 web DOM test prune); remaining handler mutants are stale-concurrent/dependency glue.
   const handleOpenAudioPreview = useCallback(async (attachment: NonNullable<Message["attachments"]>[number]) => {
     await openMediaPreview("audio", attachment, {
       commentContext: { parentMessage: { id: message.id, channelId: message.channelId, senderId: message.senderId, senderType: message.senderType } },
@@ -4143,44 +4006,99 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     closeReactionPicker();
     setCtxMenuClickShielded(false);
     if (ctxMenuShieldTimerRef.current) {
-      clearTimeout(ctxMenuShieldTimerRef.current);
+      ownerTimers.clearTimeout(ctxMenuShieldTimerRef.current);
       ctxMenuShieldTimerRef.current = null;
     }
-  }, [closeReactionPicker]);
+  }, [closeReactionPicker, ownerTimers]);
 
-  const reactionPickerPopupStyle = useMemo(() => reactionPicker
-    ? { left: reactionPicker.x, top: reactionPicker.y }
-    : undefined, [reactionPicker]);
-  const reactionPopoverPopupStyle = useMemo(() => reactionPopover
-    ? { left: reactionPopover.x, top: reactionPopover.y }
-    : undefined, [reactionPopover]);
-  const ctxMenuPopupStyle = useMemo(() => ctxMenu
-    ? { left: ctxMenu.x, top: ctxMenu.y, maxHeight: "calc(100dvh - 16px)", overflowY: "auto" as const }
-    : undefined, [ctxMenu]);
-  const senderCtxMenuPopupStyle = useMemo(() => senderCtxMenu
-    ? { left: senderCtxMenu.x, top: senderCtxMenu.y }
-    : undefined, [senderCtxMenu]);
+  // View Context: the context behind an agent's message, beside its conversation (a phone: a page).
+  const handleViewContextFromMenu = useCallback(() => {
+    setCtxMenu(null);
+    openAgentContextViewFor({
+      agentId: message.senderId,
+      messageId: message.id,
+      agentName: senderDisplayName,
+      agentAvatarUrl: agentAvatarUrl ?? null,
+      content: message.content,
+      createdAt: message.createdAt,
+      conversationId: message.channelId,
+      hostChannelId: parentChannelId || message.channelId,
+    });
+  }, [agentAvatarUrl, message.channelId, message.content, message.createdAt, message.id, message.senderId, parentChannelId, senderDisplayName]);
   const handleSaveFromMenu = useCallback(() => {
+    trackFromMenu(isSaved ? "unsave" : "save");
     handleToggleSave();
     setCtxMenu(null);
-  }, [handleToggleSave]);
+  }, [handleToggleSave, isSaved, trackFromMenu]);
+  // In a thread panel: the thread's own Mark as Unread (its header ⋯'s; the
+  // whole thread, as the server marks it). In a channel's or DM's list: the
+  // message's own thread's when it is followed.
+  const enclosingThreadMarkUnread = useEnclosingThreadMarkUnread();
+  const menuMarkUnread = useMessageMenuMarkUnread({
+    topLevel: !readOnlyProjection && !parentMessageId,
+    followedThreadChannelId,
+    threadOpen: isOpenThreadParent,
+  });
+  const markThreadUnread = enclosingThreadMarkUnread ?? menuMarkUnread.markThreadUnread;
+  // Context-menu thread section: Reply / Follow Thread / Mark Thread as Unread
+  // (cindyz, #wg-thread-unread: the thread's own actions sit with Reply), then
+  // the task section. Each divider renders only when its section does.
+  // Reply in Thread leaves the menu once the message shows its thread (the
+  // replies badge or the inline replies open it), cindyz #triage:#526; the
+  // hover toolbar keeps its Reply button.
+  const showMenuReplyInThread = !threadReplyStartHidden && !shouldShowThreadRepliesBadge && !inlineReplySurfaceReplacesBadge;
+  const showMenuQuoteAction = canQuoteThisMessage && !ctxMenu?.inQuotePreview;
+  const showThreadSection = showMenuReplyInThread
+    || showOwnThreadFollowAction
+    || !!enclosingThreadFollowCommand
+    || !!markThreadUnread;
+  const showTaskSection = !parentMessageId && supportsMessageTasks && !isExternal;
+  const handleMarkThreadUnreadFromMenu = useCallback(() => {
+    markThreadUnread?.();
+    setCtxMenu(null);
+  }, [markThreadUnread]);
+  const handleEnclosingThreadFollowFromMenu = useCallback(() => {
+    if (!enclosingThreadFollowCommand) return;
+    trackFromMenu(enclosingThreadFollowCommand.followed ? "unfollow_thread" : "follow_thread");
+    enclosingThreadFollowCommand.onFollowAction();
+    setCtxMenu(null);
+  }, [enclosingThreadFollowCommand, trackFromMenu]);
   const handleCopySenderDisplayName = useCallback(() => {
-    void navigator.clipboard.writeText(senderDisplayName);
+    trackMessageAction("copy_sender_name", "sender_menu", inThread);
+    void copyFromRow(senderDisplayName);
     setSenderCtxMenu(null);
-  }, [senderDisplayName]);
+  }, [copyFromRow, inThread, senderDisplayName]);
   const handleCopySenderHandle = useCallback(() => {
     if (!senderHandleText) return;
-    void navigator.clipboard.writeText(senderHandleText);
+    trackMessageAction("copy_sender_handle", "sender_menu", inThread);
+    void copyFromRow(senderHandleText);
     setSenderCtxMenu(null);
-  }, [senderHandleText]);
+  }, [copyFromRow, inThread, senderHandleText]);
   const handleCopyMarkdown = useCallback(() => {
-    void navigator.clipboard.writeText(message.content).then(() => setCtxMenu(null));
-  }, [message.content]);
+    trackFromMenu("copy_markdown");
+    void copyFromRow(messageCardFallbackText(message.content)).then(() => setCtxMenu(null));
+  }, [copyFromRow, message.content, trackFromMenu]);
+  // "Select Text" (touch menu only): a bottom sheet with the message's text,
+  // natively selectable, since the touch row itself is not (index.css
+  // [data-touch-menu]). Mounted from the tap until its close animation ends.
+  const [selectTextSheet, setSelectTextSheet] = useState<"closed" | "open" | "closing">("closed");
+  const canSelectText = !isSystem && message.content.trim().length > 0;
+  const handleOpenSelectText = useCallback(() => {
+    trackFromMenu("select_text");
+    setCtxMenu(null);
+    setSelectTextSheet("open");
+  }, [trackFromMenu]);
+  const handleCloseSelectText = useCallback(() => setSelectTextSheet("closing"), []);
+  const handleSelectTextClosed = useCallback(() => setSelectTextSheet("closed"), []);
   // "Select Message" (image-share) — the three entry modes (channel timeline,
   // thread reply row, thread parent in ThreadPanel) select only what is
   // mounted; the contract stays "what you see is what you share".
   const handleSelectShare = useCallback(() => {
+    trackFromMenu("select");
     setCtxMenu(null);
+    // A text selection left in the conversation would read as selected
+    // messages once the rows are selection targets.
+    window.getSelection()?.removeAllRanges();
     if (parentMessageId) {
       // Thread reply row → thread mode, clicked reply only.
       const threadCh = message.channelId; // replies live in the thread channel
@@ -4192,66 +4110,192 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
       );
       return;
     }
-    if (hideThreadActions && message.threadId) {
+    if (hideThreadActions && enclosingThreadIdentity !== null && message.threadId) {
       enterThreadSelection(message.threadId, message.id, message.channelId, [message.id]);
       return;
     }
     // Channel timeline: just this message. To share a thread the user opens
     // the panel and triggers select from there.
     enterSelection(message.channelId, [message.id]);
-  }, [parentMessageId, parentChannelId, message.channelId, message.threadId, message.id, hideThreadActions, enterThreadSelection, enterSelection]);
-
+  }, [trackFromMenu, parentMessageId, parentChannelId, message.channelId, message.threadId, message.id, hideThreadActions, enclosingThreadIdentity, enterThreadSelection, enterSelection]);
+  // The message menu is for outside select mode: one open when select mode
+  // starts or ends here closes.
+  const ctxMenuSelectionScopeRef = useRef(selectionScopedHere);
   useEffect(() => {
-    if (!ctxMenu) return;
-    const handleViewportChange = () => handleCloseCtx();
-    window.addEventListener("scroll", handleViewportChange, true);
-    window.addEventListener("resize", handleViewportChange);
-    return () => {
-      window.removeEventListener("scroll", handleViewportChange, true);
-      window.removeEventListener("resize", handleViewportChange);
-    };
-  }, [ctxMenu, handleCloseCtx]);
+    if (ctxMenuSelectionScopeRef.current === selectionScopedHere) return;
+    ctxMenuSelectionScopeRef.current = selectionScopedHere;
+    setCtxMenu(null);
+  }, [selectionScopedHere]);
 
-  const updateCtxMenuPosition = useCallback((position: { x: number; y: number }) => {
-    setCtxMenu((current) => {
-      if (!current) return current;
-      if (current.x === position.x && current.y === position.y) return current;
-      return { ...current, x: position.x, y: position.y };
-    });
+  const ctxMenuOpen = Boolean(ctxMenu);
+  useAnchorHiddenClose(ctxMenuNode, ctxMenu?.anchor, handleCloseCtx);
+  // An arrow key, Home or End inside the menu: messageMenuKeyboard's movement, before Base UI's list navigation.
+  const handleCtxMenuKeyDownCapture = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const menu = event.currentTarget;
+    const nav = nextMessageMenuItem(menu, menu.ownerDocument.activeElement, event.key);
+    if (!nav) return;
+    event.preventDefault();
+    event.stopPropagation();
+    nav.focus();
   }, []);
+  useEffect(() => {
+    if (!ctxMenuOpen || !ctxMenuNode) return;
+    if (ctxMenuReturnFocusRef.current) {
+      ctxMenuNode.querySelector<HTMLElement>(MESSAGE_MENU_ITEM_SELECTOR)?.focus();
+    }
+  }, [ctxMenuNode, ctxMenuOpen]);
+  // Base UI's own focus on opening lands on the menu: opened from the keyboard, the first item keeps it (above).
+  const handleCtxMenuFocus = useCallback((event: ReactFocusEvent<HTMLDivElement>) => {
+    if (!ctxMenuReturnFocusRef.current || event.target.getAttribute("role") === "menuitem") return;
+    event.currentTarget.querySelector<HTMLElement>(MESSAGE_MENU_ITEM_SELECTOR)?.focus();
+  }, []);
+  // The message context menu is a layer while open: Esc closes it (focus back to where it was opened from), and its
+  // other keys move through its items.
+  useShortcutLayer("menu", ctxMenuOpen, { ignoreDefaultPrevented: true, onEscape: () => {
+    const returnFocus = ctxMenuReturnFocusRef.current;
+    ctxMenuReturnFocusRef.current = null;
+    handleCloseCtx();
+    returnFocus?.focus();
+  }, onKey: (event) => {
+      // Arrow keys, Home and End move through the menu's items, the quick
+      // reactions included, as in raft-ui's ContextMenu (raft-design
+      // dropdown-menu.md, Accessibility): Up and Down go row by row, Left and
+      // Right along the reactions. The first arrow key focuses the first item.
+      const menu = ctxMenuRef.current;
+      if (!menu) return;
+      const nav = nextMessageMenuItem(menu, menu.ownerDocument.activeElement, event.key);
+      if (!nav) return;
+      event.preventDefault();
+      nav.focus();
+      return true;
+  } });
 
-  useFloatingOverlayPosition({
-    open: Boolean(ctxMenu),
-    anchor: ctxMenu ? { x: ctxMenu.anchorX, y: ctxMenu.anchorY } : null,
-    floatingRef: ctxMenuRef,
-    onPositionChange: updateCtxMenuPosition,
-  });
+  // How a message's text draws its refs, mentions and links: the body, the
+  // bilingual original and a task hand-off's reason alike.
+  const markdownRefProps = useMemo<MessageMarkdownRefProps>(() => ({
+    channels: navigableChannels,
+    mentionMap: effectiveMentionMap,
+    structuredMentionMap: effectiveStructuredMentionMap,
+    channelParticipantAgentsById,
+    channelParticipantMembersById,
+    channelParticipantExternalsById,
+    unavailableQuotedPermalinkUrl,
+    onNavigateChannel: readOnlyProjection ? onReadOnlyNavigateChannel ?? ignoreReadOnlyProjectionNavigation : handleNavigateChannel,
+    onNavigateDm: readOnlyProjection ? ignoreReadOnlyProjectionNavigation : handleNavigateDm,
+    onNavigateAgent: readOnlyProjection ? ignoreReadOnlyProjectionNavigation : handleNavigateAgent,
+    onNavigateHuman: readOnlyProjection ? ignoreReadOnlyProjectionNavigation : handleNavigateHuman,
+    onNavigateExternal: readOnlyProjection ? ignoreReadOnlyProjectionNavigation : handleNavigateExternalMention,
+    onOpenThread: readOnlyProjection ? undefined : handleOpenThreadRef,
+    resolvingThreadRefKey,
+    onOpenTask: readOnlyProjection ? undefined : handleOpenTaskRef,
+    onOpenMessage: readOnlyProjection ? undefined : handleOpenMessageRef,
+    onOpenPermalink: readOnlyProjection ? undefined : handleOpenPermalink,
+    serverSlug,
+    refAuthorityServerSlug,
+    threadRefAuthorityUnavailable: readOnlyProjection || threadRefAuthorityUnavailable,
+    taskContextChannelId,
+    taskByChannelNumber,
+    timeFormatOptions,
+    threadSearchHighlightQuery: threadSearchHighlightQuery || quoteJumpPassage,
+    searchHitQuery,
+    mentionsDisplayOnly: readOnlyProjection,
+  }), [
+    navigableChannels, effectiveMentionMap, effectiveStructuredMentionMap,
+    channelParticipantAgentsById, channelParticipantMembersById, channelParticipantExternalsById,
+    unavailableQuotedPermalinkUrl, readOnlyProjection, onReadOnlyNavigateChannel,
+    handleNavigateChannel, handleNavigateDm, handleNavigateAgent, handleNavigateHuman, handleNavigateExternalMention,
+    handleOpenThreadRef, resolvingThreadRefKey, handleOpenTaskRef, handleOpenMessageRef, handleOpenPermalink,
+    serverSlug, refAuthorityServerSlug, threadRefAuthorityUnavailable, taskContextChannelId, taskByChannelNumber,
+    timeFormatOptions, threadSearchHighlightQuery, quoteJumpPassage, searchHitQuery,
+  ]);
 
   // System messages: centered, compact, no avatar.
   // Title content is summarized server-side; clamp to a single line as a
   // defense-in-depth so any unexpectedly long body still renders on one line.
   if (isSystem) {
-    const systemContentParts = splitReminderReceiptFireAtTokens(message.content);
-    const systemContentTitle = formatReminderReceiptContentTitle(message.content, timeFormatOptions);
+    // RFC 077: Raft's receipt for a message the assistant sent as its owner
+    // is a card with the place, the message and Retract, not an event line;
+    // so is the WeChat connected notice, with Disconnect WeChat.
+    const delegatedReceipts = delegatedReceiptsOf(message.actionMetadata);
+    const wechatNotice = isWeChatConnectedNotice(message);
+    // A task handed to someone (with or without a reason) is a message of
+    // whoever made the hand-off, its body a card, not the one-line notice (the
+    // line's text stays the record). Claims and unassigns stay event lines.
+    const taskHandoff = readTaskHandoffNotice(message);
+    if (taskHandoff) {
+      return (
+        <TaskHandoffMessageRow
+          message={message}
+          notice={taskHandoff}
+          timeline={taskHandoffTimeline}
+          taskTitle={taskByChannelNumber.get(taskRefKey(taskContextChannelId, taskHandoff.taskNumber))?.title || null}
+          reasonMarkdown={markdownRefProps}
+          jointSurface={onJointSurface && !readOnlyProjection}
+          jointServers={jointSurfaceChannel?.jointServers}
+          readOnlyProjection={readOnlyProjection}
+          time={time}
+          sentAtIso={sentAtIso}
+          fullTimestamp={gutterFullTimestamp}
+          className={`${getMessageAvatarSizeClass(messageBodyFontSize)} pe-[calc((--spacing(2))+var(--message-rail-inset,0px))] ${className ?? ""}`.trim()}
+          nameSizeClass={messageNameSizeClass}
+          timeSizeClass={messageTimeSizeClass}
+          bodyFontSizeClass={messageBodyFontSizeClass}
+          onNavigateAgent={handleNavigateAgent}
+          onNavigateAgentActivity={handleNavigateAgentActivity}
+          onNavigateHuman={handleNavigateHuman}
+        />
+      );
+    }
+    if (wechatNotice || delegatedReceipts.length > 0 || joinedNotForwardedOf(message.actionMetadata).length > 0) {
+      // Its own row, its left edge on the text column like the messages
+      // around it (DS Identity and presence › Sent by an assistant).
+      return (
+        <MessageItem id={`message-${message.id}`} compact>
+          <MessageItemGutter />
+          <MessageItemContent>
+            <Suspense fallback={null}>
+              {wechatNotice
+                ? <WeChatConnectedNotice message={message} time={time} />
+                : <DelegatedReceiptLines message={message} receipts={delegatedReceipts} time={time} />}
+            </Suspense>
+          </MessageItemContent>
+          <TimelineRevealTime dateTime={sentAtIso}>{gutterClock}</TimelineRevealTime>
+        </MessageItem>
+      );
+    }
+    // A Worker's ended record: one event line that opens to its whole text.
+    if (workerV1 && (message as { systemSubtype?: unknown }).systemSubtype === WORKER_ENDED_RECORD_SUBTYPE) return <WorkerEndedRecordRow id={`message-${message.id}`} time={time} content={message.content} />;
+    // A channel or DM announcement's set, replace or remove line, in the reader's language (its text is the English record).
+    const systemText = channelAnnouncementNoticeLine(message.actionMetadata, formatMessage, { isDm: isDmSurface }) ?? message.content;
+    const systemContentParts = splitReminderReceiptFireAtTokens(systemText);
+    const systemContentTitle = formatReminderReceiptContentTitle(systemText, timeFormatOptions);
     return (
-      <SystemMessage id={`message-${message.id}`}>
+      <SystemMessage
+        id={`message-${message.id}`}
+        onPointerEnter={rowHoverHandlers.onPointerEnter}
+        onPointerLeave={rowHoverHandlers.onPointerLeave}
+        onMouseEnter={activateHoverFromMouse}
+        className="pe-[calc((--spacing(4))+var(--message-rail-inset,0px))]"
+      >
         <SystemMessageTime>{time}</SystemMessageTime>
-        <SystemMessageContent>
-          <Tooltip content={systemContentTitle}>
-          <span>
+        {/* One line, truncated; the whole text is the line's native title (DS
+            System message), beside the hover-only Tooltip. */}
+        <SystemMessageContent title={systemContentTitle}>
+          <RowTooltip active={hoverPortalsMounted} content={systemContentTitle}>
+          <span className="block truncate">
           {systemContentParts.map((part, index) => (
             part.type === "reminderFireAt" ? (
-              <Tooltip key={`${part.value}-${index}`} content={formatReminderReceiptTooltip(part.value, timeFormatOptions)}>
+              <RowTooltip active={hoverPortalsMounted} key={`${part.value}-${index}`} content={formatReminderReceiptTooltip(part.value, timeFormatOptions)}>
               <span>
-                {formatReminderReceiptTime(part.value, formatMessage, new Date(), timeFormatOptions)}
+                <ReminderReceiptFireAtTime value={part.value} />
               </span>
-              </Tooltip>
+              </RowTooltip>
             ) : (
               part.value
             )
           ))}
           </span>
-          </Tooltip>
+          </RowTooltip>
         </SystemMessageContent>
       </SystemMessage>
     );
@@ -4262,28 +4306,52 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
     <MessageItem
       ref={messageRef}
       id={`message-${message.id}`}
-      onClick={readOnlyProjection ? undefined : handleMobileTap}
-      onContextMenu={readOnlyProjection ? undefined : handleContextMenu}
-      onTouchStart={readOnlyProjection ? undefined : handleTouchStart}
-      onTouchEnd={readOnlyProjection ? undefined : handleTouchEnd}
-      onTouchMove={readOnlyProjection ? undefined : handleTouchMove}
-      onMouseEnter={handleReactionPickerBoundaryEnter}
+      onClick={actionable ? handleMobileTap : undefined}
+      onClickCapture={actionable && selectionScopedHere ? handleSelectClickCapture : undefined}
+      onMouseDown={actionable && selectionScopedHere ? handleSelectMouseDown : undefined}
+      onAuxClickCapture={actionable && selectionScopedHere ? handleSelectAuxClickCapture : undefined}
+      onContextMenu={actionable ? handleContextMenu : undefined}
+      onTouchStart={actionable ? handleTouchStart : undefined}
+      onTouchEnd={actionable ? handleTouchEnd : undefined}
+      onTouchMove={actionable ? handleTouchMove : undefined}
+      onTouchCancel={actionable ? handleTouchMove : undefined}
+      onPointerDown={actionable ? handleRowPointerDown : undefined}
+      onPointerMove={actionable ? touchTaps.handlers.onPointerMove : undefined}
+      onPointerUp={actionable ? touchTaps.handlers.onPointerUp : undefined}
+      onPointerCancel={actionable ? touchTaps.handlers.onPointerCancel : undefined}
+      // index.css: on touch, a long-press here opens the message menu, so the
+      // row's text is not selectable. Read-only rows have no menu and keep it.
+      data-touch-menu={actionable ? "true" : undefined}
+      // The touch menu owns the row's long press: the tooltips inside leave
+      // the hold to it (DS Tooltip › Touch screens).
+      {...longPressOwnerProps(actionable)}
+      onMouseEnter={handleRowMouseEnter}
       onMouseLeave={handleReactionPickerBoundaryLeave}
+      {...rowHoverHandlers}
       compact={!showSelectedGroupedHeader}
       data-popup-open={ctxMenu || reactionPicker ? "" : undefined}
+      data-tap-pending={touchTaps.pressed ? "" : undefined}
       data-selected={isSelectedAsThreadParent || isSelected ? "true" : undefined}
       data-selection-active={selectionScopedHere ? "true" : undefined}
       data-highlighted={isHighlighted ? "true" : undefined}
       data-followed-by={followedBy}
-      data-follows-system={followsSystem ? "true" : undefined}
-      // The message you jumped to is the DS cyan-soft wash; an open menu or
-      // picker needs nothing here: rui's data-popup-open state tints the row
-      // the same way hover does (task #694).
-      className={`${isHighlighted
- ? "bg-info-soft hover:bg-info-soft"
- : ""} ${messageBodyFontSize === "lg" ? "[--mi-avatar:2.125rem]" : ""} ${className ?? ""}`.trim()}
+      // raft-ui paints and fades the located highlight. The current thread
+      // search match is painted through the row's own fill variable, the one
+      // raft-ui's search match sets, so it is one fill (and the delegated
+      // face's ring matches it), and it doesn't change on hover. An open menu
+      // or picker needs nothing here: rui's data-popup-open state tints the
+      // row the same way hover does (task #694). A tap waiting for a possible
+      // second one shows the press at once: raft-ui's row has no press, so it
+      // is painted here, in the medium tier (raft-design states.md, Hover and
+      // press).
+      located={isLocated}
+      className={`${isThreadSearchMatch
+ ? "[--mi-row-fill:var(--info-soft)] hover:[--mi-row-fill:var(--info-soft)]"
+ : ""} ${touchTaps.pressed
+ ? "[--mi-row-fill:var(--fill-medium)]"
+ : ""} ${getMessageAvatarSizeClass(messageBodyFontSize)} pe-[calc((--spacing(2))+var(--message-rail-inset,0px))] ${className ?? ""}`.trim()}
     >
-      {selectionScopedHere && (
+      {selectionScopedHere && actionable && (
         <MessageMultiSelectCheckbox
           // v1.5 (huxijin 2026-05-01): was `self-center`, which dropped the
           // circle into the vertical middle of the row. On long messages
@@ -4300,16 +4368,35 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
       )}
       {/* Hover action toolbar — the "骑线按钮组" pill. Extracted into its own
           component (stdrc). */}
-      {!readOnlyProjection ? <MessageHoverToolbar
-        isSaved={isSaved}
-        reactionActive={!!reactionPicker}
-        hideThreadActions={hideThreadActions}
-        isSystem={isSystem}
-        canReact={canReact}
-        onReplyInThread={handleReplyInThread}
-        onReactionClick={handleReactionClick}
-        onToggleSave={handleToggleSave}
-      /> : null}
+      {/* Not in select mode: the row is a selection target there, and the
+          actions on the selection live in its bottom toolbar. */}
+      {actionable && !selectionScopedHere ? (
+        toolbarMounted ? (
+          <MessageHoverToolbar
+            isSaved={isSaved}
+            reactionActive={!!reactionPicker}
+            quickReaction={quickReaction}
+            quickReacted={hasCurrentUserReaction(quickReaction)}
+            hideThreadActions={threadReplyStartHidden}
+            isSystem={isSystem}
+            canReact={canReact}
+            onReplyInThread={handleToolbarReplyInThread}
+            onQuote={canQuoteThisMessage ? handleToolbarQuote : undefined}
+            onReactionClick={handleReactionClick}
+            onQuickReact={handleToolbarQuickReact}
+            onReactionHoverOpen={handleToolbarReactionHoverOpen}
+            onToggleSave={handleToolbarToggleSave}
+            onForward={canForwardThisMessage ? handleForward : undefined}
+            onMore={canOpenMenuFromToolbar ? handleOpenMenuFromToolbar : undefined}
+            moreActive={!!ctxMenu?.fromToolbar}
+          />
+        ) : (
+          <MessageToolbarFocusProxy
+            label={formatMessage({ id: "message.messageItem.moreActions" })}
+            onActivate={activateToolbarFromProxy}
+          />
+        )
+      ) : null}
       {showSelectedGroupedHeader ? (
         <MessageItemGutter>
           {/* flex + items-start: the slot is otherwise a block box whose lone
@@ -4320,14 +4407,13 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
               the recipe; the override stays harmless.) */}
           <MessageItemAvatarSlot className="flex items-start">
             <MessageSenderAvatar
-          showAgent={isAgent && (!!senderAgent || !!readOnlySender)}
+          showAgent={isAgent && (!!senderAgent || !!readOnlySender || !!senderActor)}
           showExternal={isExternal}
+          externalAnonymous={message.externalAuthor?.identityKind === "anonymous"}
           isDeactivatedAgent={isDeactivatedAgent}
           senderId={message.senderId}
           agentAvatarUrl={agentAvatarUrl}
           avatarUrl={humanAvatarUrl}
-          gravatarHash={senderMember?.gravatarHash}
-          email={senderEmailForAvatar}
           hoverAgent={readOnlyProjection ? undefined : senderAgent}
           hoverMember={readOnlyProjection ? undefined : senderMember}
           readOnlySender={readOnlyProjection ? readOnlySender : undefined}
@@ -4336,6 +4422,9 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
           externalProvider={isExternal ? message.externalAuthor?.provider ?? null : null}
           externalWorkspaceName={isExternal ? message.externalAuthor?.workspaceName ?? null : null}
           externalActorKind={isExternal ? message.externalAuthor?.actorKind ?? null : null}
+          externalProfileDisplayName={isExternal ? message.externalAuthor?.profileDisplayName : undefined}
+          externalProfileAvatarUrl={isExternal ? message.externalAuthor?.profileAvatarUrl : undefined}
+          externalAppName={isExternal ? message.externalAuthor?.appName : undefined}
           testId={senderAvatarTestId}
           onNavigateAgent={readOnlyProjection ? ignoreReadOnlyProjectionNavigation : handleNavigateAgent}
           onNavigateAgentActivity={readOnlyProjection ? ignoreReadOnlyProjectionNavigation : handleNavigateAgentActivity}
@@ -4343,6 +4432,9 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
           onNavigateExternal={readOnlyProjection ? ignoreReadOnlyProjectionNavigation : handleNavigateExternal}
           onContextMenu={readOnlyProjection ? undefined : handleSenderContextMenu}
           onLongPressMention={!readOnlyProjection && senderMention ? insertSenderMention : undefined}
+          delegatedBy={delegatedBy}
+          origin={senderOrigin}
+          enablePreviewCard={hoverPortalsMounted}
             />
           </MessageItemAvatarSlot>
         </MessageItemGutter>
@@ -4352,24 +4444,30 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
         // (HH:MM) in that gutter — every message keeps a visible timestamp
         // (stdrc), aligned in a consistent left column instead of the header.
         <MessageItemGutter>
-          <Tooltip content={gutterFullTimestamp}>
+          <RowTooltip active={hoverPortalsMounted} content={gutterFullTimestamp}>
           <MessageItemContinuationTime
+            dateTime={sentAtIso}
+            data-gutter-time=""
             // No transition — the time reveals instantly on hover, like the row
             // border (stdrc: 时间不要动画呈现，跟边框一样立即出现). The DS
             // treatment (Space Mono 12, ink-3 on row hover) is the recipe's.
           >
             {gutterClock}
           </MessageItemContinuationTime>
-          </Tooltip>
+          </RowTooltip>
         </MessageItemGutter>
       )}
       <MessageItemContent>
         {groupState?.showName === false && !showSelectedGroupedHeader ? null : (
+          // raft-ui (0.102.1+) keeps the right fifth of a wide message's
+          // header empty, so a long description stops there (cindyz,
+          // #triage:12ce35d4); the message content is the size container.
           <MessageItemHeader>
-          {/* The font-preference size classes carry no line-height and would
-              displace the recipe's own leading in the merge, so each header
-              text re-asserts its DS leading right after the size (name 20,
-              role/model/time 16). */}
+          {/* The name, notes and time stand on the name's baseline
+              (raft-design alignment.md, "Text of different sizes on one
+              line"): raft-ui's MessageItemHeader and MessageItemSenderGroup
+              align that way. The size classes carry each style's line
+              height from its tokens (appearanceStore). */}
           {/* Left cluster: name · [model · badges · description]. Space is
               given up in this order: description, then model, then name
               (Artea, task #743). The name never shrinks while the tail has
@@ -4379,91 +4477,130 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
               still shaves a sub-pixel off the name and shows "C…". The time
               and status stay OUTSIDE the cluster, so a narrow panel can never
               clip them. */}
-          <span className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+          <MessageItemSenderGroup>
           {senderMention ? (
-            <Tooltip content={formatMessage({ id: "message.messageItem.mentionSender" }, { name: senderMention.name })}>
+            <RowTooltip active={hoverPortalsMounted} content={formatMessage({ id: "message.messageItem.mentionSender" }, { name: senderMention.name })}>
             <MessageItemSenderButton
-              className={`max-w-full shrink-0 ${messageNameSizeClass} leading-5`}
+              className={`max-w-full shrink-0 ${messageNameSizeClass}`}
               onClick={handleSenderNameMention}
               onContextMenu={readOnlyProjection ? undefined : handleSenderContextMenu}
               data-testid={`message-sender-mention-${message.id}`}
             >
               {senderDisplayName}
             </MessageItemSenderButton>
-            </Tooltip>
+            </RowTooltip>
           ) : (
             <MessageItemSender
-              className={`max-w-full shrink-0 ${messageNameSizeClass} leading-5`}
+              className={`${isExternal && message.externalAuthor?.actorKind === "bot" ? "max-w-[45%] min-w-0 shrink" : "max-w-full shrink-0"} ${messageNameSizeClass}`}
               onContextMenu={readOnlyProjection ? undefined : handleSenderContextMenu}
             >
               {senderDisplayName}
             </MessageItemSender>
           )}
-          <span data-testid={`message-sender-tail-${message.id}`} className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+          {/* Member labels (#wg-rbac:#46): the avatar's server tile is
+              decoration; where the sender is from is read here, after the name. */}
+          {senderOrigin.servers.length > 0 ? (
+            <span className="sr-only" data-testid={`message-sender-origin-${message.id}`}>
+              {formatMessage({ id: "message.profilePreview.fromServers" }, { servers: originServerNames(senderOrigin) })}
+            </span>
+          ) : null}
+          <span data-testid={`message-sender-tail-${message.id}`} className="flex min-w-0 items-baseline gap-1.5 overflow-hidden">
+          {(isAppBotSender || (!readOnlyProjection && isExternal && message.externalAuthor?.actorKind === "bot")) && (
+            <AppBadge truncateLabel={isExternal} className={isExternal ? "max-w-24 sm:max-w-52 min-w-12 shrink overflow-hidden" : "shrink-0"} appName={isAppBotSender ? senderAgent?.managedByApp?.name : message.externalAuthor?.appName} botName={senderDisplayName} />
+          )}
           {agentModelLabelText && (
-            <Tooltip content={agentModelLabelText}>
+            <RowTooltip active={hoverPortalsMounted} content={agentModelLabelText}>
             <MessageItemMeta
               render={<span />}
-              className={`min-w-0 max-w-full shrink-0 truncate ${messageMetaSizeClass} leading-4`}
+              className={`min-w-0 max-w-full shrink-0 truncate ${messageMetaSizeClass}`}
               data-testid={`message-sender-model-${message.id}`}
             >
               {agentModelLabelText}
             </MessageItemMeta>
-            </Tooltip>
+            </RowTooltip>
           )}
           {isDeactivatedAgent && (
-            <span className="inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-chip bg-fill-muted px-1.5 text-caption font-semibold text-foreground-muted">
+            <Badge appearance="soft" variant="muted">
               {formatMessage({ id: "message.messageItem.deletedBadge" })}
-            </span>
+            </Badge>
           )}
           {humanDepartureLabel && (
-            <span className="inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-chip bg-fill-muted px-1.5 text-caption font-semibold text-foreground-muted">
+            <Badge appearance="soft" variant="muted">
               {humanDepartureLabel}
-            </span>
+            </Badge>
           )}
           {senderSubtitle && (
-            <Tooltip content={senderSubtitle}>
+            <RowTooltip active={hoverPortalsMounted} content={senderSubtitle}>
             <MessageItemMeta
               render={<span />}
-              className={`min-w-0 shrink truncate ${messageMetaSizeClass} leading-4`}
+              className={`min-w-0 ${(isExternal && message.externalAuthor?.actorKind === "bot") || senderDescriptionText ? "shrink-0" : "shrink"} truncate ${messageMetaSizeClass}`}
+              data-select-screenshot-human-role={senderSubtitleIsHumanRoleLabel ? "true" : undefined}
             >
               {senderSubtitle}
             </MessageItemMeta>
-            </Tooltip>
+            </RowTooltip>
+          )}
+          {senderDescriptionText && (
+            <ProfileDescription text={senderDescriptionText}>
+            {(content) => (
+            <MessageItemMeta
+              render={<span />}
+              className={`min-w-0 shrink truncate ${messageMetaSizeClass}`}
+              data-testid={`message-sender-description-${message.id}`}
+            >
+              {content}
+            </MessageItemMeta>
+            )}
+            </ProfileDescription>
           )}
           </span>
-          </span>
-          <MessageItemTime render={<span />} className={`shrink-0 whitespace-nowrap ${messageMetaSizeClass} leading-4`}>{time}</MessageItemTime>
-          {converting && (
-            <MessageItemInlineStatus render={<span />}>
-              {formatMessage({ id: "message.messageItem.converting" })}
-            </MessageItemInlineStatus>
-          )}
+          </MessageItemSenderGroup>
+          {delegatedBy ? <DelegatedByLabel delegatedBy={delegatedBy} messageId={message.id} /> : null}
+          {/* The time follows the sender cluster (task #115). The header keeps
+              no room for the hover toolbar (raft-ui 0.23): while the toolbar
+              shows, it may cover the end of a line long enough to reach the
+              corner, which fades out under it; hovering never reflows the
+              line. Its tooltip carries the full date and time. */}
+          <RowTooltip active={hoverPortalsMounted} content={gutterFullTimestamp}>
+          <MessageItemTime dateTime={sentAtIso} className={messageTimeSizeClass}>{time}</MessageItemTime>
+          </RowTooltip>
           </MessageItemHeader>
         )}
         <AttachmentCommentRefChip
           commentRef={message.commentRef}
-          commentsEnabled={commentsEnabled}
           onJumpToHost={handleJumpToCommentHost}
           bodyFontSizeClass={messageBodyFontSizeClass}
         />
+        <MessageLinkCardsProvider value={linkCards.links} blocks={linkCards.blocks} blocksIn={showBilingualOriginal ? message.content : visibleMessageContent}>
         <CollapsibleMessageContent
           key={message.id}
           messageId={message.id}
           measurementKey={message.randomId ?? message.id}
           measureBeforePaint={message.id.startsWith("optimistic-")}
-          disabled={isActionCardMessage || !!forwardedBundleMetadata || !collapseLongMessages}
+          disabled={isActionCardMessage || !!messageCard || !!forwardedBundleMetadata || !collapseLongMessages}
         >
         <MessageItemBody
           ref={messageBodyRef}
-          data-message-selectable="true"
+          data-message-selectable={retracted ? undefined : "true"}
           data-message-id={message.id}
           data-quote-channel-id={quoteComposerChannelId}
+          data-quote-author-name={senderDisplayName}
+          data-quote-author-type={quoteAuthorType}
+          data-quote-created-at={message.createdAt}
           data-message-font-size={messageBodyFontSize}
-          className={`${messageBodyFontSizeClass}${followedBy && !inlineReplySurfaceReplacesBadge ? " group-data-[followed-by]/message:mb-0 group-data-[followed-by]/message:[&>:last-child]:mb-0 group-data-[followed-by]/message:[&>:last-child>:last-child]:mb-0 group-data-[followed-by]/message:[&>:last-child>:last-child_li:last-child]:mb-0 group-data-[followed-by]/message:[&>:last-child>:last-child:has(pre)]:mb-px" : ""}`}
+          className={`${messageBodyFontSizeClass}${followedBy && !inlineReplySurfaceReplacesBadge ? ` ${FOLLOWED_BODY_ENDING}` : ""}`}
           style={messageBodyFontSizeStyle}
         >
           {(() => {
+            // RFC 077: a retracted message keeps its place; its body is the
+            // muted placeholder, like an unavailable quote, never body text.
+            if (retracted) {
+              return (
+                <span className="text-foreground-hint" data-testid={`message-retracted-${message.id}`}>
+                  {formatMessage({ id: "message.delegated.retracted" })}
+                </span>
+              );
+            }
             // Operation card (B-mode): the message body IS the card. Skip
             // markdown rendering and inline the structured card from
             // `actionMetadata`.
@@ -4473,7 +4610,16 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
                   messageId={message.id}
                   metadata={message.actionMetadata as ActionCardMetadata}
                   channelId={message.channelId}
+                  parentChannelId={parentChannelId || undefined}
                 />
+              );
+            }
+            if (messageCard) {
+              const CardBody = loadedModule(loadMessageCardBody)?.default ?? LazyMessageCardBody;
+              return (
+                <Suspense fallback={null}>
+                  <CardBody read={messageCard} actions={linkCards.messageCard} />
+                </Suspense>
               );
             }
             if (isTranslationPending) {
@@ -4482,44 +4628,30 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
                   variant="line"
                   className="inline-block w-44 max-w-full align-middle"
                   data-testid={`message-translation-placeholder-${message.id}`}
+                  data-select-screenshot-transient-state="true"
                 />
               );
             }
             return (
-              <MessageMarkdownBody
+              <QuoteReplyBlocks
+                {...markdownRefProps}
+                messageId={message.id}
+                resolvedQuotes={message.resolvedQuotes}
+                readOnly={readOnlyProjection}
                 readReceiptChannelId={message.channelId}
                 readReceiptMessageSeq={message.seq}
                 readReceiptEnabled={agentReadBadgesEnabled}
                 content={forwardedBundleBodyContent}
-                channels={navigableChannels}
-                mentionMap={effectiveMentionMap}
-                structuredMentionMap={effectiveStructuredMentionMap}
-                channelParticipantAgentsById={channelParticipantAgentsById}
-                channelParticipantMembersById={channelParticipantMembersById}
-                channelParticipantExternalsById={channelParticipantExternalsById}
-                unavailableQuotedPermalinkUrl={unavailableQuotedPermalinkUrl}
-                onNavigateChannel={readOnlyProjection ? onReadOnlyNavigateChannel ?? ignoreReadOnlyProjectionNavigation : handleNavigateChannel}
-                onNavigateDm={readOnlyProjection ? ignoreReadOnlyProjectionNavigation : handleNavigateDm}
-                onNavigateAgent={readOnlyProjection ? ignoreReadOnlyProjectionNavigation : handleNavigateAgent}
-                onNavigateHuman={readOnlyProjection ? ignoreReadOnlyProjectionNavigation : handleNavigateHuman}
-                onNavigateExternal={readOnlyProjection ? ignoreReadOnlyProjectionNavigation : handleNavigateExternalMention}
-                onNavigateComputer={readOnlyProjection ? ignoreReadOnlyProjectionNavigation : handleNavigateComputer}
-                onOpenThread={readOnlyProjection ? undefined : handleOpenThreadRef}
-                resolvingThreadRefKey={resolvingThreadRefKey}
-                onOpenTask={readOnlyProjection ? undefined : handleOpenTaskRef}
-                onOpenMessage={readOnlyProjection ? undefined : handleOpenMessageRef}
-                onOpenPermalink={readOnlyProjection ? undefined : handleOpenPermalink}
-                serverSlug={serverSlug}
-                refAuthorityServerSlug={refAuthorityServerSlug}
-                threadRefAuthorityUnavailable={readOnlyProjection || threadRefAuthorityUnavailable}
-                knownTaskNumbers={knownTaskNumbers}
-                taskByNumber={taskByNumber}
-                timeFormatOptions={timeFormatOptions}
-                threadSearchHighlightQuery={threadSearchHighlightQuery}
-                mentionsDisplayOnly={readOnlyProjection}
               />
             );
           })()}
+          {/* A continuation row has no header: the words end the text instead
+              (DS MessageItem › Sent by an assistant), without the face. */}
+          {delegatedBy && groupState?.showName === false && !showSelectedGroupedHeader ? (
+            <div data-testid={`message-delegated-continuation-${message.id}`}>
+              <DelegatedByLabel delegatedBy={delegatedBy} inBody messageId={message.id} />
+            </div>
+          ) : null}
         </MessageItemBody>
         {showBilingualOriginal ? (
           <MessageItemTranslationOriginal
@@ -4534,52 +4666,39 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
               style={getMessageBodyFontSizeStyle(messageBodyFontSize)}
             >
               <MessageMarkdownBody
+                {...markdownRefProps}
                 readReceiptChannelId={message.channelId}
                 readReceiptMessageSeq={message.seq}
                 readReceiptEnabled={agentReadBadgesEnabled}
                 content={message.content}
-                channels={navigableChannels}
-                mentionMap={effectiveMentionMap}
-                structuredMentionMap={effectiveStructuredMentionMap}
-                channelParticipantAgentsById={channelParticipantAgentsById}
-                channelParticipantMembersById={channelParticipantMembersById}
-                channelParticipantExternalsById={channelParticipantExternalsById}
-                unavailableQuotedPermalinkUrl={unavailableQuotedPermalinkUrl}
-                onNavigateChannel={readOnlyProjection ? onReadOnlyNavigateChannel ?? ignoreReadOnlyProjectionNavigation : handleNavigateChannel}
-                onNavigateDm={readOnlyProjection ? ignoreReadOnlyProjectionNavigation : handleNavigateDm}
-                onNavigateAgent={readOnlyProjection ? ignoreReadOnlyProjectionNavigation : handleNavigateAgent}
-                onNavigateHuman={readOnlyProjection ? ignoreReadOnlyProjectionNavigation : handleNavigateHuman}
-                onNavigateExternal={readOnlyProjection ? ignoreReadOnlyProjectionNavigation : handleNavigateExternalMention}
-                onNavigateComputer={readOnlyProjection ? ignoreReadOnlyProjectionNavigation : handleNavigateComputer}
-                onOpenThread={readOnlyProjection ? undefined : handleOpenThreadRef}
-                resolvingThreadRefKey={resolvingThreadRefKey}
-                onOpenTask={readOnlyProjection ? undefined : handleOpenTaskRef}
-                onOpenMessage={readOnlyProjection ? undefined : handleOpenMessageRef}
-                onOpenPermalink={readOnlyProjection ? undefined : handleOpenPermalink}
-                serverSlug={serverSlug}
-                refAuthorityServerSlug={refAuthorityServerSlug}
-                threadRefAuthorityUnavailable={readOnlyProjection || threadRefAuthorityUnavailable}
-                knownTaskNumbers={knownTaskNumbers}
-                taskByNumber={taskByNumber}
-                timeFormatOptions={timeFormatOptions}
-                threadSearchHighlightQuery={threadSearchHighlightQuery}
-                mentionsDisplayOnly={readOnlyProjection}
+                externalMentionSpans={externalMentionSpans}
               />
             </div>
           </MessageItemTranslationOriginal>
         ) : null}
-        {forwardedBundleMetadata ? (
-          <div className="mt-1.5">
-            <ForwardedBundleRouteCard
-              messageId={message.id}
-              metadata={forwardedBundleMetadata}
-              onOpenSource={handleOpenForwardedSource}
-              onOpenAttachment={handleOpenForwardedAttachment}
-            />
-          </div>
-        ) : null}
+        {forwardedBundleMetadata ? (() => {
+          const RouteCard = loadedModule(loadForwardedBundleRouteCard)?.default ?? LazyForwardedBundleRouteCard;
+          return (
+            <div className="mt-1.5">
+              <Suspense fallback={null}>
+                <RouteCard
+                  messageId={message.id}
+                  metadata={forwardedBundleMetadata}
+                  onOpenSource={handleOpenForwardedSource}
+                  onOpenAttachment={handleOpenForwardedAttachment}
+                />
+              </Suspense>
+            </div>
+          );
+        })() : null}
+        {!readOnlyProjection && !forwardedBundleMetadata && (
+          <LinkCardBoundary><ArtifactMessageRefs links={linkCards.objects} /></LinkCardBoundary>
+        )}
         {!readOnlyProjection && quotedPermalink && !quotedPermalinkUnavailable ? (
-          <div className="mt-1.5">
+          // The linked message as this viewer may see it (its conversation,
+          // author, words): never in a share image, in any state. The marker
+          // is on the box that carries the margin, so no gap is left either.
+          <div className="mt-1.5" data-select-screenshot-viewer-only="true">
             <QuotedMessagePermalinkPreview
               permalink={quotedPermalink.parsed}
               onOpen={handleOpenQuotedPermalink}
@@ -4588,15 +4707,25 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
           </div>
         ) : null}
         </CollapsibleMessageContent>
+        </MessageLinkCardsProvider>
         {/* Attached files */}
+        {message.attachments && message.attachments.length > 0 ? (
+          <ScreenshotAttachmentSummary attachments={message.attachments} />
+        ) : null}
         {readOnlyProjection && message.attachments && message.attachments.length > 0 ? (
-          <ReadOnlyMessageAttachments attachments={message.attachments} />
+          <div data-select-screenshot-attachment-content="true">
+            <Suspense fallback={null}>
+              <ReadOnlyMessageAttachments attachments={message.attachments} />
+            </Suspense>
+          </div>
         ) : null}
         {!readOnlyProjection && !forwardedBundleMetadata && message.attachments && message.attachments.length > 0 && (() => {
           return renderWithImageInlineFallback(imageFallbackKey, (imageFallbackUrls) => {
             // Stryker disable all: pre-existing attachment classification moved under the fallback seam.
             if (!message.attachments) return null;
-            const renderedImages = imagePreviewAttachments.filter((att) => !!getImageGalleryPreviewSrc(att, imageFallbackUrls));
+            const renderedImages = imagePreviewAttachments.filter((att) => (
+              !!getImageGalleryPreviewSrc(att, imageFallbackUrls)
+            ));
             const imageRows = buildMessageImageGalleryRows(renderedImages);
             const videoAttachments = message.attachments.filter((att) => isPreviewableVideoAttachment(att));
             const audioAttachments = message.attachments.filter((att) => isPreviewableAudioAttachment(att));
@@ -4607,7 +4736,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
             // Stryker restore all
 
           return (
-            <div className="mt-1 space-y-2">
+            <div className="mt-1 stack-y-2" data-select-screenshot-attachment-content="true">
               {/* Josh's ending matrix: image-terminated rows sit 1px short of
                   the rhythm; same one-pixel knife as the reply card (#9444). */}
               {imageRows.length > 0 && (
@@ -4639,7 +4768,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
                 </MessageImageGallery>
               )}
               {videoAttachments.length > 0 && (
-                <div className="space-y-2 group-data-[followed-by]/message:mb-px">
+                <div className="stack-y-2 group-data-[followed-by]/message:mb-px">
                   {videoAttachments.map((att) => {
                     const isOptimistic = isOptimisticAttachment(att);
                     return (
@@ -4655,7 +4784,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
                 </div>
               )}
               {audioAttachments.length > 0 && (
-                <div className="space-y-2">
+                <div className="stack-y-2">
                   {audioAttachments.map((att) => {
                     const isOptimistic = isOptimisticAttachment(att);
                     return (
@@ -4689,11 +4818,15 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
                         isHtmlLoading={isHtmlLoading}
                         onClick={handleOpenAttachmentCard}
                         onDownload={handleDownloadAttachment}
+                        messageId={message.id}
+                        conversationId={message.channelId}
                       />
                     );
                   })}
                 </MessageAttachmentGroup>
               )}
+              {/* Any attachment saved as an Artifact (images and video too, when the server says so): one line each, under them all. */}
+              <ArtifactSavedAttachments attachments={message.attachments} />
 	            </div>
 	          );
 	          });
@@ -4709,6 +4842,16 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
 	            />
 	          </div>
 	        ) : null}
+        {/* Many tasks per message (task v2): the list replaces the single footer chip,
+            and sits above the replies, which stay the message's own discussion. */}
+        {linkedTaskList ? <TaskChipList tasks={linkedTaskList} onOpenTask={openTaskFromList} foldDone={foldDoneTasks} /> : null}
+        {createFromMessageOpen ? (
+          <CreateTaskDialog
+            channelId={message.channelId}
+            onClose={closeCreateFromMessage}
+            sourceMessage={createFromMessageSource}
+          />
+        ) : null}
         {/* Footer metadata/actions — below translation status and the full message content block. */}
         {(
           // Stryker disable all: footer badge visibility/editability behavior is pre-existing; this PR only swaps Badge chrome to raft-ui.
@@ -4748,11 +4891,11 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
               // Status editing lives in the modal's Properties region; quick
               // completion stays on the message context menu. (@stdrc)
               return (
-                <Tooltip content={fullLabel}>
+                <RowTooltip active={hoverPortalsMounted} content={fullLabel}>
                 <button
                   type="button"
                   onClick={openLinkedTask}
-                  className="inline-flex min-w-0 max-w-full items-center overflow-hidden whitespace-nowrap"
+                  className={`inline-flex min-w-0 max-w-full items-center overflow-hidden whitespace-nowrap ${WRAPPED_CHIP_PRESS_CLASS}`}
                   aria-label={formatMessage({ id: "task.chip.openAria" }, { taskNumber: linkedTask.taskNumber, title: linkedTask.title })}
                   data-message-affordance="open-linked-task"
                 >
@@ -4766,7 +4909,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
                     {assignee}
                   </TaskChip>
                 </button>
-                </Tooltip>
+                </RowTooltip>
               );
             })()}
             {isSaved ? (
@@ -4776,7 +4919,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
                 aria-label={formatMessage({ id: "message.messageItem.removeFromSaved" })}
                 onClick={handleSavedIndicatorClick}
               >
-                <Bookmark size={10} fill="currentColor" className="shrink-0" />
+                <Bookmark size={10} className="shrink-0" />
                 <span className="shrink-0">{formatMessage({ id: "message.messageItem.saved" })}</span>
               </MessageItemSavedIndicator>
             ) : null}
@@ -4796,45 +4939,66 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
               const reactorSummary = summaryNames.length > 0
                 ? `${summaryNames.join(", ")}${summaryHiddenCount > 0 ? ` ${formatMessage({ id: "message.messageItem.reactionHiddenMore" }, { count: summaryHiddenCount })}` : ""}`
                 : formatMessage({ id: "message.messageItem.reactionCount" }, { count: reaction.count });
+              const reactionLabel = formatMessage({ id: "message.messageItem.reactionAria" }, { emoji: reaction.emoji, reactors: reactorSummary });
               const reactionContent = (
                 <>
-                  <span className="inline-flex items-center leading-none">
+                  <MessageReactionGlyph>
                     <ReactionGlyph emoji={reaction.emoji} size={16} className="block" />
-                  </span>
-                  <ReactionCount count={reaction.count} />
+                  </MessageReactionGlyph>
+                  <MessageReactionCount>{reaction.count}</MessageReactionCount>
                 </>
               );
-              // DS reaction: a 24px chip on fill-muted; yours is pink-soft; a
-              // failed toggle flashes the orange-soft problem wash.
-              const reactionClassName = `inline-flex h-6 min-w-0 max-w-full items-center gap-1 overflow-hidden whitespace-nowrap rounded-chip pl-1.5 pr-2 text-callout leading-none text-foreground ${
-                showFailureFlash
-                  ? "bg-warning-soft"
-                  : currentViewerReacted
-                    ? "bg-attention-soft"
-                    : "bg-fill-muted"
-              }`;
               return (
-                <span key={reaction.emoji} className="inline-flex">
+                <span
+                  key={reaction.emoji}
+                  className="inline-flex"
+                  data-select-screenshot-reaction="true"
+                >
                   {canReact ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        hideReactionPopover();
-                        void handleToggleReaction(reaction.emoji);
-                      }}
-                      onMouseEnter={(event) => showReactionPopover(reaction, event.currentTarget)}
-                      onMouseLeave={hideReactionPopover}
-                      onFocus={(event) => showReactionPopover(reaction, event.currentTarget)}
-                      onBlur={hideReactionPopover}
-                      className={`${reactionClassName} outline-none hover:press-overlay active:press-overlay focus-visible:shadow-focus`}
-                      aria-label={formatMessage({ id: "message.messageItem.reactionAria" }, { emoji: reaction.emoji, reactors: reactorSummary })}
-                    >
-                      {reactionContent}
-                    </button>
+                    hoverPortalsMounted ? (
+                      // raft-ui MessageReactionChip (a Base UI Toggle: aria-pressed
+                      // says whether you reacted, yours on attention-soft); a failed
+                      // toggle flashes the orange-soft problem wash.
+                      <RaftTooltip>
+                        <TooltipTrigger
+                          delay={0}
+                          closeDelay={0}
+                          render={(
+                            <MessageReactionChip
+                              pressed={currentViewerReacted}
+                              onClick={handleReactionChipClick}
+                              data-reaction-emoji={reaction.emoji}
+                              className={showFailureFlash ? REACTION_FAILURE_FLASH_CLASS : undefined}
+                              aria-label={reactionLabel}
+                            />
+                          )}
+                        >
+                          {reactionContent}
+                        </TooltipTrigger>
+                        <MessageReactionTooltipContent side="bottom" align="start" sideOffset={4}>
+                          <ReactionReactorsTooltipBody
+                            emoji={reaction.emoji}
+                            {...reactionReactorNames(reaction)}
+                          />
+                        </MessageReactionTooltipContent>
+                      </RaftTooltip>
+                    ) : (
+                      <MessageReactionChip
+                        pressed={currentViewerReacted}
+                        onClick={handleReactionChipClick}
+                        data-reaction-emoji={reaction.emoji}
+                        className={showFailureFlash ? REACTION_FAILURE_FLASH_CLASS : undefined}
+                        aria-label={reactionLabel}
+                      >
+                        {reactionContent}
+                      </MessageReactionChip>
+                    )
                   ) : (
+                    // Read-only (no reacting here): the same chip, inert. A Toggle
+                    // would still be a button, so the look is drawn on a span.
                     <span
-                      className={reactionClassName}
-                      aria-label={formatMessage({ id: "message.messageItem.reactionAria" }, { emoji: reaction.emoji, reactors: reactorSummary })}
+                      className={`${READ_ONLY_REACTION_CHIP_CLASS} ${currentViewerReacted ? "bg-attention-soft" : "bg-fill-muted"}`}
+                      aria-label={reactionLabel}
                     >
                       {reactionContent}
                     </span>
@@ -4844,26 +5008,15 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
             })}
               {!isSystem && canReact && visibleReactions.length > 0 ? (
                 <span className="inline-flex md:hidden">
-                  <Tooltip content={formatMessage({ id: "message.messageItem.addReaction" })}>
-                  <button
-                    type="button"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      hideReactionPopover();
-                      setCtxMenu(null);
-                      if (reactionPicker) {
-                        closeReactionPicker();
-                      } else {
-                        openReactionPicker(event.currentTarget);
-                      }
-                    }}
-                    className="inline-flex h-6 min-w-0 items-center justify-center rounded-chip bg-fill-muted px-1.5 text-foreground-muted outline-none hover:press-overlay active:press-overlay focus-visible:shadow-focus"
+                  <RowTooltip active={hoverPortalsMounted} content={formatMessage({ id: "message.messageItem.addReaction" })}>
+                  <MessageReactionAddButton
+                    onClick={handleMobileReactionAddClick}
                     aria-label={formatMessage({ id: "message.messageItem.addReaction" })}
                     data-message-affordance="mobile-reaction-add"
                   >
-                    <Plus size={16} strokeWidth={2} />
-                  </button>
-                  </Tooltip>
+                    <Plus strokeWidth={2} aria-hidden />
+                  </MessageReactionAddButton>
+                  </RowTooltip>
                 </span>
               ) : null}
           </MessageItemFooter>
@@ -4881,99 +5034,67 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
             channelParticipantMembersById={channelParticipantMembersById}
           />
         ) : null}
-        {showDmReadReceipt ? (
-          // artin (option C): a status line under the DM's last message, below
-          // everything the message owns (footer, inline thread replies), like
-          // iMessage's "Read". Its own row, right-aligned.
-          <div className="mt-1 flex h-5 justify-end" data-testid="dm-read-status">
-            <Tooltip content={formatMessage({ id: "message.messageItem.read" })}>
-            <span
-              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-caption text-foreground-hint"
-              data-message-affordance="read-receipt"
-              aria-label={formatMessage({ id: "message.messageItem.read" })}
-            >
-              <CheckCircle size={12} className="shrink-0" />
-              <span>{formatMessage({ id: "message.messageItem.read" })}</span>
-            </span>
-            </Tooltip>
-          </div>
+        {/* An agent about to reply in this message's thread: said here, under
+            the replies, not above the channel's composer (raft-design 0042). */}
+        {!hideThreadActions && !readOnlyProjection ? (
+          <AgentReplyingHint channelId={message.channelId} parentMessageId={message.id} />
         ) : null}
-        {/* Parked, not dead. A message can hold exactly one task today
-            (`uniqueIndex` on `tasks.message_id`) and its title is not editable
-            yet, so a list of one row earns nothing over the status badge —
-            @stdrc msg=9b8763dd / aa662414. Kept wired and ready because the
-            endgame is many tasks per message, at which point this is the shape
-            and the badge is not. Do not delete as cruft. */}
-        {/* <TaskChipList tasks={messageTasks} onOpenTask={openTaskFromChip} /> */}
+        {/* artin (option C): the read-status line under the message, below
+            everything it owns (MessageReadStatusLine). */}
+        {showDmReadReceipt ? <DmReadStatusLine /> : null}
       </MessageItemContent>
+      {/* Its time for the touch reveal: drag the conversation left. */}
+      <TimelineRevealTime dateTime={sentAtIso}>{gutterClock}</TimelineRevealTime>
     </MessageItem>
-    {reactionPicker && typeof document !== "undefined" && createPortal(
-      <PopoverPopup
-        className="fixed z-[80] min-w-0 flex items-center gap-0.5 px-1.5 py-1"
-        data-message-affordance="reaction-picker"
-        {...dismissLayerProps}
-        style={reactionPickerPopupStyle}
-        onMouseEnter={handleReactionPickerBoundaryEnter}
-        onMouseLeave={handleReactionPickerBoundaryLeave}
-        onClick={stopClickPropagation}
-      >
-        {QUICK_REACTION_EMOJIS.map((emoji) => (
-          <Tooltip key={emoji} content={formatMessage({ id: "message.messageItem.reactWith" }, { emoji })}>
-          <button
-            type="button"
-            onClick={() => handleQuickReactionClick(emoji)}
-            className="flex size-7 items-center justify-center rounded-control bg-transparent outline-none hover:bg-brand-soft active:bg-brand-soft focus-visible:shadow-focus"
-          >
-            <ReactionGlyph emoji={emoji} size={QUICK_REACTION_GLYPH_SIZE} className="block" />
-          </button>
-          </Tooltip>
-        ))}
-      </PopoverPopup>,
-      document.body,
+    {reactionPicker && (
+      <Popover open modal={false} onOpenChange={cancelUnmanagedPopoverDismiss}>
+        <PopoverContent
+          ref={setReactionPickerNode}
+          anchor={reactionPicker.anchor}
+          side={reactionPicker.side}
+          align={reactionPicker.align}
+          sideOffset={reactionPicker.sideOffset}
+          collisionAvoidance={TRIGGER_MENU_COLLISION_AVOIDANCE}
+          role="toolbar"
+          aria-label={formatMessage({ id: "message.messageItem.addReaction" })}
+          initialFocus={false}
+          finalFocus={false}
+          className={QUICK_REACTION_BAR_POPUP_CLASS}
+          data-message-affordance="reaction-picker"
+          {...dismissLayerProps}
+          onMouseEnter={handleReactionPickerBoundaryEnter}
+          onMouseLeave={handleReactionPickerBoundaryLeave}
+          onClick={stopClickPropagation}
+        >
+          <QuickReactionButtons onReact={handleQuickReactionButtonClick} onMore={handleOpenEmojiPickerFromBar} />
+        </PopoverContent>
+      </Popover>
     )}
-    {reactionPopover && typeof document !== "undefined" && createPortal(
-        <PopoverPopup
-        role="tooltip"
-        data-message-affordance="reaction-reactors-popover"
-        className="pointer-events-none fixed z-[80] min-w-0 max-w-[280px] px-2.5 py-1.5 text-footnote font-semibold text-foreground"
-        style={reactionPopoverPopupStyle}
-      >
-        {reactionPopover.visibleNames.length > 0 ? (
-          <div className="flex max-w-60 flex-wrap items-center gap-y-0.5">
-            {reactionPopover.visibleNames.map((name, index) => (
-              <span key={`${reactionPopover.emoji}-${index}-${name}`} className="inline-flex min-w-0 items-baseline leading-5">
-                <span className="max-w-28 truncate">{name}</span>
-                {index < reactionPopover.visibleNames.length - 1 || reactionPopover.hiddenCount > 0 ? (
-                  <span className="shrink-0 text-foreground-hint">, </span>
-                ) : null}
-              </span>
-            ))}
-            {reactionPopover.hiddenCount > 0 && (
-              <span className="leading-5 text-foreground-muted">{formatMessage({ id: "message.messageItem.reactionHiddenMore" }, { count: reactionPopover.hiddenCount })}</span>
-            )}
-          </div>
-        ) : (
-          <span className="block leading-5">{reactionPopover.emoji}</span>
-        )}
-      </PopoverPopup>,
-      document.body,
-    )}
-    {ctxMenu && createPortal(
+    {ctxMenu && !selectionScopedHere && (
       <>
         <DismissBackdrop onDismiss={handleCloseCtx} trapContextMenu />
         {ctxMenuClickShielded && (
-          // Above the dismiss backdrop (50) but below the menu (z-[60]) so
-          // it absorbs the iOS phantom outside-tap without blocking menu rows.
-          <DismissBackdrop onDismiss={handleCloseCtx} zIndex={55} stopPropagation />
+          // Over the dismiss backdrop and under the menu (all z-popup, in
+          // this DOM order) so it absorbs the iOS phantom outside-tap without
+          // blocking menu rows.
+          <DismissBackdrop onDismiss={handleCloseCtx} stopPropagation />
         )}
-        <ContextMenuPopup
-          ref={ctxMenuRef}
-          className="fixed z-[60] select-none"
-          role="menu"
+        {/* The menu holds its own open state (open while ctxMenu is set): Base UI's close requests are cancelled, and
+            the arrow keys move as messageMenuKeyboard says, the quick reactions one row (handled before Base UI's
+            own list navigation, which knows only the items). Opened from the toolbar's More: below the button. */}
+        <ContextMenu open onOpenChange={cancelUnmanagedPopoverDismiss}>
+        <ContextMenuContent
+          ref={setCtxMenuElement}
+          anchor={ctxMenu.anchor}
+          side={ctxMenu.fromToolbar ? "bottom" : "right"}
+          align="start"
+          sideOffset={ctxMenu.fromToolbar ? 4 : 0}
+          collisionAvoidance={ctxMenu.fromToolbar ? TRIGGER_MENU_COLLISION_AVOIDANCE : POINT_MENU_COLLISION_AVOIDANCE}
+          className={`min-w-60 max-w-(--available-width) ${ANCHORED_MENU_CLASS}`}
           aria-label={formatMessage({ id: "message.messageItem.messageContextMenu" })}
-          style={ctxMenuPopupStyle}
+          onKeyDownCapture={handleCtxMenuKeyDownCapture}
+          onFocus={handleCtxMenuFocus}
         >
-          <>
           {/* Reaction quick row — shown on both desktop right-click ("pointer")
               and mobile long-press ("touch") per stdrc 2026-05-14
               #proj-mobile:a8293493 msg=2cebeb18: "无论是移动端还是桌面端，其右
@@ -4988,64 +5109,99 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
               msg=ed2eee8c "只要一样就行，说白了就分 section"). */}
           {!isSystem && canReact && (
             <>
-              <div
-                className="flex h-9 items-center gap-1 px-2"
+              {/* raft-ui's quick row (raft-design dropdown-menu.md, "The
+                  message menu"): 8 drawings at 22px, each a menu item the
+                  arrow keys reach, then Add Reaction for every other emoji.
+                  `px-0.75` lines the first drawing up with the items' icons
+                  (10px in); raft-ui ships it as the row's own padding next. */}
+              <MessageReactionQuickRow
                 data-message-affordance="reaction-quick-row"
               >
-                {QUICK_REACTION_EMOJIS.map((emoji) => (
-                  <Tooltip key={emoji} content={formatMessage({ id: "message.messageItem.reactWith" }, { emoji })}>
-                  <button
-                    type="button"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      handleQuickReactionClick(emoji);
-                    }}
-                    className="flex size-7 items-center justify-center rounded-control bg-transparent outline-none hover:bg-brand-soft active:bg-brand-soft focus-visible:shadow-focus"
-                    aria-label={formatMessage({ id: "message.messageItem.reactWith" }, { emoji })}
-                  >
-                    <ReactionGlyph emoji={emoji} size={QUICK_REACTION_GLYPH_SIZE} className="block" />
-                  </button>
-                  </Tooltip>
-                ))}
-              </div>
+                <QuickReactionButtons itemRole="menuitem" onReact={handleMenuQuickReactionClick} onMore={handleOpenEmojiPickerFromMenu} />
+              </MessageReactionQuickRow>
               <ContextMenuDivider />
             </>
           )}
-          <MenuItem
-            icon={<Link size={14} />}
-            onClick={handleCopyLink}
-          >
-            {formatMessage({ id: "message.messageItem.copyLink" })}
-          </MenuItem>
-          <MenuItem
-            icon={<Copy size={14} />}
-            onClick={handleCopyMarkdown}
-          >
-            {formatMessage({ id: "message.messageItem.copyMarkdown" })}
-          </MenuItem>
-          {showManualTranslationAction ? (
-            <MenuItem
-              icon={<Languages size={14} />}
-              onClick={handleManualTranslate}
-              disabled={manualTranslationPending}
-              data-testid={`message-translate-menu-item-${message.id}`}
-            >
-              {formatMessage({
-                id: manualTranslationPending
-                  ? "message.messageItem.translating"
-                  : "message.messageItem.translate",
-              })}
-            </MenuItem>
-          ) : null}
+          {/* Sections, top to bottom (menu order v4, cindyz 2026-11-22): the
+              thread (Reply / Follow / Mark thread as unread), the task (Mark
+              as Done / Reopen, or Create task), take it elsewhere (Quote, Copy
+              Markdown, Copy link, Forward, Select text, Select message), just
+              for me (Save, Translate), then View Context. A thread or task
+              section with nothing in it shows no divider. The hover toolbar is
+              a shortcut for this menu and keeps its order. */}
+          {showThreadSection && (
+            <>
+              {showMenuReplyInThread && (
+                <ContextMenuItem onClick={handleOpenThreadFromContextMenu}>
+                  <ThreadIcon />
+                  <ContextMenuItemLabel>{formatMessage({ id: "message.messageItem.replyInThread" })}</ContextMenuItemLabel>
+                </ContextMenuItem>
+              )}
+              {showOwnThreadFollowAction && (
+                <ContextMenuItem onClick={threadFollowed ? handleUnfollowThread : handleFollowThread}>
+                  {threadFollowed ? <UnfollowThreadIcon /> : <FollowThreadIcon />}
+                  <ContextMenuItemLabel>{threadFollowed ? formatMessage({ id: "message.messageItem.unfollowThread" }) : formatMessage({ id: "message.messageItem.followThread" })}</ContextMenuItemLabel>
+                </ContextMenuItem>
+              )}
+              {enclosingThreadFollowCommand ? (
+                <ContextMenuItem onClick={handleEnclosingThreadFollowFromMenu} disabled={enclosingThreadFollowCommand.disabled} data-testid="message-context-thread-follow-action">
+                  {enclosingThreadFollowCommand.followed ? <UnfollowThreadIcon /> : <FollowThreadIcon />}
+                  <ContextMenuItemLabel>{formatMessage({ id: enclosingThreadFollowCommand.followed ? "message.messageItem.unfollowThread" : "message.messageItem.followThread" })}</ContextMenuItemLabel>
+                </ContextMenuItem>
+              ) : null}
+              {markThreadUnread ? (
+                <ContextMenuItem onClick={handleMarkThreadUnreadFromMenu} data-testid="message-context-mark-thread-unread">
+                  <MessageSquareDot />
+                  <ContextMenuItemLabel>{formatMessage({ id: "message.messageItem.markThreadAsUnread" })}</ContextMenuItemLabel>
+                </ContextMenuItem>
+              ) : null}
+              <ContextMenuDivider />
+            </>
+          )}
+          {showTaskSection && (
+            <>
+              {linkedTask ? (
+                <ContextMenuItem onClick={handleToggleTaskDone}>
+                  {linkedTask.status === "done" ? <ReopenTaskIcon /> : <SquareCheckBig />}
+                  <ContextMenuItemLabel>{linkedTask.status === "done" ? formatMessage({ id: "message.messageItem.reopenTask" }) : formatMessage({ id: "message.messageItem.markAsDone" })}</ContextMenuItemLabel>
+                </ContextMenuItem>
+              ) : (
+                <ContextMenuItem onClick={openCreateFromMessage} data-testid="message-create-task-from-message">
+                  <Plus />
+                  <ContextMenuItemLabel>{formatMessage({ id: "message.messageItem.createTaskFromMessage" })}</ContextMenuItemLabel>
+                </ContextMenuItem>
+              )}
+              <ContextMenuDivider />
+            </>
+          )}
+          {showMenuQuoteAction && (
+            <ContextMenuItem onClick={handleQuoteFromContextMenu} data-testid="message-context-quote">
+              <TextQuote />
+              <ContextMenuItemLabel>{formatMessage({ id: "message.messageItem.quote" })}</ContextMenuItemLabel>
+            </ContextMenuItem>
+          )}
+          <ContextMenuItem onClick={handleCopyMarkdown}>
+            <Copy />
+            <ContextMenuItemLabel>{formatMessage({ id: "message.messageItem.copyMarkdown" })}</ContextMenuItemLabel>
+          </ContextMenuItem>
+          <ContextMenuItem onClick={handleCopyLink}>
+            <Link />
+            <ContextMenuItemLabel>{formatMessage({ id: "message.messageItem.copyLink" })}</ContextMenuItemLabel>
+          </ContextMenuItem>
+          {canForwardThisMessage && (
+            <ContextMenuItem onClick={handleForward} data-testid="message-context-forward">
+              <ForwardIcon />
+              <ContextMenuItemLabel>{formatMessage({ id: "message.messageItem.forward" })}</ContextMenuItemLabel>
+            </ContextMenuItem>
+          )}
+          {ctxMenu.source === "touch" && canSelectText && (
+            <ContextMenuItem onClick={handleOpenSelectText}>
+              <SquareDashedText />
+              <ContextMenuItemLabel>{formatMessage({ id: "message.messageItem.selectText" })}</ContextMenuItemLabel>
+            </ContextMenuItem>
+          )}
           {(() => {
-            // "Select Message" — last item in the outbound-content-propagation
-            // section (Copy link → Copy markdown → Select Message), in
-            // ascending "weight" of what gets propagated: pointer →
-            // content → multi-message render+send. Was previously
-            // a standalone section above Copy link; relocated to this
-            // section per stdrc 2026-05-14 #proj-mobile:a8293493
-            // msg=ad3320ce ("share messages 可能应该放到 copy markdown
-            // 下面，并且跟 copy markdown 在同一个 section 里面").
+            // "Select Message" — last item in the take-it-elsewhere section.
             //
             // Three entry points for "Select Message":
             //  1. Channel timeline (top-level row, not in a panel) → channel
@@ -5068,93 +5224,105 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message, menti
             // their server-side role check remains the authoritative guard.
             if (isSystem || currentUserServerRole === "guest") return null;
             return (
-              <MenuItem
-                icon={<CheckCircle size={14} />}
-                onClick={handleSelectShare}
-              >
-                {formatMessage({ id: "message.messageItem.selectMessage" })}
-              </MenuItem>
+                // Not SquareCheckBig: that is Mark as Done, earlier in this menu. ListChecks
+                // is also the multi-select toolbar's Select All.
+              <ContextMenuItem onClick={handleSelectShare}>
+                <ListChecks />
+                <ContextMenuItemLabel>{formatMessage({ id: "message.messageItem.selectMessage" })}</ContextMenuItemLabel>
+              </ContextMenuItem>
             );
           })()}
           <ContextMenuDivider />
-          {!hideThreadActions && (
-            <MenuItem
-              icon={<ThreadIcon width={14} height={14} />}
-              onClick={handleOpenThreadFromContextMenu}
-            >
-              {formatMessage({ id: "message.messageItem.openThread" })}
-            </MenuItem>
-          )}
-          <MenuItem
-            icon={isSaved ? <BookmarkMinus size={14} /> : <Bookmark size={14} />}
-            onClick={handleSaveFromMenu}
-          >
-            {isSaved ? formatMessage({ id: "message.messageItem.removeFromSaved" }) : formatMessage({ id: "message.messageItem.saveMessage" })}
-          </MenuItem>
-          {canShowThreadFollowAction && hasThreadConversation && (
-            <MenuItem
-              icon={threadFollowed ? <MessageCircleOff size={14} /> : <MessageCirclePlus size={14} />}
-              onClick={threadFollowed ? handleUnfollowThread : handleFollowThread}
-            >
-              {threadFollowed ? formatMessage({ id: "message.messageItem.unfollowThread" }) : formatMessage({ id: "message.messageItem.followThread" })}
-            </MenuItem>
-          )}
-          {canShowThreadFollowAction && hasThreadConversation && (
-            <ContextMenuDivider />
-          )}
-          {!parentMessageId && supportsMessageTasks && (
-            !isExternal ? (linkedTask ? (
-              <>
-                <MenuItem
-                  icon={linkedTask.status === "done" ? <RotateCcw size={14} /> : <CheckCircle size={14} />}
-                  onClick={handleToggleTaskDone}
-                >
-                  {linkedTask.status === "done" ? formatMessage({ id: "message.messageItem.reopenTask" }) : formatMessage({ id: "message.messageItem.markAsDone" })}
-                </MenuItem>
-              </>
-            ) : (
-              <MenuItem
-                icon={<ClipboardCheck size={14} />}
-                onClick={handleConvertToTask}
-              >
-                {formatMessage({ id: "message.messageItem.convertToTask" })}
-              </MenuItem>
-            )) : null
-          )}
-          </>
-        </ContextMenuPopup>
-      </>,
-      document.body
+          <ContextMenuItem onClick={handleSaveFromMenu}>
+            {isSaved ? <BookmarkMinus /> : <Bookmark />}
+            <ContextMenuItemLabel>{isSaved ? formatMessage({ id: "message.messageItem.removeFromSaved" }) : formatMessage({ id: "message.messageItem.saveMessage" })}</ContextMenuItemLabel>
+          </ContextMenuItem>
+          {showManualTranslationAction ? (
+            <ContextMenuItem onClick={handleManualTranslate} disabled={manualTranslationPending} data-testid={`message-translate-menu-item-${message.id}`}>
+              <Languages />
+              <ContextMenuItemLabel>
+              {formatMessage({
+                id: manualTranslationPending
+                  ? "message.messageItem.translating"
+                  : "message.messageItem.translate",
+              })}
+              </ContextMenuItemLabel>
+            </ContextMenuItem>
+          ) : null}
+          {/* View Context: its own last group, agent messages only, shown once the Server says the person may open it.
+              Never in a joint channel: its messages live in the joint's storage channel (the
+              joint-storage namespace, never a Server), so the route answers a bare 404 for every one. */}
+          {isAgent && !onJointSurface ? <ViewContextMenuGroup agentId={message.senderId} onOpen={handleViewContextFromMenu} /> : null}
+        </ContextMenuContent>
+        </ContextMenu>
+      </>
     )}
-    {senderCtxMenu && createPortal(
+    {selectTextSheet !== "closed" && (
+      <MessageSelectTextDrawer
+        open={selectTextSheet === "open"}
+        onClose={handleCloseSelectText}
+        onClosed={handleSelectTextClosed}
+        senderName={senderDisplayName}
+        time={time}
+        markdown={messageCardFallbackText(message.content)}
+        quoteChannelId={quoteComposerChannelId}
+        messageId={message.id}
+        senderType={quoteAuthorType}
+        createdAt={message.createdAt}
+      />
+    )}
+    {emojiPickerAt && (
+      <>
+        <DismissBackdrop onDismiss={closeEmojiPicker} />
+        <Popover open modal={false} onOpenChange={cancelUnmanagedPopoverDismiss}>
+          <PopoverContent
+            ref={setEmojiPickerNode}
+            anchor={emojiPickerAt.anchor}
+            side="right"
+            align="start"
+            sideOffset={0}
+            collisionAvoidance={POINT_MENU_COLLISION_AVOIDANCE}
+            collisionPadding={8}
+            initialFocus={false}
+            finalFocus={false}
+            className="min-w-0 p-0 [[data-anchor-hidden]_&]:invisible [[data-anchor-hidden]_&]:pointer-events-none"
+            role="dialog"
+            aria-label={formatMessage({ id: "message.messageItem.addReaction" })}
+            data-message-affordance="reaction-emoji-picker"
+            onClick={stopClickPropagation}
+          >
+            <EmojiPickerPanel onEmojiClick={handleEmojiPickerChoose} focusSearch={emojiPickerAt.focusSearch} />
+          </PopoverContent>
+        </Popover>
+      </>
+    )}
+    {senderCtxMenu && (
       <>
         <DismissBackdrop onDismiss={closeSenderCtxMenu} trapContextMenu />
-        <ContextMenuPopup
-          className="fixed z-[60] select-none"
-          role="menu"
+        <ContextMenu open onOpenChange={cancelUnmanagedPopoverDismiss}>
+        <ContextMenuContent
+          ref={setSenderCtxMenuNode}
+          anchor={senderCtxMenu.anchor}
+          className={`min-w-60 max-w-(--available-width) ${ANCHORED_MENU_CLASS}`}
           aria-label={formatMessage({ id: "message.messageItem.senderContextMenu" })}
-          style={senderCtxMenuPopupStyle}
         >
-          <MenuItem
-            icon={<Copy size={14} />}
-            onClick={handleCopySenderDisplayName}
-          >
-            {formatMessage({ id: "message.messageItem.copyName" })}
-          </MenuItem>
+          <ContextMenuItem onClick={handleCopySenderDisplayName}>
+            <Copy />
+            <ContextMenuItemLabel>{formatMessage({ id: "message.messageItem.copyName" })}</ContextMenuItemLabel>
+          </ContextMenuItem>
           {senderHandleText ? (
-            <MenuItem
-              icon={<Copy size={14} />}
-              onClick={handleCopySenderHandle}
-            >
-              {formatMessage({ id: "message.messageItem.copyHandle" })}
-            </MenuItem>
+            <ContextMenuItem onClick={handleCopySenderHandle}>
+              <Copy />
+              <ContextMenuItemLabel>{formatMessage({ id: "message.messageItem.copyHandle" })}</ContextMenuItemLabel>
+            </ContextMenuItem>
           ) : null}
-        </ContextMenuPopup>
-      </>,
-      document.body
+        </ContextMenuContent>
+        </ContextMenu>
+      </>
     )}
     </>
   );
 });
 
 export default ConnectedMessageItem;
+

@@ -31,7 +31,7 @@ import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import * as taskService from "../services/taskService";
 
-const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
 async function seedUser(label: string) {
   const [user] = await getDb().insert(users).values({
@@ -203,7 +203,10 @@ test("self-assign then start: the status route still moves todo -> in_progress",
   assert.ok(after.claimedAt instanceof Date, "starting the work does stamp claimedAt");
 });
 
-test("the current assignee can return active work to reserved todo, but another member cannot", async ({ app }) => {
+// stdrc 2026-10-31 (#wg-task-v2 msg=ad820421): any status from any status, so
+// another member may return active work to todo too. The assignment survives
+// the move and the stale start epoch does not.
+test("moving active work back to todo keeps the assignment, whoever moves it", async ({ app }) => {
   const { member, server, channel, task } = await setup("assignee-undo-start");
   const peer = await seedUser("assignee-undo-start-peer");
   await getDb().insert(serverMembers).values({ serverId: server.id, userId: peer.id, role: "member" });
@@ -226,23 +229,20 @@ test("the current assignee can return active work to reserved todo, but another 
     headers: headers(peerToken, server.id),
     body: JSON.stringify({ status: "todo" }),
   });
-  assert.equal(otherMemberDemotion.status, 409, await otherMemberDemotion.clone().text());
-  const unchanged = await readTask(task.id);
-  assert.equal(unchanged.status, "in_progress");
-  assert.equal(unchanged.claimedById, member.id);
-  assert.ok(unchanged.claimedAt instanceof Date);
-
-  const selfDemotion = await fetch(`${app.baseUrl}/api/tasks/${task.id}/status`, {
-    method: "PATCH",
-    headers: headers(memberToken, server.id),
-    body: JSON.stringify({ status: "todo" }),
-  });
-  assert.equal(selfDemotion.status, 200, await selfDemotion.clone().text());
+  assert.equal(otherMemberDemotion.status, 200, await otherMemberDemotion.clone().text());
   const reserved = await readTask(task.id);
   assert.equal(reserved.status, "todo");
   assert.equal(reserved.claimedByType, "user");
-  assert.equal(reserved.claimedById, member.id, "undoing start keeps the task reserved");
+  assert.equal(reserved.claimedById, member.id, "moving it back keeps the task reserved");
   assert.equal(reserved.claimedAt, null, "todo carries no stale work-start epoch");
+
+  const restart = await fetch(`${app.baseUrl}/api/tasks/${task.id}/status`, {
+    method: "PATCH",
+    headers: headers(memberToken, server.id),
+    body: JSON.stringify({ status: "in_progress" }),
+  });
+  assert.equal(restart.status, 200, await restart.clone().text());
+  assert.ok((await readTask(task.id)).claimedAt instanceof Date, "starting it again stamps a new start");
 });
 
 test("a member can withdraw an assignment made to someone else", async ({ app }) => {
@@ -292,6 +292,24 @@ test("assigning to someone outside the channel is refused and writes nothing", a
   const after = await readTask(task.id);
   assert.equal(after.claimedById, null, "an invisible obligation must not be created");
   assert.equal(after.revision, before.revision, "a refused assign must not burn a revision");
+});
+
+test("a user of another server answers exactly like a user id that doesn't exist; a server member outside the channel stays 'not a member'", async ({ app }) => {
+  const { member, outsider, server, task } = await setup("assign-foreign");
+  const elsewhere = await seedUser("assign-foreign-elsewhere");
+  await createServer("Assign elsewhere", `assign-elsewhere-${randomUUID()}`, elsewhere.id);
+  const token = await login(app.baseUrl, member.email);
+  const before = await readTask(task.id);
+  const answer = async (id: string) => {
+    const res = await setAssignee(app.baseUrl, token, server.id, task.id, { assignee: { type: "user", id } });
+    return { status: res.status, body: await res.text() };
+  };
+
+  const missing = await answer(randomUUID());
+  assert.match(missing.body, /assignee not found/);
+  assert.deepEqual(await answer(elsewhere.id), missing, "another server's user reads like a missing id");
+  assert.match((await answer(outsider.id)).body, /not a member of this channel/);
+  assert.equal((await readTask(task.id)).revision, before.revision, "nothing was written");
 });
 
 test("a stale expectedRevision loses, changes nothing, and reports the current revision", async ({ app }) => {
@@ -584,7 +602,8 @@ test("in_review deadlock: a third party can unassign, and a different actor can 
 
   const afterRelease = await readTask(task.id);
   assert.equal(afterRelease.claimedById, null, "the reservation must actually be gone");
-  assert.equal(afterRelease.status, "in_review", "releasing must NOT roll the work backwards");
+  // in_review is retired for task v2 tasks: the write above stored in_progress.
+  assert.equal(afterRelease.status, "in_progress", "releasing must NOT roll the work backwards");
 
   // ⭐ And the point of the whole exercise: a different actor can now take it.
   const claimed = await fetch(`${app.baseUrl}/api/tasks/${task.id}/claim`, {

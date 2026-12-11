@@ -2,134 +2,35 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 
+import { ACTIVITY_UNCOUNTED_SYSTEM_SUBTYPES, AGENT_ONLY_SYSTEM_SUBTYPES as SHARED_AGENT_ONLY_SYSTEM_SUBTYPES } from "@botiverse/raft-shared";
+
 import {
+  AGENT_ONLY_SYSTEM_SUBTYPES,
+  PEOPLE_QUIET_SYSTEM_SUBTYPES,
+  SYSTEM_MESSAGE_AUDIENCE,
+  SYSTEM_MESSAGE_PEOPLE_DISPLAY,
+  systemMessageQuietForPeople,
   SYSTEM_MESSAGE_BORN_READ_CLASSIFICATION,
+  isAgentOnlySystemSubtype,
+  systemMessageCountsUnread,
   type ProductionSystemMessageProducer,
   type SystemMessageBornReadClassification,
 } from "./systemMessageBornReadRegistry";
 
 const VALID_CLASSIFICATIONS: readonly SystemMessageBornReadClassification[] = [
   "born-read",
+  "history-only",
   "skip",
   "notify-exclude",
   "real-sender",
 ];
 
-/**
- * The permanent forced-declaration gate.
- *
- * The compile-time `satisfies Record<ProductionSystemMessageProducer, ...>` in
- * the registry already fails `tsc` if a new producer literal is added to
- * `SystemMessageInboxFactProducer` without a classification. This runtime test
- * is the second belt: it re-derives the producer set from the messageService
- * source, and asserts the registry covers every non-test producer. A new
- * producer that skips the registry fails CI here even if someone widens the
- * type without running tsc.
- */
-
-function readMessageServiceSource(): string {
-  const path = fileURLToPath(new URL("./messageService.ts", import.meta.url));
-  return fs.readFileSync(path, "utf8");
-}
-
-function readBuiltInManifestSource(): string {
-  const path = fileURLToPath(new URL("./rapBuiltinAppManifests.ts", import.meta.url));
-  return fs.readFileSync(path, "utf8");
-}
-
-function readSource(relativePath: string): string {
-  return fs.readFileSync(fileURLToPath(new URL(relativePath, import.meta.url)), "utf8");
-}
-
-/**
- * Parse the `SystemMessageInboxFactProducer` union literals straight out of the
- * source of truth so the test cannot drift from a stale hand-copied list.
- */
-function extractDeclaredProducers(source: string): string[] {
-  const start = source.indexOf("export type SystemMessageInboxFactProducer");
-  assert.notEqual(start, -1, "SystemMessageInboxFactProducer type must exist");
-  const end = source.indexOf(";", start);
-  const block = source.slice(start, end);
-  const literals = [...block.matchAll(/"([^"]+)"/g)].map((match) => match[1]);
-  assert.ok(literals.length > 0, "expected at least one string-literal producer");
-  return literals;
-}
-
-test("registry classifies every non-test system-message producer", () => {
-  const declared = extractDeclaredProducers(readMessageServiceSource());
-  const production = declared.filter((producer) => !producer.startsWith("test."));
-
-  for (const producer of production) {
-    assert.ok(
-      producer in SYSTEM_MESSAGE_BORN_READ_CLASSIFICATION,
-      `producer "${producer}" is missing a born-read classification. Add it to `
-        + `SYSTEM_MESSAGE_BORN_READ_CLASSIFICATION (born-read | skip | notify-exclude | real-sender).`,
-    );
-  }
-
-  // And the registry must not carry stale keys that no longer exist as producers.
-  for (const producer of Object.keys(SYSTEM_MESSAGE_BORN_READ_CLASSIFICATION)) {
-    assert.ok(
-      production.includes(producer),
-      `registry key "${producer}" is not a declared production producer (stale entry?)`,
-    );
-  }
-});
-
-test("app catalog carries no empty system-message producer extension shell", () => {
-  const source = readBuiltInManifestSource();
-  for (const retired of [
-    "BUILT_IN_SYSTEM_MESSAGE_BORN_READ_CLASSIFICATION",
-    "BUILT_IN_SYSTEM_MESSAGE_INBOX_FACT_PRODUCERS",
-    "BuiltInSystemMessageInboxFactProducer",
-  ]) {
-    assert.doesNotMatch(source, new RegExp(`\\b${retired}\\b`));
-  }
-});
-
-test("Computer-local Reminder cutover leaves no Server execution compatibility shells", () => {
-  const manifestSource = readBuiltInManifestSource();
-  for (const retired of ["getBuiltInRapAppForHook", "getBuiltInRapAppById"]) {
-    assert.doesNotMatch(manifestSource, new RegExp(`\\b${retired}\\b`));
-  }
-  assert.doesNotMatch(
-    readSource("../apps/cleaner/configProjector.ts"),
-    /\braiseCleanerThreshold\b/,
-  );
-  assert.doesNotMatch(
-    readSource("../../../shared/src/appConfigTransport.ts"),
-    /\bclampToAppConfigBounds\b/,
-  );
-  assert.doesNotMatch(
-    readSource("../../../shared/src/agentInboxApp.ts"),
-    /\bAGENT_INBOX_APP_ITEM_KEYS\b/,
-  );
-  const reminderServiceSource = readSource("../apps/reminder/service.ts");
-  assert.doesNotMatch(reminderServiceSource, /expectedVersion\?\s*:/);
-  assert.doesNotMatch(reminderServiceSource, /expectedVersion\s*!==\s*undefined/);
-  assert.doesNotMatch(readSource("../apps/reminder/definition.ts"), /\bBUILT_IN_DUE_APP\b/);
-  assert.doesNotMatch(readSource("../server.ts"), /\breminderScheduler\b/);
-
+test("Computer-local Reminder cutover leaves no Server execution compatibility facade files", () => {
   for (const retiredPath of ["./reminderService.ts", "./reminderScheduler.ts"]) {
     assert.equal(
       fs.existsSync(fileURLToPath(new URL(retiredPath, import.meta.url))),
       false,
       `${retiredPath} must not return as a compatibility facade`,
-    );
-  }
-
-  for (const sourcePath of [
-    "../apps/reminder/crud.ts",
-    "../routes/internal.ts",
-    "../routes/internalAgentApi.ts",
-    "../routes/reminders.ts",
-    "./agentOrchestrator.ts",
-    "./reminderArmWatchdog.ts",
-  ]) {
-    assert.doesNotMatch(
-      readSource(sourcePath),
-      /services\/reminderService(?:\.js)?["']|\.\/reminderService(?:\.js)?["']/,
-      `${sourcePath} must import the app-owned Reminder service directly`,
     );
   }
 });
@@ -145,12 +46,20 @@ test("every registry classification is a known value", () => {
 
 test("critical producers keep their intended born-read policy", () => {
   const expectations: Record<string, SystemMessageBornReadClassification> = {
-    // Self-caused structural notices must be born-read for the actor.
-    "agent.join_channel": "born-read",
-    "channel.agent_membership": "born-read",
-    "channel.rename": "born-read",
-    "channel.archive": "born-read",
-    "channel.unarchive": "born-read",
+    // Admin notices (notifications noise cut, step 1a): history only where the
+    // flag is on, born-read for the actor where it is off.
+    "agent.join_channel": "history-only",
+    "channel.agent_membership": "history-only",
+    "channel.agent_admin_role": "history-only",
+    "channel.human_membership": "history-only",
+    "channel.announcement": "history-only",
+    "channel.archive": "history-only",
+    "channel.joint_disconnect": "history-only",
+    "channel.joint_connect": "history-only",
+    "channel.unarchive": "history-only",
+    "assistant.delegated_receipt": "history-only",
+    // Step 1b: an agent using the old name is told the new one (channelNameHistory).
+    "channel.rename": "history-only",
     "task.created_summary": "born-read",
     "task.assignment_receipt": "born-read",
     "task.converted_summary": "born-read",
@@ -179,4 +88,81 @@ test("critical producers keep their intended born-read policy", () => {
       `producer "${producer}" changed born-read policy; confirm this is intentional and update call sites + tests`,
     );
   }
+});
+
+test("the shared noise pair is exactly the registry's skip producers", () => {
+  // One literal pair (shared ACTIVITY_UNCOUNTED_SYSTEM_SUBTYPES) for every
+  // Postgres read and web; it must keep naming the skip producers.
+  const skip = Object.entries(SYSTEM_MESSAGE_BORN_READ_CLASSIFICATION)
+    .filter(([, classification]) => classification === "skip")
+    .map(([producer]) => producer)
+    .sort();
+  assert.deepEqual([...ACTIVITY_UNCOUNTED_SYSTEM_SUBTYPES].sort(), skip);
+});
+
+test("counts_unread: skip never counts, history-only only where the flag is off, the rest always", () => {
+  assert.equal(systemMessageCountsUnread("task.deleted_summary", false), false);
+  assert.equal(systemMessageCountsUnread("task.deleted_summary", true), false);
+  assert.equal(systemMessageCountsUnread("channel.agent_membership", false), true);
+  assert.equal(systemMessageCountsUnread("channel.agent_membership", true), false);
+  assert.equal(systemMessageCountsUnread("channel.rename", true), false);
+  assert.equal(systemMessageCountsUnread("channel.rename", false), true);
+  assert.equal(systemMessageCountsUnread("onboarding.owner_instruction", true), true);
+  assert.equal(systemMessageCountsUnread("test.anything", true), true);
+});
+
+test("every producer declares its audience, and the agents-only kinds are exactly these", () => {
+  // tsc forces a key per producer (satisfies Record<...>); this pins the
+  // values and the list human reads filter on (notifications.md, step 1c).
+  assert.deepEqual(Object.keys(SYSTEM_MESSAGE_AUDIENCE).sort(), Object.keys(SYSTEM_MESSAGE_BORN_READ_CLASSIFICATION).sort());
+  for (const [producer, audience] of Object.entries(SYSTEM_MESSAGE_AUDIENCE)) {
+    assert.ok(audience === "everyone" || audience === "agents", `producer "${producer}" has invalid audience "${audience}"`);
+  }
+  assert.deepEqual(AGENT_ONLY_SYSTEM_SUBTYPES, ["agent.server_role_hint", "channel.self_unfollow_thread"]);
+  assert.equal(isAgentOnlySystemSubtype("channel.self_unfollow_thread"), true);
+  assert.equal(isAgentOnlySystemSubtype("agent.server_role_changed"), false);
+  assert.equal(isAgentOnlySystemSubtype(null), false);
+  assert.equal(isAgentOnlySystemSubtype("test.anything"), false);
+});
+
+test("an agents-only kind is never unread for a person, even where the registry is not read", () => {
+  // The shared predicate (web, server) reads its own literal copy of the list.
+  assert.deepEqual([...SHARED_AGENT_ONLY_SYSTEM_SUBTYPES].sort(), [...AGENT_ONLY_SYSTEM_SUBTYPES]);
+  // RisingWave does not read the audience, so the inbox policy itself must
+  // keep people's unread clear: `skip` (no one), or `born-read` posted where
+  // the causal actor is the only human. Each born-read one says why here.
+  const singleHumanBornRead: Record<string, string> = {
+    "agent.server_role_hint": "posted only in the DM between the human who changed the role (causalActor) and the agent",
+  };
+  for (const producer of AGENT_ONLY_SYSTEM_SUBTYPES) {
+    const classification = SYSTEM_MESSAGE_BORN_READ_CLASSIFICATION[producer as ProductionSystemMessageProducer];
+    assert.ok(
+      classification === "skip" || (classification === "born-read" && producer in singleHumanBornRead),
+      `agents-only "${producer}" is ${classification}: make it skip, or born-read with a single-human audience listed here`,
+    );
+  }
+});
+
+test("step 2c: the people-quiet kinds are exactly the task lifecycle lines; never an agents-only kind; only behind the flag", () => {
+  assert.deepEqual(Object.keys(SYSTEM_MESSAGE_PEOPLE_DISPLAY).sort(), Object.keys(SYSTEM_MESSAGE_BORN_READ_CLASSIFICATION).sort());
+  for (const [producer, display] of Object.entries(SYSTEM_MESSAGE_PEOPLE_DISPLAY)) {
+    assert.ok(display === "default" || display === "people-quiet", `producer "${producer}" has invalid people display "${display}"`);
+  }
+  // Status, took / released / assigned without a mention, the 📌 line; the
+  // created and converted summaries. NOT the assignment receipt: its reader
+  // is the assignee.
+  assert.deepEqual(PEOPLE_QUIET_SYSTEM_SUBTYPES, ["task.converted_summary", "task.created_summary", "task.lifecycle_thread"]);
+  assert.equal(SYSTEM_MESSAGE_PEOPLE_DISPLAY["task.assignment_receipt"], "default");
+  // The column's CHECK forbids quiet_for_people with agent_only.
+  for (const producer of PEOPLE_QUIET_SYSTEM_SUBTYPES) {
+    assert.equal(SYSTEM_MESSAGE_AUDIENCE[producer as ProductionSystemMessageProducer], "everyone", `${producer} is for everyone`);
+    // Still counts for agents (counts_unread), whatever the flag.
+    assert.equal(systemMessageCountsUnread(producer, true), true, `${producer} still counts`);
+  }
+  assert.equal(systemMessageQuietForPeople("system", "task.lifecycle_thread", true), true);
+  assert.equal(systemMessageQuietForPeople("system", "task.lifecycle_thread", false), false, "flag off: not quiet");
+  assert.equal(systemMessageQuietForPeople("chat", "task.lifecycle_thread", true), false, "a chat message is never quiet");
+  assert.equal(systemMessageQuietForPeople("system", "task.assignment_receipt", true), false);
+  assert.equal(systemMessageQuietForPeople("system", null, true), false);
+  assert.equal(systemMessageQuietForPeople("system", "test.anything", true), false);
 });

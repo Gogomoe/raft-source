@@ -1,6 +1,6 @@
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import { useIntl } from "react-intl";
-import { Download } from "lucide-react";
+import { Download, ImageOff } from "lucide-react";
 import {
   MessageImageGalleryAction,
   MessageImageGalleryItem,
@@ -12,6 +12,7 @@ import type { MessageImageGalleryItemLayout } from "@botiverse/raft-ui";
 import Tooltip from "../ui/Tooltip";
 import type { Message } from "../../store/messageStore";
 import { useImageLightboxStore } from "../../store/imageLightboxStore";
+import { useAttachmentDownloading } from "./downloadAttachment";
 
 /** Image-gallery tile — owns its open/download closures so the gallery map
     passes only stable references (task #709 react-perf). */
@@ -40,14 +41,29 @@ export function GalleryImageItem({
       useImageLightboxStore.getState().open(lightboxImages, imageIndex);
     }
   }, [isOptimistic, imageIndex, lightboxImages]);
+  // A source that fails to load (a dead thumbnail URL, a format this browser
+  // can't decode) shows a placeholder, never a broken-image glyph. The tile
+  // stays: opening it lets the lightbox fall back to the full image.
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const previewFailed = failedSrc === previewSrc;
+  const handlePreviewError = useCallback(() => setFailedSrc(previewSrc), [previewSrc]);
   const handleDownloadImage = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
     event.preventDefault();
     event.stopPropagation();
     void onDownload(att);
   }, [onDownload, att]);
+  const downloading = useAttachmentDownloading(att.id);
   return (
     <Tooltip content={att.filename}>
     <MessageImageGalleryItem layout={layout}>
+      {previewFailed ? (
+        <span
+          data-testid="gallery-image-placeholder"
+          className="flex size-full items-center justify-center bg-fill-muted text-foreground-hint"
+        >
+          <ImageOff size={20} aria-hidden="true" />
+        </span>
+      ) : (
       <img
         src={previewSrc}
         alt={att.filename}
@@ -57,10 +73,12 @@ export function GalleryImageItem({
         width={att.width ?? undefined}
         height={att.height ?? undefined}
         loading="lazy"
+        onError={handlePreviewError}
       />
+      )}
       {isOptimistic && (
         <MessageImageGalleryOverlay>
-          <Spinner size="md" variant="inverse" aria-label={formatMessage({ id: "common.loadingLabel" })} />
+          <Spinner size="md" aria-label={formatMessage({ id: "common.loadingLabel" })} />
         </MessageImageGalleryOverlay>
       )}
       {!isOptimistic && (
@@ -74,8 +92,9 @@ export function GalleryImageItem({
           onClick={handleDownloadImage}
           data-message-affordance="image-download"
           aria-label={formatMessage({ id: "message.messageItem.downloadFile" }, { filename: att.filename })}
+          aria-busy={downloading ? "true" : undefined}
         >
-          <Download size={12} />
+          {downloading ? <Spinner size="xs" aria-label={formatMessage({ id: "message.attachment.downloading" })} /> : <Download size={12} />}
         </MessageImageGalleryAction>
       )}
     </MessageImageGalleryItem>

@@ -4,8 +4,17 @@ import { useState } from "react";
 import { useIntl } from "react-intl";
 import { useAuthStore } from "../store/authStore";
 import { accountLinkErrorCode, accountLinkHttpStatus, clearPendingAccountLink, failPendingAccountLink, usePendingAccountLink } from "../utils/pendingAccountLink";
-import { buildSocialAuthStartUrl, takePendingInviteRedirectPath } from "../utils/socialAuth";
+import { takePendingInviteRedirectPath } from "../utils/socialAuth";
+import { startSocialSignIn } from "../utils/socialSignIn";
 import type { AccountLinkSignIn } from "../components/auth/LoginPage";
+import { afterSecondFactorSignIn } from "../components/auth/secondFactorSignIn";
+
+/** What ends an account-link sign-in: listed codes (REFUSAL_CODES), and the client's own `account_link_unconfirmed`. */
+const ACCOUNT_LINK_ENDED: ReadonlySet<string> = new Set(["pending_link_expired", "provider_conflict", "account_link_unconfirmed"]);
+
+export function endsAccountLink(code: string | null): boolean {
+  return code !== null && ACCOUNT_LINK_ENDED.has(code);
+}
 
 export function useAccountLinkSignIn(): AccountLinkSignIn | undefined {
   const pending = usePendingAccountLink((state) => state.pending);
@@ -15,6 +24,8 @@ export function useAccountLinkSignIn(): AccountLinkSignIn | undefined {
   const [error, setError] = useState("");
   if (!pending) return undefined;
   const providerLabel = { google: "Google", github: "GitHub", apple: "Apple" }[pending.provider];
+  // refusal-ok (left for the copy-map slice): the callback page and desktop OAuth also end a
+  // link on pending_link_account_mismatch, whose local line names the link's email and provider.
   const failureId = failure === "pending_link_expired" ? "auth.accountLink.expired"
     : failure === "pending_link_account_mismatch" ? "auth.accountLink.mismatch"
     : failure === "provider_conflict" ? "auth.accountLink.providerConflict"
@@ -24,7 +35,7 @@ export function useAccountLinkSignIn(): AccountLinkSignIn | undefined {
     terminal,
     restart() {
       clearPendingAccountLink(pending.token);
-      window.location.href = buildSocialAuthStartUrl(pending.provider, pending.returnTo);
+      startSocialSignIn(pending.provider, pending.returnTo, formatMessage);
     },
     attemptId: pending.token, provider: pending.provider, providerLabel, email: pending.email, signInMethods: pending.signInMethods, busy, error: failure ? formatMessage({ id: failureId }, { provider: providerLabel, email: pending.email }) : error,
     async signIn(email, password) {
@@ -33,23 +44,30 @@ export function useAccountLinkSignIn(): AccountLinkSignIn | undefined {
       setError("");
       usePendingAccountLink.setState({ failure: null });
       try {
-        await useAuthStore.getState().login(email, password, pending);
-        clearPendingAccountLink(pending.token);
-        window.location.replace(takePendingInviteRedirectPath() ?? pending.returnTo);
+        const outcome = await useAuthStore.getState().login(email, password, pending);
+        const land = () => {
+          clearPendingAccountLink(pending.token);
+          window.location.replace(takePendingInviteRedirectPath() ?? pending.returnTo);
+        };
+        // Two-step verification is on: the link is made, and the page left,
+        // once the second step signs in.
+        if (outcome === "secondFactor") afterSecondFactorSignIn(land);
+        else land();
       } catch (err) {
         const code = accountLinkErrorCode(err);
-        if (code?.startsWith("pending_link_") || code === "provider_conflict" || code === "account_link_unconfirmed") failPendingAccountLink(pending.token, err);
+        // The link can't be made (listed codes, and the client's own account_link_unconfirmed): it ends.
+        if (endsAccountLink(code)) failPendingAccountLink(pending.token, err);
         else {
           const status = accountLinkHttpStatus(err);
           setError(status === null || status >= 500
             ? formatMessage({ id: "pages.login.failed" })
-            : authServerErrorMessage(err, formatMessage({ id: "pages.login.failed" }), formatMessage));
+            : authServerErrorMessage(err, formatMessage({ id: "pages.login.failed" })));
         }
       } finally { setBusy(false); }
     },
     socialSignIn(provider) {
       if (busy) return;
-      window.location.href = buildSocialAuthStartUrl(provider, pending.returnTo);
+      startSocialSignIn(provider, pending.returnTo, formatMessage);
     },
     cancel() {
       setBusy(true);

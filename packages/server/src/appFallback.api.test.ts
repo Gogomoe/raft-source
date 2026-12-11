@@ -1,8 +1,15 @@
 import { createApiTest } from "./test/integration/apiTest";
+import { AI_TRAINING_CRAWLERS, refusalSentenceProblem, showableRefusalSentence } from "@botiverse/raft-shared";
 import assert from "node:assert/strict";
+import { UNKNOWN_ROUTE_SENTENCE } from "./lib/unknownRoute";
 
 
-const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
+
+test("the catch-all's sentence is one clients show as sent", () => {
+  assert.equal(refusalSentenceProblem(UNKNOWN_ROUTE_SENTENCE), null);
+  assert.equal(showableRefusalSentence(UNKNOWN_ROUTE_SENTENCE), UNKNOWN_ROUTE_SENTENCE);
+});
 
 test("unmatched app routes return a noindex JSON 404", async ({ app }) => {
   const root = await fetch(`${app.baseUrl}/`);
@@ -10,8 +17,8 @@ test("unmatched app routes return a noindex JSON 404", async ({ app }) => {
   assert.match(root.headers.get("content-type") ?? "", /application\/json/);
   assert.equal(root.headers.get("x-robots-tag"), "noindex, nofollow");
   assert.deepEqual(await root.json(), {
-    error: "Not found",
-    code: "not_found",
+    error: UNKNOWN_ROUTE_SENTENCE,
+    code: "unsupported_capability",
     path: "/",
   });
 
@@ -20,8 +27,8 @@ test("unmatched app routes return a noindex JSON 404", async ({ app }) => {
   assert.match(missing.headers.get("content-type") ?? "", /application\/json/);
   assert.equal(missing.headers.get("x-robots-tag"), "noindex, nofollow");
   assert.deepEqual(await missing.json(), {
-    error: "Not found",
-    code: "not_found",
+    error: UNKNOWN_ROUTE_SENTENCE,
+    code: "unsupported_capability",
     path: "/not-a-real-path",
   });
 
@@ -30,8 +37,8 @@ test("unmatched app routes return a noindex JSON 404", async ({ app }) => {
   assert.match(missingApi.headers.get("content-type") ?? "", /application\/json/);
   assert.equal(missingApi.headers.get("x-robots-tag"), "noindex, nofollow");
   assert.deepEqual(await missingApi.json(), {
-    error: "Not found",
-    code: "not_found",
+    error: UNKNOWN_ROUTE_SENTENCE,
+    code: "unsupported_capability",
     path: "/api/not-a-real-path",
   });
 });
@@ -54,22 +61,20 @@ test("ordinary app never mounts Playwright scenario lifecycle routes", async ({ 
     ["POST", "/__playwright/scenarios"],
     ["DELETE", "/__playwright/scenarios/not-owned"],
     ["POST", "/__playwright/scenarios/not-owned/thread-window"],
+    ["POST", "/__playwright/scenarios/not-owned/channel-history"],
   ]) {
     const response = await fetch(`${app.baseUrl}${path}`, { method });
     assert.equal(response.status, 404);
-    assert.equal((await response.json() as { code: string }).code, "not_found");
+    assert.equal((await response.json() as { code: string }).code, "unsupported_capability");
   }
 });
 
-test("API robots.txt explicitly rejects crawlers", async ({ app }) => {
+test("API robots.txt turns every AI training crawler away, and other crawlers from all but public Artifacts' routes", async ({ app }) => {
   const robots = await fetch(`${app.baseUrl}/robots.txt`);
   assert.equal(robots.status, 200);
   assert.match(robots.headers.get("content-type") ?? "", /text\/plain/);
   assert.equal(robots.headers.get("x-robots-tag"), "noindex, nofollow");
-  assert.equal(await robots.text(), [
-    "# Raft API host: authenticated API surface with no indexable public pages.",
-    "User-agent: *",
-    "Disallow: /",
-    "",
-  ].join("\n"));
+  const rules = (await robots.text()).split("\n").filter((line) => line && !line.startsWith("#"));
+  const training = AI_TRAINING_CRAWLERS.flatMap((agent) => [`User-agent: ${agent}`, "Disallow: /"]);
+  assert.deepEqual(rules, [...training, "User-agent: *", "Allow: /api/public/artifacts/", "Disallow: /"]);
 });

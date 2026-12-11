@@ -132,9 +132,11 @@ test("reconnect resume delivers disconnect-period messages once and preserves vi
     handlers.roomsJoined(undefined);
     await flushAsyncWork();
 
-    assert.deepEqual(socket.emitted, [
-      { event: "sync:resume", args: [{ lastSeq: 1 }] },
-    ]);
+    // Connect asks for a starting horizon (unanswered here, like an older
+    // server), so the resume goes out without one, exactly as before.
+    assert.deepEqual(socket.emitted.map((entry) => entry.event), ["sync:horizon", "sync:resume"]);
+    // The telemetry cause: the realm's first resume since its sync start.
+    assert.deepEqual(socket.emitted[1]?.args, [{ lastSeq: 1, cause: "load" }]);
     assert.deepEqual(harness.messages(CHANNEL_ID).map((item) => item.id), ["m-1", "m-2", "m-3"]);
 
     handlers.resumeResponse({
@@ -171,7 +173,7 @@ test("resume overflow falls back to full hydrate and converges to the same termi
     });
     await flushAsyncWork();
 
-    assert.deepEqual(harness.getCalls(), ["/messages/channel/channel-1?limit=50"]);
+    assert.deepEqual(harness.getCalls(), ["/messages/channel/channel-1?limit=50&threadPreviewChars=200"]);
     assert.deepEqual(harness.messages(CHANNEL_ID).map((item) => item.id), ["m-1", "m-2", "m-3", "m-4"]);
     assert.equal(harness.messages(CHANNEL_ID).filter((item) => item.id === "m-4").length, 1);
     assert.equal(useMessageStore.getState().lastSeq, 4);

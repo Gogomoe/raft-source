@@ -5,7 +5,7 @@ import { AppThemeProvider } from "./theme/AppThemeProvider";
 import { LocaleProvider } from "./i18n/LocaleProvider";
 import { IntlProviderWrapper } from "./i18n/IntlProviderWrapper";
 import LocalizedToastProvider from "./components/LocalizedToastProvider";
-import { ForwardToastProvider } from "./components/message/ForwardToastProvider";
+import { DesktopDownloadToasts } from "./components/DesktopDownloadToasts";
 
 /**
  * The application's root provider composition — the ONE place that defines
@@ -19,7 +19,7 @@ import { ForwardToastProvider } from "./components/message/ForwardToastProvider"
  * here means a new required context reaches every host on its next build.
  *
  * Contract for adding a provider: add it here, and add a probe for the hook it
- * backs to tests/appProviders.behavior.test.tsx so hosts are proven complete.
+ * backs to tests/appProviders.behavior.test.tsx (removed in the 2026-11 web DOM test prune) so hosts are proven complete.
  *
  * Hosts customise only through the props below — never by wrapping a subset:
  * - `router`: the react-router router (web + desktop: BrowserRouter; tests:
@@ -44,9 +44,9 @@ export function AppProviders({ children, router: Router = BrowserRouter, insideR
           <LocaleProvider>
             <IntlProviderWrapper>
               <LocalizedToastProvider>
-                <ForwardToastProvider>
-                  {children}
-                </ForwardToastProvider>
+                {/* Raft Desktop's in-app downloads say here when one ends (nothing in a browser). */}
+                <DesktopDownloadToasts />
+                {children}
               </LocalizedToastProvider>
             </IntlProviderWrapper>
           </LocaleProvider>

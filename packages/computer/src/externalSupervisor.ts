@@ -12,9 +12,10 @@
 // container entrypoint, runit) opt in with RAFT_COMPUTER_EXTERNAL_SUPERVISOR=1
 // and get the exit-and-relaunch contract without any systemctl delegation.
 import { spawn } from "node:child_process";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { serviceRunDir } from "./paths";
+import { computerDir, serviceRunDir } from "./paths";
 
 /** Opt-in for supervisors other than systemd: "I relaunch you when you exit". */
 export const EXTERNAL_SUPERVISOR_ENV_VAR = "RAFT_COMPUTER_EXTERNAL_SUPERVISOR";
@@ -101,17 +102,31 @@ export type SystemctlRunner = (scope: SupervisorScope, args: string[]) => Promis
 
 const SYSTEMCTL_TIMEOUT_MS = 15_000;
 
+/** Run `program args` with a bound; never a shell. A kill on the bound says so in stderr. */
+function runBounded(program: string, args: string[]): Promise<SystemctlResult> {
+  return new Promise((resolve) => {
+    const child = spawn(program, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill("SIGKILL"); } catch { /* already gone */ }
+    }, SYSTEMCTL_TIMEOUT_MS);
+    child.stdout.on("data", (chunk) => { stdout += String(chunk); });
+    child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+    child.on("error", (error) => { clearTimeout(timer); resolve({ code: null, stdout, stderr: `${stderr}${error.message}` }); });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      // The note first: a receipt quotes stderr's first line, and a kill on
+      // the bound is the fact that matters.
+      resolve({ code, stdout, stderr: timedOut ? `${program} did not finish within ${SYSTEMCTL_TIMEOUT_MS / 1000} s\n${stderr}` : stderr });
+    });
+  });
+}
+
 /** Run `systemctl [--user] <args>` with a bound; never a shell. */
-export const runSystemctl: SystemctlRunner = (scope, args) => new Promise((resolve) => {
-  const child = spawn("systemctl", scope === "user" ? ["--user", ...args] : args, { stdio: ["ignore", "pipe", "pipe"] });
-  let stdout = "";
-  let stderr = "";
-  const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* already gone */ } }, SYSTEMCTL_TIMEOUT_MS);
-  child.stdout.on("data", (chunk) => { stdout += String(chunk); });
-  child.stderr.on("data", (chunk) => { stderr += String(chunk); });
-  child.on("error", (error) => { clearTimeout(timer); resolve({ code: null, stdout, stderr: `${stderr}${error.message}` }); });
-  child.on("close", (code) => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
-});
+export const runSystemctl: SystemctlRunner = (scope, args) => runBounded("systemctl", scope === "user" ? ["--user", ...args] : args);
 
 /** `systemctl show -P <property>`; null when systemctl is unreachable or the unit is unknown. */
 export async function showUnitProperty(
@@ -250,11 +265,179 @@ export async function inspectSupervisor(slockHome: string, deps: InspectDeps = {
 /** KillMode values under which a detached installer survives `systemctl stop`. */
 export const UPGRADE_SAFE_KILL_MODES: readonly string[] = ["process", "mixed"];
 
+/**
+ * Whether this process may open a transient scope with the unit's manager:
+ * what installer 0.3.21+ does to leave the unit before stopping it, whatever
+ * the unit's KillMode (raft-computer-installer rust/systemd.rs `escape`:
+ * `systemd-run [--user] --scope --quiet --collect -- <installer>`; refused,
+ * it writes a `held` receipt). A system unit run as a non-root user is
+ * refused by polkit ("Access denied as the requested operation requires
+ * interactive authentication"), a user unit without a reachable manager
+ * cannot connect: either way the upgrade would be downloaded and held.
+ * Probing with `true` costs one short process and tells before.
+ */
+export type SystemdScopeProbe = (scope: SupervisorScope) => Promise<SystemctlResult>;
+
+/**
+ * The installer's own `systemd-run` shape, with `true` for the work, plus
+ * `--no-ask-password`: never a polkit prompt (a desktop agent could otherwise
+ * show one), a refusal is answered at once. It leaves nothing behind: `true`
+ * exits at once, the scope ends with it and `--collect` drops the unit even
+ * when it failed. Used before a web upgrade's spawn and at runner start
+ * (upgradeScope.ts, `ready.upgradeScope`).
+ */
+export function systemdScopeProbeArgs(scope: SupervisorScope): string[] {
+  return [...(scope === "user" ? ["--user"] : []), "--scope", "--quiet", "--collect", "--no-ask-password", "--", "true"];
+}
+
+export const runSystemdScopeProbe: SystemdScopeProbe = (scope) => runBounded("systemd-run", systemdScopeProbeArgs(scope));
+
+/**
+ * The refusal when the installer could leave the unit only through a scope
+ * this process cannot open: the installer's own `held` words (rust/systemd.rs
+ * `confinement_reason`, which the server reads as `installation_held` and the
+ * web turns into the stop/install/start steps), plus systemd-run's first line.
+ */
+export function describeScopeUnavailable(unit: string, scope: SupervisorScope, detail: string): string {
+  const firstLine = detail.trim().split("\n")[0] ?? "";
+  const manager = scope === "user" ? "systemctl --user" : "systemctl";
+  return `The Computer service runs in systemd unit ${unit}, which would stop the upgrade together with the service, `
+    + `and the upgrade could not move out of it${firstLine ? ` (systemd-run: ${firstLine})` : ""}. `
+    + `Upgrade from the host: \`${manager} stop ${unit}\`, run the install command, then \`${manager} start ${unit}\`.`;
+}
+
 export function describeKillModeRequirement(unit: string, killMode: string | null): string {
   return `The Computer service runs under systemd unit ${unit} with KillMode=${killMode ?? "unknown"}. `
     + "A remote upgrade launches the installer inside that unit's control group, and systemd would kill it together with the "
     + "service when the installer stops the service. Set `KillMode=process` in the unit's [Service] section, run "
     + "`systemctl daemon-reload` (with `--user` for a user unit), restart the unit, then retry the upgrade.";
+}
+
+/**
+ * The executables of a unit's `ExecStart=`, from `systemctl show -P ExecStart`:
+ * one `{ path=/home/u/.local/bin/raft-computer ; argv[]=… ; … }` block per
+ * line, one line per command line (systemd has already expanded `%h` and
+ * stripped `-`/`@`). Only the `path=` field opening a block is read, so an
+ * argument that itself contains ` path=/x ;` is never taken for one. Empty
+ * when the text has none: the caller treats that as unreadable.
+ */
+export function parseExecStartPaths(text: string): string[] {
+  return text.split("\n").flatMap((line) => {
+    const match = /^\s*\{\s*path=([^;\s][^;]*?)\s*;/u.exec(line);
+    return match && match[1]!.startsWith("/") ? [match[1]!] : [];
+  });
+}
+
+/**
+ * Basenames of our own binary: the installed carrier and a K slot's artifact.
+ * Only an `ExecStart` that runs one of these from somewhere the installer
+ * does not manage is another copy of Raft Computer. Anything else (a wrapper
+ * such as `env`, a shell, `xvfb-run`, `flock`, `tini`) may run any binary,
+ * which is not known from `ExecStart`, so it is not refused.
+ */
+const OWN_BINARY_BASENAMES: ReadonlySet<string> = new Set(["raft-computer", "artifact.bin"]);
+
+/**
+ * The paths the installer manages, so an upgrade replaces what they run:
+ * `RAFT_COMPUTER_BINARY` when set (the installer installs exactly there), the
+ * install location (`RAFT_COMPUTER_INSTALL_DIR`, else `~/.local/bin`)
+ * `/raft-computer`, and anything in the K slots under this Computer home
+ * (`computer/k/`). Read from this service's own environment: the detached
+ * installer is launched with it (launchInstallerDetached), so it is what the
+ * installer honours, `EnvironmentFile=` included. The first binary is the
+ * one named in a refusal.
+ */
+export function managedServiceExecutables(slockHome: string, env: NodeJS.ProcessEnv = process.env, userHome: string = os.homedir()): { binaries: string[]; slotRoot: string } {
+  const installDir = env.RAFT_COMPUTER_INSTALL_DIR?.trim() || path.join(userHome, ".local", "bin");
+  const binary = env.RAFT_COMPUTER_BINARY?.trim();
+  const binaries = [...(binary ? [path.resolve(binary)] : []), path.resolve(installDir, "raft-computer")];
+  return { binaries: [...new Set(binaries)], slotRoot: path.join(path.resolve(computerDir(slockHome)), "k") };
+}
+
+export type UnitExecStartCheck =
+  | { kind: "managed"; executable: string }
+  | { kind: "unmanaged"; executable: string; managedPath: string }
+  | { kind: "unknown"; detail: string };
+
+/**
+ * Whether the unit this service runs under starts a binary the upgrade
+ * replaces. Raft never rewrites a user's own unit
+ * (docs/contracts/computer-os-manager-retirement.md), so one whose
+ * `ExecStart` names another copy of `raft-computer` brings that copy back
+ * after the upgrade (`Restart=always`): the new version starts, then systemd
+ * restarts the old one and the next `start` fails `SERVICE_VERSION_SKEW`.
+ * Symlinks are followed on both sides. Only an executable named like our
+ * binary (OWN_BINARY_BASENAMES) outside the managed paths is `unmanaged`;
+ * `unknown` when the unit cannot be read or parsed, or starts any other
+ * program: not refused. `detail` never quotes ExecStart's text or argv.
+ */
+export async function checkUnitExecStart(
+  runner: SystemctlRunner,
+  record: Pick<ExternalSupervisorRecord, "scope" | "unit">,
+  managed: { binaries: string[]; slotRoot: string },
+  resolveRealPath: (p: string) => Promise<string> = realpath,
+): Promise<UnitExecStartCheck> {
+  const execStart = await showUnitProperty(runner, record.scope, record.unit, "ExecStart");
+  if (execStart === null) return { kind: "unknown", detail: "systemctl show -P ExecStart failed" };
+  const executables = parseExecStartPaths(execStart);
+  if (executables.length === 0) return { kind: "unknown", detail: `ExecStart could not be parsed (${execStart.length} characters)` };
+  const real = async (p: string) => { try { return await resolveRealPath(p); } catch { return path.resolve(p); } };
+  const managedReal = new Set([...managed.binaries.map((p) => path.resolve(p)), ...await Promise.all(managed.binaries.map(real))]);
+  const slotRoots = [path.resolve(managed.slotRoot), await real(managed.slotRoot)];
+  const inSlots = (p: string) => slotRoots.some((root) => p === root || p.startsWith(`${root}${path.sep}`));
+  for (const executable of executables) {
+    const resolved = await real(executable);
+    const isManaged = managedReal.has(path.resolve(executable)) || managedReal.has(resolved) || inSlots(path.resolve(executable)) || inSlots(resolved);
+    if (isManaged) continue;
+    if (!OWN_BINARY_BASENAMES.has(path.basename(executable)) && !OWN_BINARY_BASENAMES.has(path.basename(resolved))) {
+      return { kind: "unknown", detail: `ExecStart starts ${path.basename(executable)}, not a Raft Computer binary` };
+    }
+    return { kind: "unmanaged", executable, managedPath: managed.binaries[0]! };
+  }
+  return { kind: "managed", executable: executables[0]! };
+}
+
+/** The refusal when the unit starts a binary the upgrade does not replace. */
+export function describeUnmanagedExecStart(unit: string, scope: SupervisorScope, executable: string, managedPath: string): string {
+  const manager = scope === "user" ? "systemctl --user" : "systemctl";
+  return `The Computer service runs under systemd unit ${unit}, whose ExecStart starts ${executable}. `
+    + `An upgrade installs the new version at ${managedPath} and does not change the unit, so systemd would bring the old version back after the upgrade. `
+    + `Change ExecStart in ${unit} to ${managedPath} (keep its arguments), run \`${manager} daemon-reload\` and \`${manager} restart ${unit}\`, then retry the upgrade.`;
+}
+
+export interface SupervisorOomPolicy {
+  record: ExternalSupervisorRecord;
+  /** `OOMPolicy` as systemd reports it (stop/continue/kill); null on a systemd too old to have it. */
+  oomPolicy: string | null;
+  /** Made by `systemd-run`: there is no unit file to edit. */
+  transient: boolean;
+}
+
+/**
+ * The OOM policy of the unit this Computer runs under. Raft never edits a
+ * user's own unit (#917), so an upgrade cannot fix an old `OOMPolicy=stop`:
+ * doctor reports it instead. Null when not under systemd or it can't be read.
+ */
+export async function readSupervisorOomPolicy(slockHome: string, deps: InspectDeps = {}): Promise<SupervisorOomPolicy | null> {
+  const record = await readSupervisorRecord(slockHome);
+  if (!record) return null;
+  const runner = deps.systemctl ?? runSystemctl;
+  const [loadState, oomPolicy, transient] = await Promise.all([
+    showUnitProperty(runner, record.scope, record.unit, "LoadState"),
+    showUnitProperty(runner, record.scope, record.unit, "OOMPolicy"),
+    showUnitProperty(runner, record.scope, record.unit, "Transient"),
+  ]);
+  if (loadState !== "loaded") return null;
+  return { record, oomPolicy: oomPolicy || null, transient: transient === "yes" };
+}
+
+export function describeOomPolicyRequirement(policy: SupervisorOomPolicy): string {
+  const { unit, scope } = policy.record;
+  const systemctl = scope === "user" ? "systemctl --user" : "sudo systemctl";
+  const fix = policy.transient
+    ? `It was made by systemd-run, so it cannot be edited: stop it, run \`${systemctl} reset-failed ${unit}\`, and start it again with \`-p OOMPolicy=continue\` added to the systemd-run command.`
+    : `Run \`${systemctl} edit ${unit}\`, add the two lines \`[Service]\` and \`OOMPolicy=continue\`, save, then restart the unit when no agent is busy.`;
+  return `systemd unit ${unit} has OOMPolicy=${policy.oomPolicy}: when the kernel kills one agent for memory, systemd ends the whole Computer. ${fix}`;
 }
 
 export function describeSupervisorUnreachable(record: ExternalSupervisorRecord, detail: string): string {

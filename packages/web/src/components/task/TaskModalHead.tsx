@@ -1,11 +1,21 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
-import { PanelHeading, PanelSection, Separator } from "@botiverse/raft-ui";
+import { ChevronRight, TextAlignStart } from "lucide-react";
+import { authorizeTaskAction } from "@botiverse/raft-shared";
+import { DescriptionList, PanelSection, Separator } from "@botiverse/raft-ui";
 
 import type { Task } from "../../store/taskStore";
+import SectionEyebrow from "../ui/SectionEyebrow";
 import ShowMoreToggle from "../ui/ShowMoreToggle";
+import { SkeletonTextBar } from "../ui/Skeleton";
 
-import TaskProperties from "./TaskProperties";
+import { useCanWriteTaskChannel } from "./taskChannelWrite";
+import { TaskHeadEditButton, TaskHeadFieldEditor } from "./TaskHeadEditor";
+import type { TaskHeadEditField } from "./TaskHeadEditor";
+import TaskProperties, { PropertyRow } from "./TaskProperties";
+import TaskSourceRow from "./TaskSourceRow";
+import { useTaskDialogTitleId } from "./taskDialogTitle";
 
 /**
  * The fixed head of a task modal: what it is, then what state it is in.
@@ -53,8 +63,71 @@ function descriptionExceedsCollapsedHeight(element: HTMLElement): boolean {
   return element.scrollHeight > collapsedHeight + DESCRIPTION_COLLAPSE_HEIGHT_EPSILON_PX;
 }
 
-export default function TaskModalHead({ task }: { task: Task }) {
+
+/** The head's title: a heading, at most three lines. */
+const TASK_HEAD_TITLE_CLASS = "line-clamp-3 min-w-0 flex-1 break-words text-headline font-semibold text-foreground";
+
+/**
+ * The property rows a task conversation's head has, in order (TaskProperties
+ * with its source row), each with a bar about as wide as a typical value: the
+ * status chip, the assignee, the source message (sender, preview and time, the
+ * widest fact, up to the inline list's cap), a name. The rows wrap as the
+ * loaded ones do (DescriptionList inline), so they break where those do.
+ */
+const SKELETON_PROPERTIES = [
+  { id: "task.properties.status", bar: "w-16" },
+  { id: "task.properties.assignee", bar: "w-20" },
+  { id: "task.source.label", bar: "w-72" },
+  { id: "task.properties.createdBy", bar: "w-20" },
+] as const;
+
+/**
+ * The head while the task loads, in a typical task's layout (a one-line
+ * title, no description): the loaded head's section, the title's line in its
+ * own type, the property rows with their labels and a bar for each value, and
+ * the History toggle, so the conversation below starts where it will once the
+ * task is in.
+ */
+export function TaskModalHeadSkeleton() {
   const { formatMessage } = useIntl();
+  return (
+    <>
+      <PanelSection className="border-t-0 bg-layer-canvas" aria-hidden="true" data-testid="task-conversation-loading">
+        <div className="mb-2">
+          <div className={TASK_HEAD_TITLE_CLASS}><SkeletonTextBar className="w-3/5" /></div>
+        </div>
+        <DescriptionList direction="inline">
+          {SKELETON_PROPERTIES.map(({ id, bar }) => (
+            <PropertyRow key={id} label={formatMessage({ id })}>
+              <SkeletonTextBar className={bar} />
+            </PropertyRow>
+          ))}
+        </DescriptionList>
+        {/* TaskProperties' History toggle, always under the rows. */}
+        <div className="pt-2"><SectionEyebrow as="div" className="flex w-full items-center gap-1"><span>{formatMessage({ id: "task.properties.history" })}</span><ChevronRight size={14} aria-hidden="true" /></SectionEyebrow></div>
+      </PanelSection>
+      <Separator />
+    </>
+  );
+}
+
+export default function TaskModalHead({ task, propertyRows, divider = true, onOpenProfile }: {
+  task: Task;
+  /** Task v2 dialog: opens a person's or an agent's profile beside the
+   *  conversation (the assignee's avatar). */
+  onOpenProfile?: (kind: "agent" | "human", id: string) => void;
+  /** Task v2 dialog: Source and the facts after Created by go into the
+   *  properties list itself (reply-design §6), replacing the quoted Source. */
+  propertyRows?: { sourceRow?: ReactNode; trailingRows?: ReactNode; createdAt?: string };
+  /** The hairline under the head. As the conversation's first row it is the
+   *  rule under a thread's root (stdrc, #wg-task-v2:795535c1). Off where
+   *  nothing sits flat under it: in the panel pulled down from the bar, whose
+   *  edge is its shadow. */
+  divider?: boolean;
+}) {
+  const { formatMessage } = useIntl();
+  // The task dialog is named by this title (TaskDialogShell).
+  const dialogTitleId = useTaskDialogTitleId();
   const descriptionRef = useRef<HTMLParagraphElement | null>(null);
   const [descriptionExpansion, setDescriptionExpansion] = useState({ key: "", expanded: false });
   const [descriptionOverflow, setDescriptionOverflow] = useState({ key: "", collapsible: false });
@@ -65,8 +138,49 @@ export default function TaskModalHead({ task }: { task: Task }) {
     description ? descriptionOverflow.key === descriptionKey && descriptionOverflow.collapsible : false;
   const descriptionCollapsed = descriptionCollapsible && !descriptionExpanded;
 
+  // Editing the title and description (#wg-task-v2:#22). Offered as the assignee
+  // picker is (TaskProperties' canEditAssignee): the shared rule, with read
+  // access assumed (the head only shows to readers of the task) and write
+  // access read off the task's channel (not to a reader of a public channel
+  // who has not joined it). The server (PATCH /tasks/:id) is the authority,
+  // answering 403 with its reason.
+  // Never on a legacy card, which the server cannot amend. The edit is keyed
+  // by task, so a head reused for another task does not carry it over.
+  const canWriteChannel = useCanWriteTaskChannel(task.channelId);
+  const canEdit = !task.isLegacy && authorizeTaskAction({ action: "amend", canReadChannel: true, canWriteChannel, readOnlyReason: task.readOnlyReason });
+  // A summary row has no description body (only `hasDescription`): editing it
+  // from there would start from nothing and could wipe what is stored.
+  const descriptionLoaded = task.description !== undefined || task.hasDescription === false;
+  const [editing, setEditing] = useState<{ taskId: string; field: TaskHeadEditField } | null>(null);
+  const editingField = canEdit && editing?.taskId === task.id ? editing.field : null;
+  const descriptionShown = Boolean(description) && editingField !== "description";
+  const titleEditButtonRef = useRef<HTMLButtonElement>(null);
+  const descriptionEditButtonRef = useRef<HTMLButtonElement>(null);
+  const addDescriptionRef = useRef<HTMLButtonElement>(null);
+  const focusAfterEdit = useRef<TaskHeadEditField | null>(null);
+  const openTitleEditor = useCallback(() => setEditing({ taskId: task.id, field: "title" }), [task.id]);
+  const openDescriptionEditor = useCallback(() => setEditing({ taskId: task.id, field: "description" }), [task.id]);
+  // A save from leaving the field (a click elsewhere) leaves focus where it
+  // went; Enter and Esc, with focus still in the field, put it back.
+  const closeEditor = useCallback((restoreFocus: boolean) => {
+    focusAfterEdit.current = restoreFocus ? editing?.field ?? null : null;
+    setEditing(null);
+  }, [editing]);
+  // Focus goes back to what opened the edit (the description's pencil, or Add
+  // a description when the description was removed).
+  useEffect(() => {
+    if (editingField !== null) return;
+    const field = focusAfterEdit.current;
+    if (!field) return;
+    focusAfterEdit.current = null;
+    const target = field === "title"
+      ? titleEditButtonRef.current
+      : descriptionEditButtonRef.current ?? addDescriptionRef.current;
+    target?.focus();
+  }, [editingField]);
+
   useLayoutEffect(() => {
-    if (!description) {
+    if (!description || !descriptionShown) {
       setDescriptionOverflow({ key: "", collapsible: false });
       return;
     }
@@ -98,7 +212,7 @@ export default function TaskModalHead({ task }: { task: Task }) {
       observer?.disconnect();
       window.removeEventListener("resize", measure);
     };
-  }, [description, descriptionKey]);
+  }, [description, descriptionKey, descriptionShown]);
 
   const toggleDescriptionExpanded = useCallback(() => {
     setDescriptionExpansion((cur) => ({
@@ -116,40 +230,95 @@ export default function TaskModalHead({ task }: { task: Task }) {
         {/* The number lives in the persistent bar, not here. Rendering it in both
             places put the same identifier twice within ~30px; the bar's copy is
             the one that survives scrolling, so this one goes. */}
-        <PanelHeading className="mb-2 line-clamp-3 break-words" data-testid="task-modal-title">{task.title}</PanelHeading>
-
-        {/* No placeholder when there is no description: nothing to say is not
-            worth a line of chrome, and today essentially every task has none. */}
-        {description && (
-          <div className="mb-3">
-            <p
-              ref={descriptionRef}
-              id={`task-modal-description-${task.id}`}
-              className={`whitespace-pre-wrap break-words text-subhead text-foreground-muted ${
-                descriptionCollapsed ? "line-clamp-3" : ""
-              }`}
-              data-testid="task-modal-description"
-            >
-              {description}
-            </p>
-            {descriptionCollapsible && (
-              <ShowMoreToggle
-                expanded={descriptionExpanded}
-                collapsedLabel={formatMessage({ id: "message.content.showMore" })}
-                expandedLabel={formatMessage({ id: "message.content.collapse" })}
-                aria-controls={`task-modal-description-${task.id}`}
-                aria-expanded={descriptionExpanded}
-                onClick={toggleDescriptionExpanded}
-                className="mt-1"
-                data-testid="task-modal-description-toggle"
+        {/* The task is what the dialog is about, so its title is set as a
+            heading (text-headline at 600), not as body text: the strongest
+            words in the dialog after its bar (raft-design foundations/
+            comfort.md, Hierarchy contrast). A block, so line-clamp holds. */}
+        {editingField === "title" ? (
+          <div className="mb-2">
+            <TaskHeadFieldEditor task={task} field="title" onClose={closeEditor} />
+          </div>
+        ) : (
+          <div className="group/head-field mb-2 flex items-start gap-1">
+            <h3 id={dialogTitleId} className={TASK_HEAD_TITLE_CLASS} data-testid="task-modal-title">{task.title}</h3>
+            {canEdit && editingField === null ? (
+              <TaskHeadEditButton
+                label={formatMessage({ id: "task.amend.editTitle" })}
+                onClick={openTitleEditor}
+                buttonRef={titleEditButtonRef}
+                testId="task-modal-title-edit"
               />
-            )}
+            ) : null}
+            {/* No description: Add a description sits beside the title's
+                pencil, shown as the pencil is, instead of a row of its own.
+                Almost every task has none, and that row took the reading
+                room above the conversation (cindyz, #wg-task-v2:37dd627b). */}
+            {!description && canEdit && descriptionLoaded && editingField === null ? (
+              <TaskHeadEditButton
+                label={formatMessage({ id: "task.amend.addDescription" })}
+                onClick={openDescriptionEditor}
+                buttonRef={addDescriptionRef}
+                testId="task-modal-add-description"
+                icon={<TextAlignStart aria-hidden />}
+              />
+            ) : null}
           </div>
         )}
 
-        <TaskProperties task={task} />
+        {/* No placeholder when there is no description: nothing to say is not
+            worth a line of chrome, and today essentially every task has none.
+            Someone who can edit gets one quiet Add a description instead. */}
+        {editingField === "description" ? (
+          <div className="mb-3">
+            <TaskHeadFieldEditor task={task} field="description" onClose={closeEditor} />
+          </div>
+        ) : description ? (
+          <div className="group/head-field mb-3 flex items-start gap-1">
+            <div className="min-w-0 flex-1">
+              <p
+                ref={descriptionRef}
+                id={`task-modal-description-${task.id}`}
+                className={`whitespace-pre-wrap break-words text-subhead text-foreground-muted ${
+                  descriptionCollapsed ? "line-clamp-3" : ""
+                }`}
+                data-testid="task-modal-description"
+              >
+                {description}
+              </p>
+              {descriptionCollapsible && (
+                <ShowMoreToggle
+                  expanded={descriptionExpanded}
+                  collapsedLabel={formatMessage({ id: "message.content.showMore" })}
+                  expandedLabel={formatMessage({ id: "message.content.collapse" })}
+                  aria-controls={`task-modal-description-${task.id}`}
+                  aria-expanded={descriptionExpanded}
+                  onClick={toggleDescriptionExpanded}
+                  className="mt-1"
+                  data-testid="task-modal-description-toggle"
+                />
+              )}
+            </div>
+            {canEdit && descriptionLoaded && editingField === null ? (
+              <TaskHeadEditButton
+                label={formatMessage({ id: "task.amend.editDescription" })}
+                onClick={openDescriptionEditor}
+                buttonRef={descriptionEditButtonRef}
+                testId="task-modal-description-edit"
+              />
+            ) : null}
+          </div>
+        ) : null}
+
+        {propertyRows ? (
+          <TaskProperties task={task} sourceRow={propertyRows.sourceRow} trailingRows={propertyRows.trailingRows} createdAt={propertyRows.createdAt} compact assigneeAsPerson onOpenProfile={onOpenProfile} />
+        ) : (
+          <>
+            <TaskProperties task={task} />
+            <TaskSourceRow task={task} />
+          </>
+        )}
       </PanelSection>
-      <Separator />
+      {divider ? <Separator /> : null}
     </>
   );
 }

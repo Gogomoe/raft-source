@@ -5,8 +5,9 @@ import {
   PUBLIC_SERVER_SEARCH_INDEX_FEATURE_FLAG_KEY,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { isStoredServerScopedAvatarUrl, isStoredUserAvatarUrl } from "../services/avatarService";
+import { isShownUserAvatarUrl, isStoredServerScopedAvatarUrl } from "../services/avatarService";
 import { evaluateFeatureFlags } from "../services/featureFlagService";
+import { refuse } from "../lib/refusal";
 
 /**
  * Public server SEO (#proj-public-server-seo), step 1: the read-only API that
@@ -37,7 +38,7 @@ publicSearchRouter.use((req, res, next) => {
   // other method is refused here, before any lookup.
   if (req.method !== "GET" && req.method !== "HEAD") {
     res.set("Allow", "GET, HEAD");
-    res.status(405).json({ error: "Method not allowed" });
+    refuse(res, 405, { code: "method_not_allowed", error: "Method not allowed" });
     return;
   }
   next();
@@ -231,13 +232,13 @@ interface SenderRow {
   agentAvatarUrl: string | null;
 }
 
-/** Display name and a stored-upload avatar only — the guest view's rule. No id, no handle. */
+/** Display name and a stored-upload (or built pixel) avatar only — the guest view's rule. No id, no handle. */
 function projectSender(row: SenderRow, serverId: string) {
   return {
     type: row.senderType === "user" ? "user" as const : row.senderType === "agent" ? "agent" as const : "external" as const,
     displayName: row.senderName,
     avatarUrl: row.senderType === "user"
-      ? (isStoredUserAvatarUrl(row.userAvatarUrl) ? row.userAvatarUrl : null)
+      ? (isShownUserAvatarUrl(row.userAvatarUrl) ? row.userAvatarUrl : null)
       : row.senderType === "agent"
         ? (isStoredServerScopedAvatarUrl(row.agentAvatarUrl, serverId) ? row.agentAvatarUrl : null)
         : null,
@@ -268,7 +269,7 @@ function senderColumns(alias: string, serverIdSql: SQL) {
 }
 
 function notFound(res: import("express").Response) {
-  res.status(404).json({ error: "Not found" });
+  refuse(res, 404, { code: "not_found", error: "Not found" });
 }
 
 // ── GET /servers/:serverPid ──────────────────────────────────────────────────

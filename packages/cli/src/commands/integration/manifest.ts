@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { foldAgentOneLineText } from "@botiverse/raft-shared/src/agentCliSurface";
+
 import type { AgentContext } from "../../auth/env";
 import { resolveRaftHome } from "../../state/raftHome";
 import {
@@ -9,6 +11,7 @@ import {
   fetchWithCanonicalProxy,
   type FetchTransportCauseClass,
 } from "../../proxy";
+import { ACTION_RESULT_CHILD_ENV, normalizeActionResult, type ActionResultKind } from "./childEnvContract";
 import {
   AGENT_MANIFEST_SCHEMA_V1,
   RAFT_AGENT_MANIFEST_SCHEMA_V1,
@@ -23,7 +26,7 @@ export {
 };
 export type { AgentManifestActionV1, AgentManifestV1 } from "./manifestV1";
 
-export const AGENT_MANIFEST_MAX_BYTES = 64 * 1024;
+export const AGENT_MANIFEST_MAX_BYTES = 1024 * 1024;
 export const AGENT_MANIFEST_SCHEMA_V0 = "slock-agent-manifest.v0";
 export const RAFT_AGENT_MANIFEST_SCHEMA_V0 = "raft-agent-manifest.v0";
 export const AGENT_MANIFEST_SCHEMA_V0_URL = "https://app.slock.ai/schemas/agent-manifest.v0.json";
@@ -73,6 +76,8 @@ export type AgentManifestActionV0 = {
   parameters?: Record<string, AgentManifestActionParameterV0>;
   returns?: Record<string, AgentManifestActionReturnV0>;
   response?: AgentManifestActionResponseV0;
+  /** `child_env`: the answer is env for a child process; only `raft integration exec` runs it. Any other kind: no command runs it (childEnvContract.ts). */
+  result?: ActionResultKind;
 };
 
 export type AgentManifestActionParameterV0 = {
@@ -281,6 +286,18 @@ function normalizeActionResponse(
   };
 }
 
+function normalizeV0ActionResult(
+  raw: Record<string, unknown>,
+  index: number,
+): { result?: ActionResultKind } {
+  const result = normalizeActionResult(raw.result, `actions[${index}].result`);
+  if (!result) return {};
+  if (result === ACTION_RESULT_CHILD_ENV && raw.response !== undefined) {
+    throw new Error(`actions[${index}].result child_env cannot be combined with actions[${index}].response`);
+  }
+  return { result };
+}
+
 function normalizeActions(value: unknown): AgentManifestActionV0[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) throw new Error("actions must be an array when present");
@@ -298,6 +315,7 @@ function normalizeActions(value: unknown): AgentManifestActionV0[] | undefined {
       parameters: normalizeActionFields(raw.parameters, `actions[${index}].parameters`),
       returns: normalizeActionReturns(raw.returns),
       response: normalizeActionResponse(raw.response),
+      ...normalizeV0ActionResult(raw, index),
     };
   });
 
@@ -432,26 +450,48 @@ export async function fetchAgentManifest(
   const contentType = response.headers.get("content-type") ?? "";
   if (contentType && !contentType.includes("application/json")) {
     throw new AgentManifestResponseFormatError(
-      `manifest response must be application/json (received ${contentType})`,
+      // The header is the App's: one line of it in the message.
+      `manifest response must be application/json (received ${foldAgentOneLineText(contentType)})`,
       { contentType, url: response.url },
     );
   }
 
   const contentLength = Number(response.headers.get("content-length") ?? "");
+  const tooLarge = () => new Error(`manifest response is too large (limit: ${AGENT_MANIFEST_MAX_BYTES} bytes)`);
   if (Number.isFinite(contentLength) && contentLength > AGENT_MANIFEST_MAX_BYTES) {
-    throw new Error("manifest response is too large");
+    void response.body?.cancel().catch(() => {});
+    throw tooLarge();
   }
-  const body = Buffer.from(await response.arrayBuffer());
-  if (body.byteLength > AGENT_MANIFEST_MAX_BYTES) {
-    throw new Error("manifest response is too large");
+  // Bound the decoded body while reading, including chunked responses and
+  // responses whose Content-Length is absent or understates their size.
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  const reader = response.body?.getReader();
+  if (reader) {
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > AGENT_MANIFEST_MAX_BYTES) {
+          await reader.cancel().catch(() => {});
+          throw tooLarge();
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
   }
+  const body = Buffer.concat(chunks, bytes);
   const raw = body.toString("utf8");
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(raw);
   } catch (err) {
     throw new AgentManifestResponseFormatError(
-      `manifest response is not valid JSON: ${(err as Error).message}`,
+      // The parser's message quotes a piece of the App's body: one line of it.
+      `manifest response is not valid JSON: ${foldAgentOneLineText((err as Error).message)}`,
       { contentType: contentType || undefined, url: response.url },
     );
   }

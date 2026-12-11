@@ -13,16 +13,18 @@ import {
   channelCardRev,
   InMemoryFailpointRegistry,
   MemoryTraceSink,
+  formatHint,
   hasAgentMessageIdentity,
+  RAFT_HINTS,
   type AgentMessage,
 } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
-import { agents as agentsTable, attachments, attestedSendEvents, channelAgents, channels, jointChannels, jointChannelServers, machines as machinesTable, messageMentions, messages, serverAgentMembers, serverMembers, servers as serversTable, threadFollows, users } from "../db/schema";
+import { agents as agentsTable, attachments, attestedSendEvents, channelAgents, channels, featureFlagRules, jointChannels, jointChannelServers, machines as machinesTable, messageMentions, messages, serverAgentMembers, serverMembers, servers as serversTable, threadFollows, users } from "../db/schema";
 import { createServer } from "../services/serverService";
 import { autoAssignMachine, createAgent } from "../services/agentService";
 import { AgentOrchestrator } from "../services/agentOrchestrator";
-import { createChannel, addAgent, addHuman, markAgentLegacyRead, getAgentLegacyReadCursor, getAgentUnreadCounts, getOrCreateThread, findOrCreateDM, removeAgent, listThreadChannelIdsForParentChannel, setInboxTargetActivityMuteState } from "../services/channelService";
+import { createChannel, addAgent, addHuman, markAgentLegacyRead, getAgentLegacyReadCursor, getAgentUnreadCounts, getOrCreateThread, findOrCreateDM, isChannelAgent, removeAgent, listThreadChannelIdsForParentChannel, setInboxTargetActivityMuteState } from "../services/channelService";
 import { broadcastAndDeliver, createMessage, __resetMessageServiceDepsForTests, __setExternalAgentInboxChainSelectorForTests, __setMessageServiceDepsForTests } from "../services/messageService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { recordInboxNotificationFacts } from "../services/inboxNotificationService";
@@ -30,8 +32,12 @@ import * as attestedSendService from "../services/attestedSendService";
 import * as taskService from "../services/taskService";
 import { referenceAgentInboxChain } from "../test/agentInboxChainReference";
 import { withChannelDelivery } from "../test/orchestratorStub";
+import { HELD_CUT_PREVIEW_UNSEEN_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { insertAttachmentsWithObjects } from "../test/attachmentObjectFixture";
+import { seedPreV2Tasks } from "../test/integration/preV2Task";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 
-const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
 type Fixture = {
   serverId: string;
@@ -89,6 +95,7 @@ async function seedFixture(): Promise<Fixture> {
     agentId: agent.id,
     scopes: ["send", "read"],
     name: "agent-api-send-test",
+    issuedVia: "computer",
     createdByUserId: null,
   });
 
@@ -323,6 +330,33 @@ test("agent-api v2 binds typed mentions while v1 keeps its existing raw-handle b
     assert.equal((await latestChannelMessages(fixture.channelId)).length, 4);
 });
 
+test("agent-api v2 refuses a mention bound twice under a handle ending in raft with the sentence naming it", async ({ app }) => {
+    // The refusal quotes the handle; "@ops-raft is" once read as the `raft` command and refuse() threw.
+    const fixture = await seedFixture();
+    const db = getDb();
+    const [human] = await db.insert(users).values({
+      email: `ops-raft-${randomUUID()}@slock.test`,
+      name: "ops-raft",
+      passwordHash: await fixturePasswordHash("password123"),
+      emailVerified: true,
+    }).returning();
+    await db.insert(serverMembers).values({ serverId: fixture.serverId, userId: human.id, role: "member" });
+    const agent = await createAgent(fixture.serverId, "ops-raft", { runtime: "claude", model: "sonnet" });
+
+    const conflict = await sendViaAgentApiV2(app.baseUrl, fixture, {
+      target: `#${fixture.channelName}`,
+      content: "conflict @ops-raft",
+      mentions: [
+        { type: "user", id: human.id, name: "ops-raft" },
+        { type: "agent", id: agent.id, name: "ops-raft" },
+      ],
+      idempotencyKey: "typed-ops-raft-conflict",
+    });
+    assert.equal(conflict.status, 400);
+    assert.equal(conflict.body.code, "mention_binding_conflict");
+    assert.match(String(conflict.body.error), /@ops-raft is bound to more than one actor/);
+});
+
 test("agent-api v2 idempotent replay reads the original durable mention facts after rename", async ({ app }) => {
     const emitted = installFakeIo(app);
     const fixture = await seedFixture();
@@ -450,7 +484,7 @@ test("agent-api idempotent replay returns the original only when target, content
 
     // A different ordered attachment set is the same conflict.
     const holder = await sendHumanMessage(fixture, "holds an attachment");
-    const [attachment] = await getDb().insert(attachments).values({
+    const [attachment] = await insertAttachmentsWithObjects(getDb(), {
       messageId: holder.id,
       channelId: fixture.channelId,
       uploaderId: fixture.agentId,
@@ -459,7 +493,7 @@ test("agent-api idempotent replay returns the original only when target, content
       mimeType: "text/plain",
       sizeBytes: 6,
       storageKey: `${fixture.serverId}/replay.txt`,
-    }).returning();
+    });
     const otherAttachments = await sendViaAgentApi(app.baseUrl, fixture, {
       ...request,
       idempotencyKey: `${request.idempotencyKey}-sendViaAgentApi`,
@@ -501,7 +535,8 @@ test("agent-api send rejects malformed attachment ids with a 400 instead of a da
     assert.equal(res.status, 400, JSON.stringify(res.body));
     assert.equal(res.body.code, "attachment_id_invalid");
     assert.ok(res.body.error.startsWith(`Not sent: attachmentIds entry ${entry} is not a single attachment ID.`), res.body.error);
-    assert.match(res.body.error, /one ID per --attachment-id/);
+    assert.doesNotMatch(res.body.error, /--attachment-id/, "the flag is the step, not the sentence");
+    assert.match(String(res.body.suggestedNextAction), /one ID per --attachment-id/);
     assert.equal(JSON.stringify(res.body).includes(first), false, "the rejected value is not echoed");
   }
   const persisted = await latestChannelMessages(fixture.channelId);
@@ -612,7 +647,8 @@ test("agent-api send checks the channel card only for a client that names the ve
     assert.equal(plain.body.state, "sent");
     assert.equal(plain.body.channelCard, undefined);
 
-    // Never seen in this context: held once, for the card alone, and nothing is posted.
+    // Never seen in this context, and nothing unread: sent, with the card in the
+    // reply (#wg-ax:#25). The card alone no longer holds the send.
     const before = await latestChannelMessages(fixture.channelId);
     const unseen = await sendViaAgentApiV2(app.baseUrl, fixture, {
       target,
@@ -621,12 +657,11 @@ test("agent-api send checks the channel card only for a client that names the ve
       seenCards: { channel: null },
     });
     assert.equal(unseen.status, 200);
-    assert.equal(unseen.body.state, "held");
-    assert.deepEqual(unseen.body.holdReasons, ["channel_card"]);
-    assert.equal(unseen.body.newMessageCount, 0);
+    assert.equal(unseen.body.state, "sent");
+    assert.equal(unseen.body.holdReasons, undefined);
     assert.deepEqual(unseen.body.channelCard, card);
     assert.equal(unseen.body.channelCardChanged, undefined);
-    assert.equal((await latestChannelMessages(fixture.channelId)).length, before.length);
+    assert.equal((await latestChannelMessages(fixture.channelId)).length, before.length + 1);
 
     // The current version: sent, no card.
     const seen = await sendViaAgentApiV2(app.baseUrl, fixture, {
@@ -673,8 +708,7 @@ test("agent-api send accepts the card version a history read returned, for the c
 
     const threadTarget = `#${fixture.channelName}:${parent.id.slice(0, 8)}`;
     const unseen = await sendViaAgentApiV2(app.baseUrl, fixture, { target: threadTarget, content: "in thread", seenUpToSeq: parent.seq, seenCards: { channel: null } });
-    assert.equal(unseen.body.state, "held");
-    assert.deepEqual(unseen.body.holdReasons, ["channel_card"]);
+    assert.equal(unseen.body.state, "sent", "the card alone no longer holds the send");
     assert.equal(unseen.body.channelCard?.id, fixture.channelId, "a thread carries its parent channel's card");
 
     const seen = await sendViaAgentApiV2(app.baseUrl, fixture, { target: threadTarget, content: "in thread", seenUpToSeq: parent.seq, seenCards: { channel: rev } });
@@ -749,10 +783,15 @@ test("agent-api DM reads carry the peer's card, and a DM send names the version 
     await getOrCreateThread(moved.id, fixture.ownerId, "user");
     const threadTarget = `${target}:${moved.id.slice(0, 8)}`;
     const threadRead = await fetch(`${app.baseUrl}/internal/agent-api/history?channel=${encodeURIComponent(threadTarget)}&consume=false`, { headers: agentHeaders(fixture.agentApiKey) });
-    assert.deepEqual(((await threadRead.json()) as { peer_card?: unknown }).peer_card, { ...card, timezone: "Europe/Berlin" });
+    const threadPage = (await threadRead.json()) as { peer_card?: unknown; conversation_id?: string };
+    assert.deepEqual(threadPage.peer_card, { ...card, timezone: "Europe/Berlin" });
     const threadSend = await sendViaAgentApiV2(app.baseUrl, fixture, { target: threadTarget, content: "in thread", seenUpToSeq: moved.seq, seenCards: { peer: null } });
     assert.equal(threadSend.body.state, "held");
     assert.deepEqual(threadSend.body.holdReasons, ["peer_card"]);
+    // The thread's own id, the same on its read page and on a send to it: the
+    // Computer files what the model saw under it, whatever spelling it was given.
+    assert.ok(threadPage.conversation_id && threadPage.conversation_id !== dm.id);
+    assert.equal(threadSend.body.conversationId, threadPage.conversation_id);
 });
 
 test("agent-api send holds unread messages and an unseen channel card in one hold", async ({ app }) => {
@@ -770,12 +809,66 @@ test("agent-api send holds unread messages and an unseen channel card in one hol
     assert.equal(held.body.state, "held");
     assert.deepEqual(held.body.holdReasons, ["unread_messages", "channel_card"]);
     assert.equal(held.body.newMessageCount, 1);
+    assert.equal(held.body.conversationId, fixture.channelId);
+    assert.equal(first.body.conversationId, fixture.channelId, "a sent answer names the conversation by id too");
     assert.equal(held.body.channelCard?.id, fixture.channelId);
     assert.equal(held.body.heldMessages?.[0]?.content, "news the agent has not seen");
 });
 
+test("freshness looks for the latest message only after the seen boundary; the hold, its context and the pass are unchanged", async ({ app }) => {
+    const fixture = await seedFixture();
+    const target = `#${fixture.channelName}`;
+    const human = await sendHumanMessage(fixture, "the one message someone else wrote");
+    // The agent writes most of the channel (#proj-o11y:#24).
+    let mine = await sendViaAgentApiV2(app.baseUrl, fixture, { target, content: "own 1", seenUpToSeq: human.seq });
+    for (const n of [2, 3, 4]) mine = await sendViaAgentApiV2(app.baseUrl, fixture, { target, content: `own ${n}`, seenUpToSeq: mine.body.messageSeq });
+    assert.equal(mine.body.state, "sent");
+
+    // Only its own messages after the boundary: sent, as before.
+    const ownOnly = await sendViaAgentApiV2(app.baseUrl, fixture, { target, content: "own only after", seenUpToSeq: human.seq });
+    assert.equal(ownOnly.body.state, "sent");
+
+    // A boundary past every message (a client overstating it): sent, as before (min(boundary, latest) passed).
+    const overstated = await sendViaAgentApiV2(app.baseUrl, fixture, { target, content: "overstated", seenUpToSeq: ownOnly.body.messageSeq + 1_000 });
+    assert.equal(overstated.body.state, "sent");
+    // Far beyond bigint (1e21 serializes as "1e+21"): still a pass, not a database error.
+    const absurd = await sendViaAgentApiV2(app.baseUrl, fixture, { target, content: "absurd boundary", seenUpToSeq: 1e21 });
+    assert.equal(absurd.status, 200);
+    assert.equal(absurd.body.state, "sent");
+
+    // Someone else wrote after the boundary: held with that message, as before.
+    await sendHumanMessage(fixture, "news after the boundary");
+    const held = await sendViaAgentApiV2(app.baseUrl, fixture, { target, content: "reply", seenUpToSeq: absurd.body.messageSeq });
+    assert.equal(held.body.state, "held");
+    assert.equal(held.body.newMessageCount, 1);
+    assert.equal(held.body.heldMessages?.[0]?.content, "news after the boundary");
+
+    // No boundary in the request: the agent's own last post is the baseline
+    // (#triage:#591), so only what someone else wrote after it holds.
+    const noBoundary = await sendViaAgentApiV2(app.baseUrl, fixture, { target, content: "no boundary" });
+    assert.equal(noBoundary.body.state, "held");
+    assert.equal(noBoundary.body.newMessageCount, 1);
+});
+
+/** The agent leaves the fixture channel and joins it again itself (`raft channel join`). */
+async function selfJoinFixtureChannel(baseUrl: string, fixture: Fixture) {
+  await removeAgent(fixture.channelId, fixture.agentId);
+  const { apiKey } = await mintAgentCredential({
+    agentId: fixture.agentId,
+    scopes: ["send", "read", "channels"],
+    name: "agent-api-send-join",
+    issuedVia: "computer", createdByUserId: null,
+  });
+  const join = await fetch(`${baseUrl}/internal/agent-api/channels/${fixture.channelId}/join`, {
+    method: "POST",
+    headers: agentHeaders(apiKey),
+  });
+  assert.equal(join.status, 200, await join.clone().text());
+}
+
 test("agent-api channel first post returns recent-join drive-by attention once", async ({ app }) => {
     const fixture = await seedFixture();
+    await selfJoinFixtureChannel(app.baseUrl, fixture);
 
     const first = await sendViaAgentApi(app.baseUrl, fixture, {
       target: `#${fixture.channelName}`,
@@ -801,6 +894,21 @@ test("agent-api channel first post returns recent-join drive-by attention once",
     assert.equal(second.status, 200);
     assert.equal(second.body.state, "sent");
     assert.equal(second.body.attention, undefined);
+});
+
+test("agent-api channel first post: no join tip for an agent someone else added (it never joined to post)", async ({ app }) => {
+    // seedFixture adds the agent to the channel (as creating a channel with
+    // it does): a recent membership, no self-join.
+    const fixture = await seedFixture();
+
+    const first = await sendViaAgentApi(app.baseUrl, fixture, {
+      target: `#${fixture.channelName}`,
+      content: "first post of a member added by its owner",
+    });
+
+    assert.equal(first.status, 200);
+    assert.equal(first.body.state, "sent");
+    assert.equal(first.body.attention, undefined);
 });
 
 test("agent-api send returns sender-only pending mention actions on sent response", async ({ app }) => {
@@ -834,6 +942,81 @@ test("agent-api send returns sender-only pending mention actions on sent respons
     });
     assert.match(sent.body.pendingMentionActions[0].resolutionId, /^[0-9a-f-]{36}$/i);
     assert.match(sent.body.pendingMentionActions[0].expiresAt, /^\d{4}-\d{2}-\d{2}T/);
+});
+
+test("agent-api send names the agents it was delivered to: muted members only when @mentioned, never the sender", async ({ app }) => {
+    const fixture = await seedFixture();
+    const listener = await createAgent(fixture.serverId, "AgentApiDeliveredListener", { runtime: "external", model: "external" });
+    const muted = await createAgent(fixture.serverId, "AgentApiDeliveredMuted", { runtime: "external", model: "external" });
+    await addAgent(fixture.channelId, listener.id);
+    await addAgent(fixture.channelId, muted.id);
+    await setInboxTargetActivityMuteState({
+      receiverType: "agent",
+      receiverId: muted.id,
+      serverId: fixture.serverId,
+      sourceChannelId: fixture.channelId,
+      activityMuted: true,
+    });
+
+    const ordinary = await sendViaAgentApi(app.baseUrl, fixture, {
+      target: `#${fixture.channelName}`,
+      content: "an ordinary post",
+      seenUpToSeq: 0,
+    });
+    assert.equal(ordinary.status, 200);
+    assert.equal(ordinary.body.state, "sent");
+    assert.deepEqual(ordinary.body.deliveredToAgents, [listener.name]);
+    // Every agent here can start: no notStartedAgents.
+    assert.equal(ordinary.body.notStartedAgents, undefined);
+
+    const mention = await sendViaAgentApi(app.baseUrl, fixture, {
+      target: `#${fixture.channelName}`,
+      content: `@${muted.name} please take a look`,
+      seenUpToSeq: ordinary.body.messageSeq,
+    });
+    assert.equal(mention.status, 200);
+    assert.deepEqual(mention.body.deliveredToAgents, [listener.name, muted.name].sort((a, b) => a.localeCompare(b)));
+});
+
+test("agent-api send names an agent on a retired runtime as not started, never as delivered", async ({ app }) => {
+    const fixture = await seedFixture();
+    const listener = await createAgent(fixture.serverId, "AgentApiRetiredListener", { runtime: "external", model: "external" });
+    const retired = await createAgent(fixture.serverId, "AgentApiRetiredKimi", { runtime: "kimi" });
+    await addAgent(fixture.channelId, listener.id);
+    await addAgent(fixture.channelId, retired.id);
+
+    const ordinary = await sendViaAgentApi(app.baseUrl, fixture, {
+      target: `#${fixture.channelName}`,
+      content: "an ordinary post",
+      seenUpToSeq: 0,
+    });
+    assert.equal(ordinary.status, 200);
+    assert.deepEqual(ordinary.body.deliveredToAgents, [listener.name]);
+    assert.deepEqual(ordinary.body.notStartedAgents, [{ name: retired.name, reason: "runtime_retired", runtime: "Kimi CLI" }]);
+
+    // An @mention of it reads the same: it can't start, so the mention waits unread.
+    const mention = await sendViaAgentApi(app.baseUrl, fixture, {
+      target: `#${fixture.channelName}`,
+      content: `@${retired.name} please take a look`,
+      seenUpToSeq: ordinary.body.messageSeq,
+    });
+    assert.equal(mention.status, 200);
+    assert.deepEqual(mention.body.deliveredToAgents, [listener.name]);
+    assert.deepEqual(mention.body.notStartedAgents, [{ name: retired.name, reason: "runtime_retired", runtime: "Kimi CLI" }]);
+});
+
+test("agent-api send returns an empty deliveredToAgents when the message reaches no other agent", async ({ app }) => {
+    const fixture = await seedFixture();
+
+    const sent = await sendViaAgentApi(app.baseUrl, fixture, {
+      target: `#${fixture.channelName}`,
+      content: "only the owner is here",
+      seenUpToSeq: 0,
+    });
+
+    assert.equal(sent.status, 200);
+    assert.equal(sent.body.state, "sent");
+    assert.deepEqual(sent.body.deliveredToAgents, []);
 });
 
 test("agent-api send cannot enumerate a hidden human directory through mention resolution", async ({ app }) => {
@@ -957,10 +1140,10 @@ test("agent-api send records route breakdown trace events", async ({ app }) => {
     assert.equal(sent.status, 200);
     assert.equal(sent.body.state, "sent");
 
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/internal/agent-api/send"
-    );
+    ));
     assert.ok(span, "expected POST /internal/agent-api/send root span");
 
     const eventNames = span.events
@@ -982,7 +1165,6 @@ test("agent-api send records route breakdown trace events", async ({ app }) => {
       "message_pipeline.frontend_emitted",
       "message_pipeline.sender_read_scheduled",
       "message_pipeline.agent_delivery.scheduled",
-      "message_pipeline.push_targets.built",
       "agent_api_send.commit.finished",
       "response.ready",
     ]) {
@@ -1078,11 +1260,11 @@ test("agent-api thread send records follower fallback inside its atomic persiste
     assert.equal(persisted.length, 1, "a post-persist projection failure must not invite a duplicate-producing retry");
     assert.equal(persisted[0]?.id, sent.body.messageId);
 
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/internal/agent-api/send"
       && candidate.attrs?.status_code === 200
-    );
+    ));
     assert.ok(span);
     const persistedEvent = span.events.find((event) => event.name === "message_pipeline.message.persisted");
     const transactionEvents = sink.getAllSpans().filter(candidate => candidate.context.traceId === span.context.traceId).flatMap(candidate => candidate.events);
@@ -1125,11 +1307,11 @@ test("agent-api thread send records same-send unfollow fallback inside its atomi
     assert.equal(persisted.length, 1, "a failed post-persist unfollow lookup must not invite a duplicate-producing retry");
     assert.equal(persisted[0]?.id, sent.body.messageId);
 
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/internal/agent-api/send"
       && candidate.attrs?.status_code === 200
-    );
+    ));
     assert.ok(span);
     const persistedEvent = span.events.find((event) => event.name === "message_pipeline.message.persisted");
     const transactionEvents = sink.getAllSpans().filter(candidate => candidate.context.traceId === span.context.traceId).flatMap(candidate => candidate.events);
@@ -1171,8 +1353,8 @@ test("agent-api thread send survives a real Postgres error in a post-persist rea
     assert.equal(sent.status, 200, JSON.stringify(sent.body));
     const persisted = (await latestChannelMessages(thread.id)).filter((message) => message.content === content);
     assert.equal(persisted.length, 1);
-    const degraded = sink.getAllSpans().flatMap((span) => span.events)
-      .filter((event) => event.name === "message_pipeline.post_persist_side_effect.degraded");
+    const degraded = await waitForRequestSpans(() => sink.getAllSpans().flatMap((span) => span.events)
+      .filter((event) => event.name === "message_pipeline.post_persist_side_effect.degraded"));
     assert.ok(degraded.length >= 1);
     for (const event of degraded) {
       assert.equal(event.attrs?.failure_policy, "rollback_savepoint_and_continue");
@@ -1207,8 +1389,8 @@ async function deadlockOnceScenario(
     };
     const send = () => sendViaAgentApi(app.baseUrl, fixture, body);
     const persistedCount = async () => (await latestChannelMessages(thread.id)).filter((message) => message.content === content).length;
-    const degraded = () => sink.getAllSpans().flatMap((span) => span.events)
-      .filter((event) => event.name === "message_pipeline.post_persist_side_effect.degraded");
+    const degraded = () => waitForRequestSpans(() => sink.getAllSpans().flatMap((span) => span.events)
+      .filter((event) => event.name === "message_pipeline.post_persist_side_effect.degraded"));
     return { send, persistedCount, degraded, calls: () => calls };
 }
 
@@ -1221,8 +1403,8 @@ test("agent-api thread send: a deadlock in a post-persist read retries the idemp
     assert.equal(sent.status, 200, JSON.stringify(sent.body));
     assert.equal(scenario.calls(), 2, "the send transaction ran again");
     assert.equal(await scenario.persistedCount(), 1);
-    assert.equal(scenario.degraded()[0]?.attrs?.failure_policy, "rethrow_for_transaction_retry");
-    assert.equal(scenario.degraded()[0]?.attrs?.sqlstate, "40P01");
+    assert.equal((await scenario.degraded())[0]?.attrs?.failure_policy, "rethrow_for_transaction_retry");
+    assert.equal((await scenario.degraded())[0]?.attrs?.sqlstate, "40P01");
 });
 
 test("agent-api thread send: without a send-owned transaction, the deadlock is a typed retryable conflict, not a 500", async ({ app }) => {
@@ -1240,7 +1422,7 @@ test("agent-api thread send: without a send-owned transaction, the deadlock is a
 test("agent-api send rejects attachment IDs already linked to another message", async ({ app }) => {
     const fixture = await seedFixture();
     const existingMessage = await sendHumanMessage(fixture, "message with original attachment");
-    const [attachment] = await getDb().insert(attachments).values({
+    const [attachment] = await insertAttachmentsWithObjects(getDb(), {
       messageId: existingMessage.id,
       channelId: fixture.channelId,
       uploaderId: fixture.agentId,
@@ -1249,7 +1431,7 @@ test("agent-api send rejects attachment IDs already linked to another message", 
       mimeType: "text/plain",
       sizeBytes: 12,
       storageKey: `${fixture.serverId}/already-linked.txt`,
-    }).returning();
+    });
 
     const sent = await sendViaAgentApi(app.baseUrl, fixture, {
       target: `#${fixture.channelName}`,
@@ -1273,12 +1455,12 @@ test("agent-api send structured 4xx early-returns emit closed-set error_subkind 
     app.app.set("serverTracer", new BasicTracer({ sink }));
     const fixture = await seedFixture();
 
-    const findFailureSubkind = (status: number) => {
-      const span = sink.getAllSpans().find((candidate) =>
+    const findFailureSubkind = async (status: number) => {
+      const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
         candidate.name === "server.http.request"
         && candidate.attrs?.route_pattern === "/internal/agent-api/send"
         && candidate.attrs?.status_code === status
-      );
+      ));
       assert.ok(span, `expected send span with status ${status}`);
       const failed = span.events.find((event) => event.name === "agent_api_send.request.failed");
       assert.ok(failed, `expected agent_api_send.request.failed event for status ${status}`);
@@ -1288,7 +1470,7 @@ test("agent-api send structured 4xx early-returns emit closed-set error_subkind 
     // bad_request: missing content (400)
     const missingContent = await sendViaAgentApi(app.baseUrl, fixture, { target: `#${fixture.channelName}` });
     assert.equal(missingContent.status, 400);
-    assert.deepEqual(findFailureSubkind(400), { subkind: "bad_request", httpStatus: 400 });
+    assert.deepEqual(await findFailureSubkind(400), { subkind: "bad_request", httpStatus: 400 });
 
     // target_not_found: unknown peer DM (404)
     const unknownTarget = await sendViaAgentApi(app.baseUrl, fixture, {
@@ -1296,7 +1478,7 @@ test("agent-api send structured 4xx early-returns emit closed-set error_subkind 
       content: "hello",
     });
     assert.equal(unknownTarget.status, 404);
-    assert.deepEqual(findFailureSubkind(404), { subkind: "target_not_found", httpStatus: 404 });
+    assert.deepEqual(await findFailureSubkind(404), { subkind: "target_not_found", httpStatus: 404 });
 });
 
 test("agent-api first reply reuses an existing empty thread channel", async ({ app }) => {
@@ -1327,6 +1509,7 @@ test("agent-api first reply to a channel thread requires parent channel membersh
       agentId: outsider.id,
       scopes: ["send", "read"],
       name: "agent-api-send-outsider-test",
+      issuedVia: "computer",
       createdByUserId: null,
     });
     const parent = await sendHumanMessage(fixture, "members only thread parent");
@@ -1339,7 +1522,7 @@ test("agent-api first reply to a channel thread requires parent channel membersh
     }, minted.apiKey);
 
     assert.equal(denied.status, 403);
-    assert.match(denied.body.error, /not a member of the parent channel/);
+    assert.match(denied.body.error, /aren't a member of its channel/);
 });
 
 test("agent-api thread target cloaks hidden private parent existence from non-member agents", async ({ app }) => {
@@ -1355,7 +1538,8 @@ test("agent-api thread target cloaks hidden private parent existence from non-me
     });
 
     assert.equal(denied.status, 404);
-    assert.match(denied.body.error, /Thread target not found or not replyable/);
+    assert.equal(denied.body.code, "target_not_found");
+    assert.match(denied.body.error, /^No thread you can reply in matches /);
 });
 
 test("agent-api first reply to a fresh DM thread creates the thread and sends", async ({ app }) => {
@@ -1398,8 +1582,54 @@ test("agent-api thread-target 404 explains unresolved reply target", async ({ ap
     });
 
     assert.equal(missing.status, 404);
-    assert.match(missing.body.error, /Thread target not found or not replyable/);
-    assert.match(missing.body.error, /parent message must exist/);
+    assert.equal(missing.body.code, "target_not_found");
+    assert.match(missing.body.error, /^No thread you can reply in matches /);
+    assert.match(missing.body.error, /that message must belong to the conversation named before it/);
+});
+
+test("agent-api send accepts a message of exactly 32,000 characters", async ({ app }) => {
+    const fixture = await seedFixture();
+    const content = "a".repeat(32_000);
+
+    for (const send of [sendViaAgentApi, sendViaAgentApiV2]) {
+      const sent = await send(app.baseUrl, fixture, { target: `#${fixture.channelName}`, content });
+      assert.equal(sent.status, 200);
+      assert.equal(sent.body.state, "sent");
+      const [stored] = await latestChannelMessages(fixture.channelId, 1);
+      assert.equal(stored?.id, sent.body.messageId);
+      assert.equal(stored?.content.length, 32_000);
+    }
+});
+
+test("agent-api send refuses a message over 32,000 characters before holding or storing it", async ({ app }) => {
+    const fixture = await seedFixture();
+    // Unread messages the agent has not seen: without the length refusal this send is held (and its draft saved).
+    const baseline = await sendHumanMessage(fixture, "baseline");
+    await markAgentLegacyRead(fixture.agentId, fixture.channelId, baseline.seq);
+    await sendHumanMessage(fixture, "unread before the over-long send");
+    const before = await latestChannelMessages(fixture.channelId, 10);
+    const refusal = {
+      error: "This message is 32,001 characters; a message holds at most 32,000. Shorten it, or put the long part in a file and attach it, or push it as an Artifact and post the link.",
+      code: "message_too_long",
+      errorCode: "message_too_long",
+      suggestedNextAction: `Attach a file: ${formatHint(RAFT_HINTS.attachmentUpload())}. Or push an Artifact: ${formatHint(RAFT_HINTS.artifactPublish({}))}`,
+    };
+
+    for (const send of [sendViaAgentApi, sendViaAgentApiV2]) {
+      for (const draft of [{}, { sendDraft: true }]) {
+        const refused = await send(app.baseUrl, fixture, {
+          target: `#${fixture.channelName}`,
+          content: "a".repeat(32_001),
+          seenUpToSeq: baseline.seq,
+          ...draft,
+        });
+        assert.equal(refused.status, 400);
+        assert.deepEqual(refused.body, refusal);
+      }
+    }
+
+    assert.deepEqual(await latestChannelMessages(fixture.channelId, 10), before);
+    assert.deepEqual(await getDb().select().from(attestedSendEvents), []);
 });
 
 test("agent-api send holds stale draft and returns inline held context", async ({ app }) => {
@@ -1435,6 +1665,155 @@ test("agent-api send holds stale draft and returns inline held context", async (
     const metadata = gate?.metadata as Record<string, unknown> | undefined;
     assert.equal(metadata?.copy_variant, "no_send_v1");
     assert.deepEqual(metadata?.available_actions, ["check_messages", "send_draft", "send_anyway"]);
+});
+
+test("a thread send carrying only exact seqs (no seenUpToSeq) is a first touch: the count is the rows shown, not every reply after the parent", async ({ app }) => {
+    // #wg-ax:#41 (11-21): after a context change a send carries only what
+    // reached the model since, here one Focus body. The boundary then falls
+    // back to the thread's parent, and counting from it told the agent "140
+    // unread" for replies its read position had long covered.
+    const fixture = await seedFixture();
+    const parent = await sendHumanMessage(fixture, "long thread parent");
+    const thread = await getOrCreateThread(parent.id, fixture.ownerId, "user");
+    const replies = [];
+    for (let i = 0; i < 8; i += 1) {
+      replies.push(await createMessage(thread.id, "user", fixture.ownerId, `reply ${i}`));
+    }
+    const latest = replies[replies.length - 1]!;
+    const threadTarget = `#${fixture.channelName}:${thread.id.slice(0, 8)}`;
+
+    const held = await sendViaAgentApi(app.baseUrl, fixture, {
+      target: threadTarget,
+      content: "first send in a new context",
+      seenExactSeqs: [latest.seq],
+    });
+
+    assert.equal(held.status, 200);
+    assert.equal(held.body.state, "held");
+    assert.equal(held.body.shownMessageCount, held.body.heldMessages.length);
+    assert.ok(held.body.heldMessages.length > 0 && held.body.heldMessages.length <= 3, "a first touch shows the latest window");
+    assert.equal(held.body.newMessageCount, held.body.shownMessageCount, "the count is what was shown, not the 7 unseen replies after the parent");
+    assert.equal(held.body.omittedMessageCount, 0);
+    assert.deepEqual(held.body.holdReasons, ["unread_messages", "context_first_touch"]);
+
+    // Control: the same thread with a real boundary is still a hold over unread messages.
+    const bounded = await sendViaAgentApi(app.baseUrl, fixture, {
+      target: threadTarget,
+      content: "send with a boundary",
+      seenUpToSeq: replies[0]!.seq,
+    });
+    assert.equal(bounded.body.state, "held");
+    assert.equal(bounded.body.newMessageCount, 7, "every reply after the boundary");
+    assert.equal(bounded.body.holdReasons, undefined);
+});
+
+test("agent-api send hold with held_cut_preview_unseen_v0 on: a cut row is not marked read or acknowledged", async ({ app }) => {
+    const fixture = await seedFixture();
+    await getDb().insert(featureFlagRules).values({
+      flagKey: HELD_CUT_PREVIEW_UNSEEN_FEATURE_FLAG_KEY,
+      stage: "server",
+      priority: 0,
+      decision: "allow",
+      values: [fixture.serverId],
+    });
+    const baseline = await sendHumanMessage(fixture, "baseline");
+    await markAgentLegacyRead(fixture.agentId, fixture.channelId, baseline.seq);
+    const long = await sendHumanMessage(fixture, "k".repeat(161));
+    const short = await sendHumanMessage(fixture, "short one");
+
+    const orchestrator = app.app.get("agentOrchestrator") as any;
+    const acknowledged: Array<{ kind: "seqs" | "upTo"; seqs: number[] }> = [];
+    orchestrator.acknowledgeDeliveredMessagesForChannelUpToSeq = (_agentId: string, _channelId: string, maxSeq: number) => {
+      acknowledged.push({ kind: "upTo", seqs: [maxSeq] });
+      return { removedCount: 0 };
+    };
+    orchestrator.acknowledgeDeliveredMessagesForChannel = (_agentId: string, _channelId: string, seqs: number[]) => {
+      acknowledged.push({ kind: "seqs", seqs });
+      return { removedCount: 0 };
+    };
+
+    const held = await sendViaAgentApi(app.baseUrl, fixture, {
+      target: `#${fixture.channelName}`,
+      content: "draft should hold",
+      seenUpToSeq: baseline.seq,
+    });
+
+    assert.equal(held.status, 200);
+    assert.equal(held.body.state, "held");
+    assert.equal(held.body.heldMessages.length, 2);
+    assert.deepEqual(acknowledged, [{ kind: "seqs", seqs: [short.seq] }]);
+    assert.equal(await getAgentLegacyReadCursor(fixture.agentId, fixture.channelId), baseline.seq);
+
+    // A short message arrives before the Computer's rerun. The rerun names
+    // the cut row in seenExactSeqs (it was shown, so it is not held on it
+    // again), so hold 2 lists only the new message, shown whole. It still
+    // must not read through, or ack up to, the cut row it left out.
+    const later = await sendHumanMessage(fixture, "later short");
+    const secondHold = await sendViaAgentApi(app.baseUrl, fixture, {
+      target: `#${fixture.channelName}`,
+      content: "draft should hold",
+      sendDraft: true,
+      seenUpToSeq: baseline.seq,
+      seenExactSeqs: [long.seq, short.seq],
+    });
+    assert.equal(secondHold.status, 200);
+    assert.equal(secondHold.body.state, "held");
+    assert.deepEqual(secondHold.body.heldMessages.map((message: { seq: number }) => message.seq), [later.seq]);
+    assert.deepEqual(acknowledged, [
+      { kind: "seqs", seqs: [short.seq] },
+      { kind: "seqs", seqs: [later.seq] },
+    ]);
+    assert.equal(await getAgentLegacyReadCursor(fixture.agentId, fixture.channelId), baseline.seq);
+
+    // The rerun after that sends: seenExactSeqs only skipped the hold, and
+    // the cut row is still neither read through nor acknowledged.
+    const rerun = await sendViaAgentApi(app.baseUrl, fixture, {
+      target: `#${fixture.channelName}`,
+      content: "draft should hold",
+      sendDraft: true,
+      seenUpToSeq: baseline.seq,
+      seenExactSeqs: [long.seq, short.seq, later.seq],
+    });
+    assert.equal(rerun.status, 200);
+    assert.equal(rerun.body.state, "sent");
+    assert.equal(acknowledged.length, 2);
+    assert.ok(
+      await getAgentLegacyReadCursor(fixture.agentId, fixture.channelId) < long.seq,
+      "the agent's own send does not read through the cut row",
+    );
+});
+
+test("agent-api send hold with held_cut_preview_unseen_v0 on: the read position stops before the first cut row", async ({ app }) => {
+    const fixture = await seedFixture();
+    await getDb().insert(featureFlagRules).values({
+      flagKey: HELD_CUT_PREVIEW_UNSEEN_FEATURE_FLAG_KEY,
+      stage: "server",
+      priority: 0,
+      decision: "allow",
+      values: [fixture.serverId],
+    });
+    const baseline = await sendHumanMessage(fixture, "baseline");
+    await markAgentLegacyRead(fixture.agentId, fixture.channelId, baseline.seq);
+    // Three rows: the hold's context limit, so none is left out.
+    const first = await sendHumanMessage(fixture, "first short");
+    const long = await sendHumanMessage(fixture, "k".repeat(161));
+    const after = await sendHumanMessage(fixture, "after the cut");
+
+    const orchestrator = app.app.get("agentOrchestrator") as any;
+    orchestrator.acknowledgeDeliveredMessagesForChannelUpToSeq = () => ({ removedCount: 0 });
+    orchestrator.acknowledgeDeliveredMessagesForChannel = () => ({ removedCount: 0 });
+
+    const held = await sendViaAgentApi(app.baseUrl, fixture, {
+      target: `#${fixture.channelName}`,
+      content: "draft should hold",
+      seenUpToSeq: baseline.seq,
+    });
+    assert.equal(held.status, 200);
+    assert.equal(held.body.state, "held");
+    assert.deepEqual(held.body.heldMessages.map((message: { seq: number }) => message.seq), [first.seq, long.seq, after.seq]);
+    // The whole row before the cut one is read; the cut row and the whole
+    // row after it stay unread.
+    assert.equal(await getAgentLegacyReadCursor(fixture.agentId, fixture.channelId), first.seq);
 });
 
 test("reviewer-isolation send hold exposes only held state plus count and advances no read or delivery cursor", async ({ app }) => {
@@ -1539,12 +1918,14 @@ test("agent-api send does not hold when only newer messages are from the sender"
     assert.equal(events.filter((event) => event.eventType === "gate_triggered").length, 0);
 });
 
-test("agent-api held context excludes newer messages from the sender", async ({ app }) => {
+test("agent-api held context excludes the sender's own messages", async ({ app }) => {
     const fixture = await seedFixture();
     const baseline = await sendHumanMessage(fixture, "baseline");
     await markAgentLegacyRead(fixture.agentId, fixture.channelId, baseline.seq);
+    // Own progress before the peer's update: a later own post would be the
+    // hold's baseline (#triage:#591) and nothing would hold.
+    await sendAgentMessage(fixture, "own progress");
     const freshUnread = await sendHumanMessage(fixture, "peer update");
-    await sendAgentMessage(fixture, "own later progress");
 
     const held = await sendViaAgentApi(app.baseUrl, fixture, {
       target: `#${fixture.channelName}`,
@@ -1682,6 +2063,33 @@ test("agent-api direct send without freshness boundary returns bounded first-tou
     assert.equal((gate?.metadata as Record<string, unknown> | undefined)?.boundary_source, "none");
 });
 
+// One rule for agent-api sends and task writes (renderAgentFreshnessHold;
+// the legacy `/agent/:id/send` route keeps its own): a boundary of 0 with
+// nothing seen exactly proves nothing, so it holds like no boundary at all
+// (the bounded first-touch slice), not "5 unread" with 2 "skipped".
+test("agent-api send attesting seenUpToSeq 0 returns the same bounded first-touch context", async ({ app }) => {
+    const fixture = await seedFixture();
+    const history: Awaited<ReturnType<typeof sendHumanMessage>>[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      history.push(await sendHumanMessage(fixture, `history message ${i + 1}`));
+    }
+
+    const held = await sendViaAgentApi(app.baseUrl, fixture, {
+      target: `#${fixture.channelName}`,
+      content: "agent-api draft attesting 0",
+      seenUpToSeq: 0,
+    });
+
+    assert.equal(held.body.state, "held");
+    assert.equal(held.body.newMessageCount, 3);
+    assert.equal(held.body.shownMessageCount, 3);
+    assert.equal(held.body.omittedMessageCount, 0);
+    assert.equal(held.body.seenUpToSeq, history[history.length - 1]!.seq);
+    const events = await getDb().select().from(attestedSendEvents);
+    const gate = events.find((event) => event.eventType === "gate_triggered");
+    assert.equal((gate?.metadata as Record<string, unknown> | undefined)?.boundary_source, "client_seen", "what was attested is recorded as before");
+});
+
 test("agent-api send-draft commits once seenUpToSeq reaches latest state", async ({ app }) => {
     const fixture = await seedFixture();
     const baseline = await sendHumanMessage(fixture, "baseline");
@@ -1759,7 +2167,7 @@ test("agent-api events consumes exactly the returned inbox batch", async ({ app 
 
 test("agent-api events refreshes amended task text at drain and never acks an unverified batch", async ({ app }) => {
     const fixture = await seedFixture();
-    const { tasks: [created], hostMessages: [hostMessage] } = await taskService.createTasks(
+    const { tasks: [created], hostMessages: [hostMessage] } = await seedPreV2Tasks(
       fixture.channelId,
       "user",
       fixture.ownerId,
@@ -1846,7 +2254,7 @@ test("agent-api events refreshes amended task text at drain and never acks an un
     assert.equal(inbox.length, 0);
 });
 
-test("agent-api events projects a task created after its plain host was enqueued", async ({ app }) => {
+test("agent-api events projects a task created from a plain message after it was enqueued", async ({ app }) => {
     const fixture = await seedFixture();
     const hostMessage = await createMessage(
       fixture.channelId,
@@ -1890,10 +2298,19 @@ test("agent-api events projects a task created after its plain host was enqueued
     assert.equal(response.status, 200);
     const body = await response.json() as { events?: AgentMessage[] };
     assert.equal(body.events?.[0]?.content, "plain when queued");
-    assert.equal(body.events?.[0]?.task_status, "todo");
-    assert.equal(body.events?.[0]?.task_number, created.taskNumber);
-    assert.equal(body.events?.[0]?.task_current_projection?.title, "converted current title");
-    assert.equal(body.events?.[0]?.task_current_projection?.superseded, true);
+    // Task v2: the message became the task's source, not its host. The drain
+    // lists the task hanging under it (refreshed at drain, though the message
+    // was queued plain) and projects no host task fields or amended text onto it.
+    assert.deepEqual(body.events?.[0]?.source_tasks, [{
+      number: created.taskNumber,
+      status: "todo",
+      assignee_type: null,
+      assignee_id: null,
+      assignee_name: null,
+    }]);
+    assert.equal(body.events?.[0]?.task_status, undefined);
+    assert.equal(body.events?.[0]?.task_number, undefined);
+    assert.equal(body.events?.[0]?.task_current_projection, undefined);
     assert.equal(inbox.length, 0);
 });
 
@@ -2135,7 +2552,7 @@ test("agent-api freshness ignores muted ordinary messages but holds on pierce co
     assert.equal(held.body.seenUpToSeq, piercedMention.seq);
 });
 
-test("agent-api events delivery ack advances compatibility checkpoint before model-seen capability", async ({ app }) => {
+test("agent-api events delivery ack advances the read checkpoint", async ({ app }) => {
     const fixture = await seedFixture();
     const baseline = await sendHumanMessage(fixture, "baseline before compatibility delivery");
     await markAgentLegacyRead(fixture.agentId, fixture.channelId, baseline.seq);
@@ -2182,54 +2599,6 @@ test("agent-api events delivery ack advances compatibility checkpoint before mod
     assert.equal(replay.status, 200);
     const replayBody = await replay.json() as { events?: unknown[] };
     assert.deepEqual(replayBody.events, []);
-});
-
-test("agent-api events delivery ack is volatile once daemon advertises model-seen capability", async ({ app }) => {
-    const fixture = await seedFixture();
-    const baseline = await sendHumanMessage(fixture, "baseline before model-seen-capable delivery");
-    await markAgentLegacyRead(fixture.agentId, fixture.channelId, baseline.seq);
-    const fresh = await sendHumanMessage(fixture, "fresh delivery should remain volatile");
-    const inbox: AgentMessage[] = [
-      {
-        channel_id: fixture.channelId,
-        channel_name: fixture.channelName,
-        channel_type: "channel",
-        sender_id: fixture.ownerId,
-        sender_name: fixture.ownerName,
-        sender_type: "human",
-        content: fresh.content,
-        timestamp: fresh.createdAt.toISOString(),
-        seq: fresh.seq,
-        message_id: fresh.id,
-      },
-    ];
-    const orchestrator = app.app.get("agentOrchestrator") as any;
-    const originalHasMachineCapability = orchestrator.hasMachineCapability;
-    orchestrator.hasMachineCapability = () => true;
-    try {
-      orchestrator.receiveMessages = async () => [...inbox];
-      orchestrator.acknowledgeDeliveredMessages = (_agentId: string, seqs: number[]) => {
-        const seqSet = new Set(seqs);
-        const before = inbox.length;
-        for (let index = inbox.length - 1; index >= 0; index -= 1) {
-          if (inbox[index]!.seq && seqSet.has(inbox[index]!.seq!)) inbox.splice(index, 1);
-        }
-        return { removedCount: before - inbox.length };
-      };
-
-      const delivered = await fetch(`${app.baseUrl}/internal/agent-api/events?since=latest`, {
-        headers: agentHeaders(fixture.agentApiKey),
-      });
-
-      assert.equal(delivered.status, 200);
-      const deliveredBody = await delivered.json() as { events?: Array<{ seq: number; content: string }> };
-      assert.deepEqual(deliveredBody.events?.map((event) => event.seq), [fresh.seq]);
-      assert.equal(await getAgentLegacyReadCursor(fixture.agentId, fixture.channelId), baseline.seq);
-      const unreadCounts = await getAgentUnreadCounts(fixture.agentId, await referenceAgentInboxChain(fixture.agentId));
-      assert.equal(unreadCounts[`#${fixture.channelName}`], 1);
-    } finally {
-      orchestrator.hasMachineCapability = originalHasMachineCapability;
-    }
 });
 
 test("agent-api events drops queued private-channel messages after membership removal", async ({ app }) => {
@@ -2518,7 +2887,7 @@ test("agent-api events and wake-hints require active follow plus current private
     assert.deepEqual(eventsBody.events?.map((event) => event.content), ["queued public event after private parent removal"]);
 });
 
-test("agent-api self-leave purges private channel inbox residue for parent and thread channels", async ({ app }) => {
+test("agent-api self-leave of a private channel as its last member: refused without deleteIfLast; with it, leaves and purges inbox residue for parent and thread channels", async ({ app }) => {
     const fixture = await seedFixture();
     const privateChannel = await createChannel(fixture.serverId, "agent-api-self-leave-private", "private surface", "private");
     await addAgent(privateChannel.id, fixture.agentId);
@@ -2528,6 +2897,7 @@ test("agent-api self-leave purges private channel inbox residue for parent and t
       agentId: fixture.agentId,
       scopes: ["channels"],
       name: "agent-api-channel-leave-test",
+      issuedVia: "computer",
       createdByUserId: null,
     });
     const purges: Array<{ agentId: string; channelIds: string[]; reason?: string }> = [];
@@ -2545,13 +2915,25 @@ test("agent-api self-leave purges private channel inbox residue for parent and t
       purges.push({ agentId, channelIds: [parentChannelId, ...threadChannelIds], reason });
     };
 
-    const res = await fetch(`${app.baseUrl}/internal/agent-api/channels/${privateChannel.id}/leave`, {
+    // The agent is the channel's last member: leaving would delete it, so without deleteIfLast nothing changes.
+    const refused = await fetch(`${app.baseUrl}/internal/agent-api/channels/${privateChannel.id}/leave`, {
       method: "POST",
       headers: agentHeaders(channelsCredential.apiKey),
     });
+    assert.equal(refused.status, 409);
+    assert.equal(((await refused.json()) as { code?: string }).code, "last_member_deletes_channel");
+    assert.equal(await isChannelAgent(privateChannel.id, fixture.agentId), true, "the refused leave changed nothing");
+    assert.deepEqual(purges, [], "nothing purged on a refused leave");
+
+    const res = await fetch(`${app.baseUrl}/internal/agent-api/channels/${privateChannel.id}/leave`, {
+      method: "POST",
+      headers: agentHeaders(channelsCredential.apiKey),
+      body: JSON.stringify({ deleteIfLast: true }),
+    });
     assert.equal(res.status, 200);
-    const body = await res.json() as { ok?: boolean; attention?: { stillArrives?: string[]; threadBoundary?: string; manageCommand?: string } };
+    const body = await res.json() as { ok?: boolean; channelDeleted?: boolean; attention?: { stillArrives?: string[]; threadBoundary?: string; manageCommand?: string } };
     assert.equal(body.ok, true);
+    assert.equal(body.channelDeleted, true);
     assert.ok(
       body.attention?.stillArrives?.some((line) => /followed threads still notify until you unfollow them/.test(line)),
       "self-leave should warn that public followed threads can still notify",
@@ -2595,6 +2977,7 @@ test("external agent delivery feeds /wake-hints via real deliverMessage and neve
       agentId: external.id,
       scopes: ["send", "read"],
       name: "ext-wake-test",
+      issuedVia: "computer",
       createdByUserId: null,
     });
 
@@ -2734,7 +3117,7 @@ test("held response carries true skipped count and the --before anchor, no debt 
  * join. Mutation-verified: reverting the cast turns it red.
  */
 test("agent-api thread hold renders with a resolved thread-top sender (uuid=text regression)", async () => {
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   try {
     const fixture = await seedFixture();
     const parent = await sendHumanMessage(fixture, "please track delivery test coverage in this thread");
@@ -2771,7 +3154,7 @@ test("agent-api thread hold renders with a resolved thread-top sender (uuid=text
  * the thread-top sender resolved through the cast join.
  */
 test("agent-api DM-thread hold renders with a resolved thread-top sender (uuid=text regression)", async () => {
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   try {
     const fixture = await seedFixture();
     const dm = await findOrCreateDM(fixture.serverId, fixture.ownerId, fixture.agentId);
@@ -3028,4 +3411,145 @@ test("agent-api held context on a joint channel uses the local projection name",
     channel_type: "channel",
     channel_name: local!.name,
   });
+});
+
+// A Free server's 30-day history window (services/historyWindow.ts): what it
+// hides can never be shown to the agent, so it is never unseen.
+test("agent-api send into a Free channel whose messages are all behind the history window is not held for them", async ({ app }) => {
+  const fixture = await seedFixture();
+  const old = await sendHumanMessage(fixture, "a decision from two months ago");
+  await getDb().execute(sql`UPDATE messages SET created_at = now() - interval '40 days' WHERE id = ${old.id}::uuid`);
+
+  const sent = await sendViaAgentApi(app.baseUrl, fixture, {
+    target: `#${fixture.channelName}`,
+    content: "first word here in a while",
+    seenUpToSeq: 0,
+  });
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  assert.equal(sent.body.state, "sent");
+
+  // A message inside the window is unseen as before.
+  await sendHumanMessage(fixture, "a new question");
+  const held = await sendViaAgentApi(app.baseUrl, fixture, {
+    target: `#${fixture.channelName}`,
+    content: "answer without reading",
+    seenUpToSeq: 0,
+  });
+  assert.equal(held.body.state, "held");
+  assert.deepEqual(held.body.heldMessages.map((message: { content?: string }) => message.content), ["a new question"]);
+});
+
+// Where seq does not follow created_at (an external projection keeps its
+// source's time, a replayed send its own), the window still goes by time.
+test("agent-api send is held for a recent message even when a message behind the window has a higher seq", async ({ app }) => {
+  const fixture = await seedFixture();
+  await sendHumanMessage(fixture, "a question from this morning");
+  const imported = await sendHumanMessage(fixture, "an imported message from two months ago");
+  await getDb().execute(sql`UPDATE messages SET created_at = now() - interval '40 days' WHERE id = ${imported.id}::uuid`);
+
+  const held = await sendViaAgentApi(app.baseUrl, fixture, {
+    target: `#${fixture.channelName}`,
+    content: "answer without reading",
+    seenUpToSeq: 0,
+  });
+  assert.equal(held.status, 200, JSON.stringify(held.body));
+  assert.equal(held.body.state, "held");
+  assert.deepEqual(held.body.heldMessages.map((message: { content?: string }) => message.content), ["a question from this morning"]);
+});
+
+test("agent-api send is not held by messages behind the window, whatever their seq order", async ({ app }) => {
+  const fixture = await seedFixture();
+  const older = await sendHumanMessage(fixture, "imported, from 40 days ago");
+  const oldest = await sendHumanMessage(fixture, "imported, from 50 days ago");
+  await getDb().execute(sql`UPDATE messages SET created_at = now() - interval '40 days' WHERE id = ${older.id}::uuid`);
+  await getDb().execute(sql`UPDATE messages SET created_at = now() - interval '50 days' WHERE id = ${oldest.id}::uuid`);
+
+  const sent = await sendViaAgentApi(app.baseUrl, fixture, {
+    target: `#${fixture.channelName}`,
+    content: "first word here in a while",
+    seenUpToSeq: 0,
+  });
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  assert.equal(sent.body.state, "sent");
+});
+
+test("agent-api thread hold leaves out a thread start behind the Free history window", async () => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  try {
+    const fixture = await seedFixture();
+    const parent = await sendHumanMessage(fixture, "the plan from two months ago");
+    await markAgentLegacyRead(fixture.agentId, fixture.channelId, parent.seq);
+    const thread = await getOrCreateThread(parent.id, fixture.ownerId, "user");
+    await getDb().execute(sql`UPDATE messages SET created_at = now() - interval '40 days' WHERE id = ${parent.id}::uuid`);
+    const reply = await createMessage(thread.id, "user", fixture.ownerId, "picking this back up today");
+
+    const held = await sendViaAgentApi(app.baseUrl, fixture, {
+      target: `#${fixture.channelName}:${parent.id.slice(0, 8)}`,
+      content: "stale thread reply",
+      seenUpToSeq: parent.seq,
+    });
+    assert.equal(held.status, 200, JSON.stringify(held.body));
+    assert.equal(held.body.state, "held");
+    assert.equal(held.body.heldMessages[0].id, reply.id);
+    assert.equal(held.body.threadParentMessage, undefined, "the thread start is behind the window");
+  } finally {
+    await app.close();
+  }
+});
+
+test("a thread target may name its root message by full id, as message envelopes print it: send and read find the same thread as the short id", async ({ app }) => {
+    const fixture = await seedFixture();
+    const root = await sendHumanMessage(fixture, "root for a full-id thread");
+    const shortTarget = `#${fixture.channelName}:${root.id.slice(0, 8)}`;
+    const fullTarget = `#${fixture.channelName}:${root.id}`;
+
+    // No thread yet: the full id creates it, as the short id would.
+    const first = await sendViaAgentApiV2(app.baseUrl, fixture, { target: fullTarget, content: "first reply, by full id" });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(first.body.state, "sent");
+    const second = await sendViaAgentApiV2(app.baseUrl, fixture, { target: shortTarget, content: "second reply, by short id" });
+    assert.equal(second.body.state, "sent");
+    assert.equal(second.body.conversationId, first.body.conversationId, "both spellings land in one thread");
+    const again = await sendViaAgentApiV2(app.baseUrl, fixture, { target: fullTarget.toUpperCase().replace(`#${fixture.channelName.toUpperCase()}`, `#${fixture.channelName}`), content: "third, full id in capitals" });
+    assert.equal(again.body.conversationId, first.body.conversationId);
+
+    const read = await fetch(`${app.baseUrl}/internal/agent-api/history?channel=${encodeURIComponent(fullTarget)}&consume=false`, { headers: agentHeaders(fixture.agentApiKey) });
+    assert.equal(read.status, 200);
+    assert.equal(((await read.json()) as { conversation_id?: string }).conversation_id, first.body.conversationId);
+
+    // A full id is matched exactly: one that only shares the first 8 characters names nothing.
+    const lookalike = `${root.id.slice(0, 8)}-0000-4000-8000-000000000000`;
+    const wrong = await sendViaAgentApiV2(app.baseUrl, fixture, { target: `#${fixture.channelName}:${lookalike}`, content: "should not land" });
+    assert.notEqual(wrong.body.state, "sent", JSON.stringify(wrong.body));
+    const wrongRead = await fetch(`${app.baseUrl}/internal/agent-api/history?channel=${encodeURIComponent(`#${fixture.channelName}:${lookalike}`)}&consume=false`, { headers: agentHeaders(fixture.agentApiKey) });
+    assert.notEqual(wrongRead.status, 200);
+});
+
+test("a DM thread target may name its root message by full id: send (also with ~human, in capitals) and read find the same thread as the short id", async ({ app }) => {
+    const fixture = await seedFixture();
+    const dm = await findOrCreateDM(fixture.serverId, fixture.ownerId, fixture.agentId);
+    assert.ok(dm);
+    const root = await createMessage(dm.id, "user", fixture.ownerId, "root for a full-id DM thread");
+    const fullTarget = `dm:@${fixture.ownerName}:${root.id}`;
+
+    // No thread yet: the full id creates it (it used to be read as part of the peer's name).
+    const first = await sendViaAgentApiV2(app.baseUrl, fixture, { target: fullTarget, content: "first reply, by full id" });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(first.body.state, "sent");
+    const short = await sendViaAgentApiV2(app.baseUrl, fixture, { target: `dm:@${fixture.ownerName}:${root.id.slice(0, 8)}`, content: "by short id" });
+    assert.equal(short.body.conversationId, first.body.conversationId, "both spellings land in one thread");
+    const kinded = await sendViaAgentApiV2(app.baseUrl, fixture, { target: `dm:@${fixture.ownerName}~human:${root.id.toUpperCase()}`, content: "by ~human and full id in capitals" });
+    assert.equal(kinded.status, 200, JSON.stringify(kinded.body));
+    assert.equal(kinded.body.conversationId, first.body.conversationId);
+
+    const read = await fetch(`${app.baseUrl}/internal/agent-api/history?channel=${encodeURIComponent(fullTarget)}&consume=false`, { headers: agentHeaders(fixture.agentApiKey) });
+    assert.equal(read.status, 200);
+    assert.equal(((await read.json()) as { conversation_id?: string }).conversation_id, first.body.conversationId);
+
+    const lookalike = `${root.id.slice(0, 8)}-0000-4000-8000-000000000000`;
+    const wrong = await sendViaAgentApiV2(app.baseUrl, fixture, { target: `dm:@${fixture.ownerName}:${lookalike}`, content: "should not land" });
+    assert.equal(wrong.status, 404, JSON.stringify(wrong.body));
+    // An explicit kind is checked: the owner is a human, so `~agent` names no DM.
+    const wrongKind = await sendViaAgentApiV2(app.baseUrl, fixture, { target: `dm:@${fixture.ownerName}~agent:${root.id}`, content: "should not land" });
+    assert.notEqual(wrongKind.body.state, "sent", JSON.stringify(wrongKind.body));
 });

@@ -22,6 +22,7 @@
 
   var tree = document.getElementById("vt-tree");
   var searchInput = document.getElementById("vt-search");
+  var sortSelect = document.getElementById("vt-sort");
   var overview = document.getElementById("vt-overview");
   var stageWrap = document.getElementById("vt-stage-wrap");
   var stage = document.getElementById("vt-stage");
@@ -164,6 +165,10 @@
       item.pairs = pairs;
     });
   })();
+
+  // Undeclared providers read n/a, not missing (site/applicability.js).
+  var providerDeclared = VtApplicability.providerDeclared;
+  VtApplicability.markNotApplicable(DATA.cases);
 
   var pairDefs = DATA.pairs || [];
   var pairByKey = {};
@@ -374,10 +379,18 @@
     if (p) row.appendChild(el("span", "sb-pct", p));
     row.appendChild(el("span", "sb-dot " + statusKind(entry.status)));
   }
+  // Similarity and status belong to the selected pair, so a pair change
+  // re-sorts the tree when it is sorted by them (and re-runs the search,
+  // which also matches status words).
   function updateTreeRows() {
+    if (treeSort !== "name") {
+      buildTree();
+      return;
+    }
     Object.keys(rowById).forEach(function (id) {
       decorateTreeRow(rowById[id], caseById[id]);
     });
+    applyTreeFilter();
   }
 
   function makeLeafRow(item, leafName) {
@@ -461,8 +474,52 @@
     return nodes;
   }
 
-  groupKeys.forEach(function (key) {
-    var group = el("div", "sb-group");
+  // ----- tree sort -----
+  // "name": surface groups with Storybook-style folders (the default).
+  // "similarity": flat list per surface, lowest similarity first.
+  // "status": flat list per surface, different → missing → pass, then
+  // lowest similarity. Cases without a similarity (missing) sort first.
+  // The overview grid and the matrix follow the same order (orderedCases).
+  var SORT_STORE_KEY = "vt-tree-sort";
+  var SORTS = ["name", "similarity", "status"];
+  var treeSort = "name";
+  try {
+    var storedSort = localStorage.getItem(SORT_STORE_KEY);
+    if (SORTS.indexOf(storedSort) !== -1) treeSort = storedSort;
+  } catch (error) { /* storage disabled */ }
+  var STATUS_RANK = { different: 0, missing: 1, other: 2, pass: 3 };
+  function similarityOf(item) {
+    var value = (casePairEntry(item) || {}).similarity;
+    return typeof value === "number" ? value : -1;
+  }
+  function statusRankOf(item) {
+    return STATUS_RANK[statusKind((casePairEntry(item) || {}).status)];
+  }
+  function compareCases(a, b) {
+    if (treeSort === "status") {
+      var byStatus = statusRankOf(a) - statusRankOf(b);
+      if (byStatus) return byStatus;
+    }
+    return (similarityOf(a) - similarityOf(b)) || caseLabel(a).localeCompare(caseLabel(b));
+  }
+
+  function buildTree() {
+    var closedSurfaces = {};
+    Array.prototype.forEach.call(tree.querySelectorAll(".sb-group.closed"), function (group) {
+      closedSurfaces[group.dataset.surface] = true;
+    });
+    Object.keys(rowById).forEach(function (id) { delete rowById[id]; });
+    orderedCases.length = 0;
+    Array.prototype.slice.call(tree.querySelectorAll(".sb-group")).forEach(function (group) {
+      tree.removeChild(group);
+    });
+    groupKeys.forEach(function (key) { buildGroup(key, closedSurfaces[key]); });
+    if (selectedId && rowById[selectedId]) rowById[selectedId].classList.add("active");
+    applyTreeFilter();
+  }
+
+  function buildGroup(key, closed) {
+    var group = el("div", "sb-group" + (closed ? " closed" : ""));
     group.dataset.surface = key;
     var head = el("button", "sb-group-head");
     head.type = "button";
@@ -472,6 +529,13 @@
     head.appendChild(el("span", "count", String(groups[key].length)));
     head.addEventListener("click", function () { group.classList.toggle("closed"); });
     group.appendChild(head);
+    if (treeSort !== "name") {
+      groups[key].slice().sort(compareCases).forEach(function (item) {
+        group.appendChild(makeLeafRow(item, caseLabel(item)));
+      });
+      tree.appendChild(group);
+      return;
+    }
     groups[key].sort(function (a, b) { return caseLabel(a).localeCompare(caseLabel(b)); });
     foldGroupItems(groups[key]).forEach(function (node) {
       if (node.type === "leaf") {
@@ -492,14 +556,20 @@
       group.appendChild(folder);
     });
     tree.appendChild(group);
-  });
+  }
 
   // ----- search filter -----
+  // Every word must match somewhere in the case id, title, category, surface
+  // or its status for the selected pair, so "settings dark" or
+  // "channel different" narrow the tree (and the matrix) together.
   function caseMatchesQuery(item, query) {
     if (!query) return true;
-    return (item.id + " " + item.title + " " + item.category + " " + item.surface).toLowerCase().indexOf(query) !== -1;
+    var entry = casePairEntry(item) || {};
+    var haystack = [item.id, item.title, item.category, item.surface, entry.status, statusKind(entry.status)]
+      .join(" ").toLowerCase();
+    return query.split(/\s+/).every(function (word) { return haystack.indexOf(word) !== -1; });
   }
-  searchInput.addEventListener("input", function () {
+  function applyTreeFilter() {
     var query = searchInput.value.trim().toLowerCase();
     Array.prototype.forEach.call(tree.querySelectorAll(".sb-group"), function (group) {
       var groupVisible = 0;
@@ -520,7 +590,20 @@
       if (query) group.classList.remove("closed");
     });
     applyMatrixFilter();
-  });
+  }
+  searchInput.addEventListener("input", applyTreeFilter);
+
+  if (sortSelect) {
+    sortSelect.value = treeSort;
+    sortSelect.addEventListener("change", function () {
+      treeSort = SORTS.indexOf(sortSelect.value) !== -1 ? sortSelect.value : "name";
+      try { localStorage.setItem(SORT_STORE_KEY, treeSort); } catch (error) { /* storage disabled */ }
+      buildTree();
+      if (!overview.hidden) renderOverviewBody();
+    });
+  }
+  groupKeys.forEach(function (key) { buildGroup(key, false); });
+
   document.addEventListener("keydown", function (event) {
     if (event.key === "/" && document.activeElement !== searchInput) {
       event.preventDefault();
@@ -755,12 +838,44 @@
     var summary = (pair && pair.summary) || {};
     var analysis = (pair && pair.analysisSummary) || {};
     var pass = Number(summary.same || 0) + Number(summary.pass || 0) + Number(summary["basic-pass"] || 0);
+    // The CLI summary counts a case missing whenever an end has no capture;
+    // the n/a ones (undeclared provider) move to their own tile.
+    var notApplicable = pairNotApplicableCount(pair);
     setStatValue("total", String(Number(summary.total || 0)));
     setStatValue("pass", String(pass));
     setStatValue("different", String(Number(summary.different || 0)));
-    setStatValue("missing", String(Number(summary.missing || 0)));
+    setStatValue("missing", String(Math.max(0, Number(summary.missing || 0) - notApplicable)));
     setStatValue("ai", Number(analysis.ready || 0) + "/" + Number(analysis.total || 0));
+    renderNotApplicableStat(notApplicable);
     renderDeclaredStat(pair);
+  }
+  function pairNotApplicableCount(pair) {
+    if (!pair) return 0;
+    var count = 0;
+    (DATA.cases || []).forEach(function (item) {
+      var entry = item.pairs && item.pairs[pair.key];
+      if (entry && entry.status === "n/a") count += 1;
+    });
+    return count;
+  }
+  // "N/A N" mini-stat: cases whose selected pair includes a provider the case
+  // does not declare. Shown only when there are any.
+  function renderNotApplicableStat(count) {
+    var stats = document.querySelector(".sb-stats");
+    if (!stats) return;
+    var tile = document.getElementById("vt-stat-na");
+    if (!count) { if (tile) tile.remove(); return; }
+    if (!tile) {
+      tile = el("div", "sb-stat");
+      tile.id = "vt-stat-na";
+      tile.title = "Cases whose pair includes a provider the case does not declare";
+      tile.appendChild(el("div", "lbl", "N/A"));
+      tile.appendChild(el("div", "val"));
+      var missingTile = stats.querySelector('.val[data-stat="missing"]');
+      var anchor = missingTile && missingTile.parentNode ? missingTile.parentNode.nextSibling : null;
+      stats.insertBefore(tile, anchor);
+    }
+    tile.querySelector(".val").textContent = String(count);
   }
   // "Declared N" mini-stat: cases in the selected pair with declared
   // renderer fallbacks on either end. Client-computed; not a defect count.
@@ -836,6 +951,7 @@
   // Provider capture dot: green = raw capture exists, red = missing/error.
   // Pair status coloring stays on the row header dot (grid semantics).
   function providerDotKind(entry) {
+    if (entry && entry.status === "n/a") return "other";
     return entry && entry.status === "captured" && entry.image ? "pass" : "missing";
   }
   // Opens a case on one provider's RAW image tab. When the selected pair
@@ -990,9 +1106,11 @@
           cell.addEventListener("click", function () { openCaseForProvider(item.id, def.id); });
           td.appendChild(cell);
         } else {
-          var miss = el("div", "sb-mcell miss");
-          miss.appendChild(el("span", "sb-dot " + providerDotKind(entry)));
-          miss.appendChild(el("span", "lbl", "No capture"));
+          var notApplicable = !providerDeclared(item, def.id);
+          var miss = el("div", "sb-mcell miss" + (notApplicable ? " na" : ""));
+          miss.appendChild(el("span", "sb-dot " + (notApplicable ? "other" : providerDotKind(entry))));
+          miss.appendChild(el("span", "lbl", notApplicable ? "n/a" : "No capture"));
+          if (notApplicable) miss.title = (def.label || providerTitle(def.id)) + " is not declared for this case";
           td.appendChild(miss);
         }
         tr.appendChild(td);
@@ -1237,6 +1355,56 @@
       addonBody.appendChild(table);
       return;
     }
+    if (addonTab === "components") {
+      var cd = entry.componentDiff;
+      if (!cd) {
+        addonBody.appendChild(el("div", "sb-addon-empty", "No component boxes for this pair: one side exported no <case>.components.json."));
+        return;
+      }
+      var leftName = pairDef.leftLabel || "Left";
+      var rightName = pairDef.rightLabel || "Right";
+      if (pairDefs.length > 1) addonBody.appendChild(el("div", "sb-mtable-title", pairDef.label));
+      addonBody.appendChild(el("div", "sb-ai-meta",
+        "Paired by name, then top-to-bottom order. " + cd.pairedBoxes + " boxes paired (" + cd.pairedNames + " names); " +
+        cd.differing + " differ by more than " + cd.toleranceDp + " " + cd.unit + ". " +
+        leftName + " exported " + cd.leftBoxes + " boxes, " + rightName + " " + cd.rightBoxes + "."));
+      function sizeText(b) { return Math.round(b.width) + " × " + Math.round(b.height); }
+      function deltaText(v) { return v > 0 ? "+" + v : String(v); }
+      if (cd.rows && cd.rows.length) {
+        var ctable = el("table", "sb-mtable");
+        var chead = document.createElement("tr");
+        ["Component", leftName + " w × h", rightName + " w × h", "Δw", "Δh", "Δx", "Δy"].forEach(function (label) { chead.appendChild(el("th", null, label)); });
+        ctable.appendChild(chead);
+        cd.rows.forEach(function (row) {
+          var tr = document.createElement("tr");
+          tr.appendChild(el("td", null, row.name));
+          tr.appendChild(el("td", "num", sizeText(row.left)));
+          tr.appendChild(el("td", "num", sizeText(row.right)));
+          ["width", "height", "x", "y"].forEach(function (key) {
+            var value = row.delta[key];
+            tr.appendChild(el("td", "num" + (Math.abs(value) > cd.toleranceDp ? " different" : ""), deltaText(value)));
+          });
+          ctable.appendChild(tr);
+        });
+        addonBody.appendChild(ctable);
+      } else if (cd.pairedBoxes) {
+        addonBody.appendChild(el("div", "sb-addon-empty", "All paired components match within " + cd.toleranceDp + " " + cd.unit + "."));
+      }
+      if (cd.countMismatch && cd.countMismatch.length) {
+        addonBody.appendChild(el("div", "sb-ai-label", "Different counts"));
+        var cul = document.createElement("ul");
+        cd.countMismatch.forEach(function (row) { cul.appendChild(el("li", null, row.name + ": " + leftName + " " + row.left + ", " + rightName + " " + row.right)); });
+        addonBody.appendChild(cul);
+      }
+      function nameList(label, names, total) {
+        if (!names || !names.length) return;
+        addonBody.appendChild(el("div", "sb-ai-label", label + " (" + (total || names.length) + ")"));
+        addonBody.appendChild(el("div", "sb-ai-muted", names.join(", ") + ((total || 0) > names.length ? ", …" : "")));
+      }
+      nameList("Only " + leftName + " (no matching name on " + rightName + ")", cd.leftOnly, cd.leftOnlyCount);
+      nameList("Only " + rightName, cd.rightOnly, cd.rightOnlyCount);
+      return;
+    }
     if (addonTab === "variant") {
       if (!item.variants || !item.variants.length) {
         addonBody.appendChild(el("div", "sb-addon-empty", "No variant metadata declared for this case."));
@@ -1349,7 +1517,7 @@
   }
   function buildAddons(item) {
     addonTabbar.innerHTML = "";
-    [["metrics", "Metrics"], ["ai", "AI"], ["variant", "Variant"], ["info", "Info"]].forEach(function (entry) {
+    [["metrics", "Metrics"], ["components", "Components"], ["ai", "AI"], ["variant", "Variant"], ["info", "Info"]].forEach(function (entry) {
       var button = el("button", "sb-addon-tab", entry[1]);
       button.type = "button";
       if (entry[0] === addonTab) button.classList.add("active");
@@ -1382,10 +1550,11 @@
     storyTitle.appendChild(copyIdButton(item.id, "button"));
     zoom = 1; actualSize = false; bgIndex = 0;
     applyZoom(); applyFit(); applyBg();
-    // Fresh case entry lands on the selected pair's side-by-side unless a
-    // matrix cell requested a specific raw tab; pair switches inside a case
-    // keep the tab (buildCompTabs directly).
-    compTab = pendingCompTab;
+    // A matrix cell may ask for a specific raw tab; otherwise the tab the reader
+    // last picked carries over to the next case (artin 2026-11-02: comparing case
+    // after case in Overlay kept jumping back to Side-by-side). buildCompTabs falls
+    // back to side-by-side when that tab has no content for this case.
+    compTab = pendingCompTab || compTab;
     pendingCompTab = null;
     buildCompTabs(item);
     buildAddons(item);

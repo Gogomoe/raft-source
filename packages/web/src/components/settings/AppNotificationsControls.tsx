@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useEffectEvent, useMemo, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, FocusEvent } from "react";
 import { useIntl } from "react-intl";
-import type { IntlShape } from "react-intl";
+import ExperimentalBadge from "../ui/ExperimentalBadge";
 import {
   APP_NOTIFICATION_EVENT_GROUPS,
   APP_NOTIFICATION_GROUPS,
@@ -10,62 +10,33 @@ import type {
   AppNotificationEvent,
   AppNotificationGroup,
 } from "@botiverse/raft-shared";
-import { Bell, Check, Copy, KeyRound, RotateCw } from "lucide-react";
-import { Badge, Card, Switch, Button, Table, TableHeader, TableBody, TableRow, TableHead, Input, Separator, ListRow, ListRowBody, ListRowDescription, ListRowTitle } from "@botiverse/raft-ui";
+import { AlertTriangle, Bell, Check, Copy, KeyRound, RefreshCw } from "lucide-react";
+import { apiErrorMessage, statusBadge } from "./appNotificationsHelpers";
+import { Badge, Card, Checkbox, Button, Field, FieldItem, FieldLabel, Table, TableHeader, TableBody, TableRow, TableHead, Input, Separator } from "@botiverse/raft-ui";
 import api from "../../api/client";
+import { isSecondFactorStepUpCancelled, withSecondFactorStepUp } from "./secondFactorStepUp";
+import { appActionEndpointChangedCurrent, changedActionEndpoint, expectedActionEndpointBody, expectedAppPermissionsBody, isAppPermissionsChangedError, isExpectedPermissionsRequiredError, readAppActionEndpoint } from "../../lib/appPermissionExpectation";
+import type { AppActionEndpoint } from "../../lib/appPermissionExpectation";
+import { appPermissionUpdateChange } from "../../lib/appPermissionUpdateChange";
+import { AppPromptTextBlock } from "../integrations/AppPromptText";
+import { AppUpdatePending } from "../../features/apps/AppUpdatePending";
+import type { AppUpdateReviewApp } from "../../features/apps/AppUpdateReviewDialog";
+import { NO_PERMISSION_CHANGE } from "../../features/apps/appUpdateReview";
+import type { AppUpdateReview } from "../../features/apps/appUpdateReview";
+import { expectedTextRevisionBody, appTextChangedCurrent, readInstalledAppPromptTextState } from "../../lib/appPromptText";
 import Banner from "../ui/Banner";
+import ConfirmDialog from "../ConfirmDialog";
 import SectionEyebrow from "../ui/SectionEyebrow";
 import { AppNotificationGroupCheckbox } from "./AppNotificationGroupCheckbox";
 import { AppNotificationEventCheckbox } from "./AppNotificationEventCheckbox";
 import { AppPermissionAccessRow } from "./AppPermissionAccessRow";
-import type { MessageId } from "../../i18n/messages";
+import { ALL_APP_NOTIFICATION_EVENTS as ALL_EVENTS, APP_NOTIFICATION_GROUP_META as GROUP_META, appNotificationEventLabel, permissionGroupLabel } from "./appNotificationSelection";
+import type { AppNotificationSelection } from "./appNotificationSelection";
+import { SETTING_SAVED_MS } from "./ImmediateSetting";
 
-// Holds catalog IDS, not display text: module scope cannot call formatMessage.
-// Call sites format. Same shape as the sub-batch F distribution helpers.
-const GROUP_META: Record<AppNotificationGroup, { labelId: MessageId; summaryId: MessageId }> = {
-  server: { labelId: "settings.connectedApps.appNotifications.group.server.label", summaryId: "settings.connectedApps.appNotifications.group.server.summary" },
-  agent: { labelId: "settings.connectedApps.appNotifications.group.agent.label", summaryId: "settings.connectedApps.appNotifications.group.agent.summary" },
-  channel: { labelId: "settings.connectedApps.appNotifications.group.channel.label", summaryId: "settings.connectedApps.appNotifications.group.channel.summary" },
-  computer: { labelId: "settings.connectedApps.appNotifications.group.computer.label", summaryId: "settings.connectedApps.appNotifications.group.computer.summary" },
-  agent_reminder_write: { labelId: "settings.connectedApps.appNotifications.group.agent_reminder_write.label", summaryId: "settings.connectedApps.appNotifications.group.agent_reminder_write.summary" },
-};
+export { APP_NOTIFICATION_GROUP_META, permissionGroupLabel, toggleAppNotificationEvent, toggleAppNotificationGroup } from "./appNotificationSelection";
+export type { AppNotificationSelection } from "./appNotificationSelection";
 
-export { GROUP_META as APP_NOTIFICATION_GROUP_META };
-
-export function permissionGroupLabel(group: AppNotificationGroup, formatMessage: IntlShape["formatMessage"]): string {
-  const resource = formatMessage({ id: GROUP_META[group].labelId });
-  return group === "agent_reminder_write" ? resource : formatMessage({ id: "settings.connectedApps.appPermissions.readLabel" }, { resource });
-}
-
-const EVENT_LABEL_ID: Record<AppNotificationEvent, MessageId> = {
-  "server.member_added": "settings.connectedApps.appNotifications.event.server_member_added",
-  "server.member_removed": "settings.connectedApps.appNotifications.event.server_member_removed",
-  "server.member_role_changed": "settings.connectedApps.appNotifications.event.server_member_role_changed",
-  "server.config_updated": "settings.connectedApps.appNotifications.event.server_config_updated",
-  "server.public_channel_created": "settings.connectedApps.appNotifications.event.server_public_channel_created",
-  "server.public_channel_archived": "settings.connectedApps.appNotifications.event.server_public_channel_archived",
-  "server.plan_changed": "settings.connectedApps.appNotifications.event.server_plan_changed",
-  "agent.status_changed": "settings.connectedApps.appNotifications.event.agent_status_changed",
-  "agent.profile_updated": "settings.connectedApps.appNotifications.event.agent_profile_updated",
-  "agent.runtime_changed": "settings.connectedApps.appNotifications.event.agent_runtime_changed",
-  "agent.model_changed": "settings.connectedApps.appNotifications.event.agent_model_changed",
-  "channel.member_added": "settings.connectedApps.appNotifications.event.channel_member_added",
-  "channel.member_removed": "settings.connectedApps.appNotifications.event.channel_member_removed",
-  "channel.config_updated": "settings.connectedApps.appNotifications.event.channel_config_updated",
-  "channel.archived": "settings.connectedApps.appNotifications.event.channel_archived",
-  "thread.created": "settings.connectedApps.appNotifications.event.thread_created",
-  "thread.resolved": "settings.connectedApps.appNotifications.event.thread_resolved",
-  "computer.online": "settings.connectedApps.appNotifications.event.computer_online",
-  "computer.offline": "settings.connectedApps.appNotifications.event.computer_offline",
-  "computer.version_changed": "settings.connectedApps.appNotifications.event.computer_version_changed",
-  "computer.agent_started": "settings.connectedApps.appNotifications.event.computer_agent_started",
-  "computer.agent_stopped": "settings.connectedApps.appNotifications.event.computer_agent_stopped",
-};
-
-export type AppNotificationSelection = {
-  groups: AppNotificationGroup[];
-  events: AppNotificationEvent[];
-};
 
 export type AppNotificationsDeveloperState = {
   source_installation?: {
@@ -109,71 +80,27 @@ export type AppNotificationsInstallationState = {
   subscription_revision: number;
   app_review_pending: boolean;
   approval_required: boolean;
+  /** The app's current login scopes; approving the update sends them back as shown. */
+  requested_scopes?: string[];
+  /** The login scopes this server approved; sent with requested_scopes. */
+  approved_scopes: string[];
+  /** Login scopes the app added after this server approved it; approving the update approves them. */
+  new_scopes?: string[];
+  /**
+   * The App's card-button endpoint against this installation's allow (RFC 076
+   * §17); `endpoint_changed` is part of approval_required, and approving
+   * re-allows `current`. Absent from a server before it.
+   */
+  action_endpoint?: AppActionEndpoint;
 };
 
-const ALL_EVENTS = Object.keys(APP_NOTIFICATION_EVENT_GROUPS) as AppNotificationEvent[];
-
-type ApiError = {
-  message?: string;
-  response?: { data?: { error?: string } };
-};
-
-function apiErrorMessage(error: unknown, fallback: string): string {
-  const apiError = error as ApiError;
-  return apiError.response?.data?.error || apiError.message || fallback;
-}
-
-function sortedSelection(selection: AppNotificationSelection): AppNotificationSelection {
-  return {
-    groups: APP_NOTIFICATION_GROUPS.filter((group) => selection.groups.includes(group)),
-    events: ALL_EVENTS.filter((event) => selection.events.includes(event)),
-  };
-}
-
-export function toggleAppNotificationGroup(
-  selection: AppNotificationSelection,
-  group: AppNotificationGroup,
-  checked: boolean,
-): AppNotificationSelection {
-  const groups = checked
-    ? [...selection.groups, group]
-    : selection.groups.filter((item) => item !== group);
-  const events = checked
-    ? selection.events
-    : selection.events.filter((event) => !(APP_NOTIFICATION_EVENT_GROUPS[event] as readonly AppNotificationGroup[]).includes(group));
-  return sortedSelection({ groups, events });
-}
-
-export function toggleAppNotificationEvent(
-  selection: AppNotificationSelection,
-  event: AppNotificationEvent,
-  checked: boolean,
-): AppNotificationSelection {
-  const events = checked
-    ? [...selection.events, event]
-    : selection.events.filter((item) => item !== event);
-  return sortedSelection({ groups: selection.groups, events });
-}
-
-// Takes formatMessage as a parameter: this is a plain helper, not a component, so
-// it cannot call useIntl. Both call sites are inside components that already have
-// it. (The alternative — returning a MessageId as the F/H2a helpers do — does not
-// apply here because this returns JSX, not a string.)
-function statusBadge(
-  state: AppNotificationsDeveloperState | null,
-  formatMessage: IntlShape["formatMessage"],
-) {
-  if (state?.pending_revision) return <Badge appearance="soft" variant="warning">{formatMessage({ id: "settings.connectedApps.appNotifications.pendingAppReview" })}</Badge>;
-  if (state?.current_events?.length) return <Badge appearance="soft" variant="success">{formatMessage({ id: "settings.connectedApps.appNotifications.requestApproved" })}</Badge>;
-  return <Badge appearance="soft" variant="muted">{formatMessage({ id: "settings.connectedApps.appNotifications.disabled" })}</Badge>;
-}
 
 // Raft DS settings vocabulary shared by every block below: an inset group
 // (rf-list--inset) is a raft-ui Card holding hairline-divided rows
 // (rf-row--plain); a status notice is the DS Banner (`live={false}`: these
 // persistent notices are part of the page, not news). A neutral hint is a
 // sunken note.
-const INSET_GROUP = "divide-y divide-line-hairline";
+const INSET_GROUP = "rule-y rule-line-hairline";
 const NOTE = "rounded-container bg-fill-muted px-3 py-2 text-footnote text-foreground";
 
 function AppNotificationsEyebrow() {
@@ -181,7 +108,7 @@ function AppNotificationsEyebrow() {
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       <SectionEyebrow as="div">{formatMessage({ id: "settings.connectedApps.section.webhook" })}</SectionEyebrow>
-      <Badge.Experimental />
+      <ExperimentalBadge />
     </div>
   );
 }
@@ -208,7 +135,7 @@ export function AppNotificationPermissionPicker({
   const allowedEventSet = allowedEvents ? new Set(allowedEvents) : null;
 
   return (
-    <div className="space-y-4" data-testid="app-notifications-permission-picker">
+    <div className="stack-y-4" data-testid="app-notifications-permission-picker">
       {section !== "events" ? <Card className={INSET_GROUP}>
         {APP_NOTIFICATION_GROUPS.map((group) => {
           const allowed = !allowedGroupSet || allowedGroupSet.has(group);
@@ -256,8 +183,9 @@ export function AppNotificationPermissionPicker({
                       onChange={onChange}
                     />
                     <span className="min-w-0 break-words">
-                      {formatMessage({ id: EVENT_LABEL_ID[event] })}
-                      {requiredGroups.length > 1 ? <span className={`mt-0.5 block text-footnote font-normal ${inactive ? "text-foreground-disabled" : "text-foreground-muted"}`}>{formatMessage({ id: "settings.connectedApps.appNotifications.requiresAgentAndComputer" })}</span> : null}
+                      {appNotificationEventLabel(event, formatMessage)}
+                      {/* Only where the event needs both permissions: why the row is greyed out (Kirby). */}
+                      {requiredGroups.length > 1 ? <span className={`mt-0.5 block text-footnote font-normal ${inactive ? "text-foreground-disabled" : "text-foreground-muted"}`} data-testid="app-notifications-event-requires">{formatMessage({ id: "settings.connectedApps.appNotifications.requiresAgentAndComputer" })}</span> : null}
                     </span>
                   </label>
                 );
@@ -288,7 +216,7 @@ export function DeveloperAppPermissions({ clientId, value, onChange, state, load
 }) {
   const { formatMessage } = useIntl();
   return (
-    <section className="space-y-3" data-testid="developer-app-permissions">
+    <section className="stack-y-3" data-testid="developer-app-permissions">
       <Card>
         <Table aria-label={formatMessage({ id: "settings.connectedApps.section.appPermissions" })} data-testid="app-permissions-resources">
           <TableHeader>
@@ -310,12 +238,11 @@ export function DeveloperAppPermissions({ clientId, value, onChange, state, load
           </TableBody>
         </Table>
       </Card>
-      <p className="text-caption text-foreground-hint">{formatMessage({ id: "settings.connectedApps.appPermissions.credentialHint" })}</p>
       {state?.pending_revision ? (
         <Banner intent="warning" density="sm" live={false}>{formatMessage({ id: "settings.connectedApps.appNotifications.revisionPendingReview" }, { revision: state.pending_revision.revision })}</Banner>
       ) : null}
       {state?.source_installation ? (
-        <Card className="space-y-3 p-4" data-testid="app-notifications-source-installation">
+        <Card className="stack-y-3 p-4" data-testid="app-notifications-source-installation">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-subhead font-semibold text-foreground">{formatMessage({ id: "settings.connectedApps.appNotifications.sourceInstallation" })}</div>
             <Badge
@@ -338,7 +265,6 @@ export function DeveloperAppPermissions({ clientId, value, onChange, state, load
             <Input readOnly value={state.source_installation.installation_id} onFocus={selectInputOnFocus}
               className="w-full font-mono text-mono-code" />
           </label>
-          <div className="text-caption text-foreground-hint">{formatMessage({ id: "settings.connectedApps.appNotifications.sourceUse" })}</div>
         </Card>
       ) : null}
     </section>
@@ -372,16 +298,26 @@ export function DeveloperAppNotifications({
   embedded?: boolean;
 }) {
   const { formatMessage } = useIntl();
+  const enabledId = useId();
   const sourceEndpoint = state?.webhook?.endpoint_url ?? "";
+  const webhookEnabled = !!state?.webhook?.enabled;
   const [endpointDraft, setEndpointDraft] = useState<{
     clientId: string | null;
     sourceEndpoint: string;
     value: string;
   } | null>(null);
-  const [busy, setBusy] = useState<"endpoint" | "rotate" | "disable" | null>(null);
-  const [configurationDraft, setConfigurationDraft] = useState<{
+  const [busy, setBusy] = useState<"save" | "rotate" | null>(null);
+  const [confirmingRotate, setConfirmingRotate] = useState(false);
+  const [savedFlash, setSavedFlash] = useState(false);
+  const savedTimer = useRef<number | null>(null);
+  // Sending events needs an endpoint before it can be on, so it is a checkbox
+  // with the endpoint under it and one Save for both (Raft DS › Forms,
+  // "Settings saved together"): checking it only starts the draft, and
+  // unchecking an active webhook stops deliveries only once it is saved.
+  const [enabledDraft, setEnabledDraft] = useState<{
     clientId: string;
-    open: boolean;
+    sourceEnabled: boolean;
+    checked: boolean;
   } | null>(null);
   const [secretState, setSecretState] = useState<{
     clientId: string;
@@ -392,9 +328,16 @@ export function DeveloperAppNotifications({
     ? endpointDraft.value
     : sourceEndpoint;
   const signingSecret = clientId && secretState?.clientId === clientId ? secretState.value : null;
-  const configurationOpen = clientId && configurationDraft?.clientId === clientId
-    ? configurationDraft.open
-    : !!state?.webhook?.enabled;
+  const checked = clientId && enabledDraft?.clientId === clientId && enabledDraft.sourceEnabled === webhookEnabled
+    ? enabledDraft.checked
+    : webhookEnabled;
+  const canSave = checked
+    ? !!endpoint.trim() && (!webhookEnabled || endpoint !== sourceEndpoint)
+    : webhookEnabled;
+
+  useEffect(() => () => {
+    if (savedTimer.current !== null) window.clearTimeout(savedTimer.current);
+  }, []);
 
   const refresh = useCallback(async () => {
     if (!clientId) return;
@@ -402,66 +345,110 @@ export function DeveloperAppNotifications({
     onStateChange(data);
   }, [clientId, onStateChange]);
 
-  const saveEndpoint = useCallback(async () => {
-    if (!clientId) return;
-    setBusy("endpoint");
+  const flashSaved = useCallback(() => {
+    if (savedTimer.current !== null) window.clearTimeout(savedTimer.current);
+    setSavedFlash(true);
+    savedTimer.current = window.setTimeout(() => {
+      savedTimer.current = null;
+      setSavedFlash(false);
+    }, SETTING_SAVED_MS);
+  }, []);
+
+  const save = useCallback(async () => {
+    if (!clientId || !canSave || !state) return;
+    setBusy("save");
+    setSavedFlash(false);
     onError("");
     try {
-      const { data } = await api.put(`/integrations/clients/${clientId}/app-notifications/webhook`, { endpointUrl: endpoint });
-      setSecretState(data.signing_secret ? { clientId, value: data.signing_secret, copied: false } : null);
+      // The answer says what was stored, so the state shows it before the
+      // refresh: a refresh that fails can't take the configuration (and the
+      // one-time signing secret) off the screen, or leave a stored change
+      // looking unsaved.
+      let stored: AppNotificationsDeveloperState;
+      if (checked) {
+        try {
+          const { data } = await api.put(`/integrations/clients/${clientId}/app-notifications/webhook`, { endpointUrl: endpoint });
+          // Shown until dismissed; a save that rotates nothing keeps it.
+          if (data?.signing_secret) setSecretState({ clientId, value: data.signing_secret, copied: false });
+          stored = {
+            ...state,
+            webhook: {
+              previous_valid_until: state.webhook?.previous_valid_until ?? null,
+              updated_at: state.webhook?.updated_at ?? new Date().toISOString(),
+              endpoint_url: typeof data?.endpoint_url === "string" ? data.endpoint_url : endpoint,
+              config_revision: typeof data?.config_revision === "number" ? data.config_revision : state.webhook?.config_revision ?? 0,
+              enabled: typeof data?.enabled === "boolean" ? data.enabled : true,
+            },
+          };
+        } catch (error: unknown) {
+          onError(apiErrorMessage(error, formatMessage({ id: "settings.connectedApps.appNotifications.failedSaveEndpoint" })));
+          return;
+        }
+      } else {
+        try {
+          const { data } = await api.delete(`/integrations/clients/${clientId}/app-notifications/webhook`);
+          setSecretState(null);
+          onConfigurationOpenChange?.(false);
+          stored = {
+            ...state,
+            webhook: state.webhook
+              ? {
+                  ...state.webhook,
+                  enabled: false,
+                  config_revision: typeof data?.config_revision === "number" ? data.config_revision : state.webhook.config_revision,
+                }
+              : null,
+          };
+        } catch (error: unknown) {
+          onError(apiErrorMessage(error, formatMessage({ id: "settings.connectedApps.appNotifications.failedDisableEndpoint" })));
+          return;
+        }
+      }
+      onStateChange(stored);
+      setEnabledDraft(null);
+      setEndpointDraft(null);
+      flashSaved();
       await refresh();
     } catch (error: unknown) {
-      onError(apiErrorMessage(error, formatMessage({ id: "settings.connectedApps.appNotifications.failedSaveEndpoint" })));
+      onError(apiErrorMessage(error, formatMessage({ id: "settings.connectedApps.failedLoadAppNotifications" })));
     } finally {
       setBusy(null);
     }
-  }, [clientId, endpoint, formatMessage, onError, refresh]);
+  }, [canSave, checked, clientId, endpoint, flashSaved, formatMessage, onConfigurationOpenChange, onError, onStateChange, refresh, state]);
+
+  const dismissSecret = useCallback(() => setSecretState(null), []);
 
   const rotateSecret = useCallback(async () => {
     if (!clientId) return;
     setBusy("rotate");
     onError("");
     try {
-      const { data } = await api.post(`/integrations/clients/${clientId}/app-notifications/webhook/rotate-secret`);
+      const { data } = await withSecondFactorStepUp(() => api.post(`/integrations/clients/${clientId}/app-notifications/webhook/rotate-secret`), "secret");
       setSecretState({ clientId, value: data.signing_secret, copied: false });
       await refresh();
     } catch (error: unknown) {
+      if (isSecondFactorStepUpCancelled(error)) return;
       onError(apiErrorMessage(error, formatMessage({ id: "settings.connectedApps.appNotifications.failedRotateSecret" })));
     } finally {
       setBusy(null);
     }
   }, [clientId, formatMessage, onError, refresh]);
 
-  const disableEndpoint = useCallback(async (): Promise<boolean> => {
-    if (!clientId) return false;
-    setBusy("disable");
-    onError("");
-    try {
-      await api.delete(`/integrations/clients/${clientId}/app-notifications/webhook`);
-      setSecretState(null);
-      await refresh();
-      return true;
-    } catch (error: unknown) {
-      onError(apiErrorMessage(error, formatMessage({ id: "settings.connectedApps.appNotifications.failedDisableEndpoint" })));
-      return false;
-    } finally {
-      setBusy(null);
-    }
-  }, [clientId, formatMessage, onError, refresh]);
+  // Rotating makes the secret the app checks events with stop working at
+  // once, so it asks first, as Regenerate client secret does (Raft DS ›
+  // Forms, "When a change takes effect").
+  const askRotateSecret = useCallback(() => setConfirmingRotate(true), []);
+  const closeRotateSecret = useCallback(() => setConfirmingRotate(false), []);
 
-  const toggleConfiguration = useCallback(async (enabled: boolean) => {
+  const handleEnabledChange = useCallback((next: boolean) => {
     if (!clientId) return;
-    if (enabled) {
-      setConfigurationDraft({ clientId, open: true });
-      onConfigurationOpenChange?.(true);
-      return;
-    }
-    if (state?.webhook?.enabled && !(await disableEndpoint())) return;
-    setConfigurationDraft({ clientId, open: false });
-    onConfigurationOpenChange?.(false);
-  }, [clientId, disableEndpoint, onConfigurationOpenChange, state?.webhook?.enabled]);
+    setSavedFlash(false);
+    setEnabledDraft({ clientId, sourceEnabled: webhookEnabled, checked: next });
+    onConfigurationOpenChange?.(next);
+  }, [clientId, onConfigurationOpenChange, webhookEnabled]);
 
   const handleEndpointChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
+    setSavedFlash(false);
     setEndpointDraft({
       clientId,
       sourceEndpoint,
@@ -481,8 +468,15 @@ export function DeveloperAppNotifications({
     }
   }, [clientId, formatMessage, onError, signingSecret]);
 
+  const showConfiguration = checked && !!clientId;
+  // Save shows while there is something it can save: the endpoint of a checked
+  // box, or turning off a webhook that is still on.
+  // After a save it also stays for its "Saved", including a disable.
+  const showSave = !!clientId && (checked || webhookEnabled || savedFlash);
+  const disabled = !clientId || loading || !state || !!busy;
+
   return (
-    <section className="space-y-4" data-testid="developer-app-notifications">
+    <section className="stack-y-4" data-testid="developer-app-notifications">
       {!embedded ? <Separator className="mb-4" /> : null}
       {!embedded ? (
         <div className="flex flex-wrap items-start justify-between gap-2">
@@ -490,96 +484,116 @@ export function DeveloperAppNotifications({
             <Bell size={18} className="mt-0.5 shrink-0 text-foreground-muted" />
             <div className="min-w-0">
               <AppNotificationsEyebrow />
-              <div className="mt-1 text-footnote text-foreground-muted">{formatMessage({ id: "settings.connectedApps.appNotifications.eventsMayReceive" })}</div>
             </div>
           </div>
           {loading ? <Badge appearance="soft">{formatMessage({ id: "common.loadingLabel" })}</Badge> : statusBadge(state, formatMessage)}
         </div>
       ) : null}
-      <div className="space-y-2" data-testid="app-notifications-delivery">
+      <div className="stack-y-2" data-testid="app-notifications-delivery">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0">
             <div className="text-subhead font-semibold text-foreground">{formatMessage({ id: "settings.connectedApps.appNotifications.deliveryTitle" })}</div>
-            <div className="mt-0.5 text-footnote text-foreground-muted">{formatMessage({ id: "settings.connectedApps.appNotifications.deliveryDescription" })}</div>
           </div>
           {embedded ? (loading ? <Badge appearance="soft">{formatMessage({ id: "common.loadingLabel" })}</Badge> : statusBadge(state, formatMessage)) : null}
         </div>
         <Card className={INSET_GROUP}>
-          {/* DS ListRow › a setting row: raft-ui's `plain` display-only
-              ListRow (the Switch is the target). */}
-          <ListRow variant="plain" interactive={false}>
-            <ListRowBody>
-              <ListRowTitle id="app-notifications-enabled-label">
-                {formatMessage({ id: "settings.connectedApps.appNotifications.enableTitle" })}
-              </ListRowTitle>
-              <ListRowDescription id="app-notifications-enabled-description" wrap>
-                {formatMessage({ id: "settings.connectedApps.appNotifications.enableDescription" })}
-              </ListRowDescription>
-              {!clientId ? (
-                <span className="text-caption text-foreground-hint">{formatMessage({ id: "settings.connectedApps.appNotifications.saveBeforeWebhook" })}</span>
-              ) : null}
-            </ListRowBody>
-            <Switch
-              checked={configurationOpen}
-              onCheckedChange={toggleConfiguration}
-              disabled={!clientId || loading || !state || !!busy}
-              aria-labelledby="app-notifications-enabled-label"
-              aria-describedby="app-notifications-enabled-description"
-            />
-          </ListRow>
-          {configurationOpen && clientId ? (
-            <div className="space-y-3 px-4 py-4" data-testid="app-notifications-configuration">
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
-                <label className="min-w-0 flex-1">
+          <div className="stack-y-3 px-4 py-4">
+            <Field>
+              <FieldItem>
+                <Checkbox
+                  id={enabledId}
+                  checked={checked}
+                  onCheckedChange={handleEnabledChange}
+                  disabled={disabled}
+                  data-testid="app-notifications-enabled-checkbox"
+                />
+                <div className="min-w-0">
+                  <FieldLabel htmlFor={enabledId} id={`${enabledId}-label`}>
+                    {formatMessage({ id: "settings.connectedApps.appNotifications.enableTitle" })}
+                  </FieldLabel>
+                  {!clientId ? (
+                    <span className="text-caption text-foreground-hint">{formatMessage({ id: "settings.connectedApps.appNotifications.saveBeforeWebhook" })}</span>
+                  ) : null}
+                </div>
+              </FieldItem>
+            </Field>
+            {showConfiguration ? (
+              <div className="stack-y-3" data-testid="app-notifications-configuration">
+                <label className="block min-w-0">
                   <span className="mb-1.5 block text-footnote font-semibold text-foreground-muted">{formatMessage({ id: "settings.connectedApps.appNotifications.httpsEndpoint" })}</span>
                   <Input
                     type="url"
                     value={endpoint}
                     onChange={handleEndpointChange}
+                    disabled={!!busy}
                     className="w-full font-mono text-mono-code"
                     render={<input placeholder="https://example.com/raft/events" />}
                   />
                 </label>
-                <Button type="button" size="lg" onClick={saveEndpoint} disabled={!!busy || !endpoint.trim()}>
-                  {busy === "endpoint" ? formatMessage({ id: "settings.connectedApps.appNotifications.saving" }) : formatMessage({ id: "settings.connectedApps.appNotifications.saveEndpoint" })}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-footnote text-foreground-muted">
+                  <span>{webhookEnabled
+                    ? formatMessage({ id: "settings.connectedApps.appNotifications.enabledRevision" }, { revision: state?.webhook?.config_revision ?? 0 })
+                    : formatMessage({ id: "settings.connectedApps.appNotifications.enterEndpointToEnable" })}</span>
+                  {webhookEnabled ? (
+                    <Button type="button" size="md" onClick={askRotateSecret} disabled={!!busy} data-testid="app-notifications-rotate-secret">
+                      <RefreshCw size={16} /> {busy === "rotate" ? formatMessage({ id: "settings.connectedApps.appNotifications.rotating" }) : formatMessage({ id: "settings.connectedApps.appNotifications.rotateSecret" })}
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+            {/* The one-time secret stays until it is dismissed, whatever the box shows. The banner says it's shown
+                once (its title); the secret itself is data, so it sits under the banner, not in its message. */}
+            {signingSecret ? (
+              <div className="stack-y-2" data-testid="app-notifications-secret">
+              <Banner
+                intent="success"
+                density="sm"
+                live={false}
+                data-testid="app-notifications-secret-reveal"
+                onClose={dismissSecret}
+                closeLabel={formatMessage({ id: "common.announcement.dismiss" })}
+                icon={<KeyRound size={16} aria-hidden="true" />}
+                title={formatMessage({ id: "settings.connectedApps.appNotifications.signingSecretShownOnce" })}
+              />
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center" data-testid="app-notifications-secret-value">
+                <code className="min-w-0 flex-1 break-all rounded-control border border-line-hairline bg-layer-code px-3 py-2 font-mono text-mono-code text-foreground">{signingSecret}</code>
+                <Button type="button" size="md" onClick={copySecret}>
+                  {secretState?.copied ? <Check size={16} /> : <Copy size={16} />} {secretState?.copied ? formatMessage({ id: "settings.connectedApps.appNotifications.copied" }) : formatMessage({ id: "settings.connectedApps.appNotifications.copy" })}
                 </Button>
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-footnote text-foreground-muted">
-                <span>{state?.webhook?.enabled
-              ? formatMessage({ id: "settings.connectedApps.appNotifications.enabledRevision" }, { revision: state.webhook.config_revision })
-              : formatMessage({ id: "settings.connectedApps.appNotifications.enterEndpointToEnable" })}</span>
-                {state?.webhook?.enabled ? (
-                  <Button type="button" size="sm" onClick={rotateSecret} disabled={!!busy}>
-                    <RotateCw size={16} /> {busy === "rotate" ? formatMessage({ id: "settings.connectedApps.appNotifications.rotating" }) : formatMessage({ id: "settings.connectedApps.appNotifications.rotateSecret" })}
-                  </Button>
-                ) : null}
               </div>
-              {signingSecret ? (
-                <Banner
-                  intent="success"
-                  density="sm"
-                  live={false}
-                  data-testid="app-notifications-secret-reveal"
-                  icon={<KeyRound size={16} aria-hidden="true" />}
-                  title={formatMessage({ id: "settings.connectedApps.appNotifications.signingSecretShownOnce" })}
+            ) : null}
+            {!checked && webhookEnabled ? (
+              <div className="text-footnote text-foreground-muted" data-testid="app-notifications-disable-pending">
+                {formatMessage({ id: "settings.connectedApps.appNotifications.saveToStop" })}
+              </div>
+            ) : null}
+            {showSave ? (
+              <div>
+                <Button
+                  type="button"
+                  size="md"
+                  variant={savedFlash ? "success" : "accent"}
+                  onClick={save}
+                  disabled={!!busy || loading || !state || !canSave}
+                  data-testid="app-notifications-save"
                 >
-                  <div className="mt-1 flex flex-col gap-2 sm:flex-row sm:items-center">
-                    <code className="min-w-0 flex-1 break-all rounded-control border border-line-hairline bg-layer-code px-3 py-2 font-mono text-mono-code text-foreground">{signingSecret}</code>
-                    <Button type="button" size="sm" onClick={copySecret}>
-                      {secretState?.copied ? <Check size={16} /> : <Copy size={16} />} {secretState?.copied ? formatMessage({ id: "settings.connectedApps.appNotifications.copied" }) : formatMessage({ id: "settings.connectedApps.appNotifications.copy" })}
-                    </Button>
-                  </div>
-                </Banner>
-              ) : null}
-            </div>
-          ) : null}
+                  {busy === "save"
+                    ? formatMessage({ id: "settings.common.saving" })
+                    : savedFlash
+                      ? <><Check size={16} aria-hidden="true" /> {formatMessage({ id: "settings.common.saved" })}</>
+                      : formatMessage({ id: "settings.common.save" })}
+                </Button>
+              </div>
+            ) : null}
+          </div>
         </Card>
       </div>
-      {configurationOpen && clientId ? (
-        <div className="space-y-3" data-testid="app-notifications-permissions">
+      {showConfiguration ? (
+        <div className="stack-y-3" data-testid="app-notifications-permissions">
           <div>
             <div className="text-subhead font-semibold text-foreground">{formatMessage({ id: "settings.connectedApps.appNotifications.permissionsTitle" })}</div>
-            <div className="mt-0.5 text-footnote text-foreground-muted">{formatMessage({ id: "settings.connectedApps.appNotifications.permissionsDescription" })}</div>
           </div>
           <AppNotificationPermissionPicker value={value} onChange={onChange} section="events" disabled={loading || !state} />
           {state?.pending_revision ? (
@@ -591,6 +605,21 @@ export function DeveloperAppNotifications({
             </Banner>
           ) : null}
         </div>
+      ) : null}
+      {confirmingRotate ? (
+        <ConfirmDialog
+          title={formatMessage({ id: "settings.connectedApps.appNotifications.rotateSecretConfirmTitle" })}
+          message={formatMessage({ id: "settings.connectedApps.appNotifications.rotateSecretConfirmMessage" })}
+          confirmLabel={formatMessage({ id: "settings.connectedApps.appNotifications.rotateSecret" })}
+          loadingLabel={formatMessage({ id: "settings.connectedApps.appNotifications.rotating" })}
+          confirmIcon={<AlertTriangle size={14} />}
+          confirmVariant="warning"
+          confirmTestId="app-notifications-rotate-secret-confirm"
+          analyticsDialog="app_notifications_rotate_secret"
+          layer={1}
+          onClose={closeRotateSecret}
+          onConfirm={rotateSecret}
+        />
       ) : null}
     </section>
   );
@@ -623,21 +652,14 @@ export function AppNotificationRequestSummary({
   events,
   pendingGroups,
   pendingEvents,
-  pendingRevisionId,
   reviewPending = false,
-  canReview = false,
-  reviewing = false,
-  onApprove,
 }: {
-  groups: readonly AppNotificationGroup[];
-  events: readonly AppNotificationEvent[];
-  pendingGroups?: readonly AppNotificationGroup[];
-  pendingEvents?: readonly AppNotificationEvent[];
-  pendingRevisionId?: string | null;
+  // Strings as the server sends them: a newer server can send one this build has no label for.
+  groups: readonly string[];
+  events: readonly string[];
+  pendingGroups?: readonly string[];
+  pendingEvents?: readonly string[];
   reviewPending?: boolean;
-  canReview?: boolean;
-  reviewing?: boolean;
-  onApprove?: () => void;
 }) {
   const { formatMessage } = useIntl();
   const shownGroups = reviewPending && pendingGroups ? pendingGroups : groups;
@@ -647,11 +669,11 @@ export function AppNotificationRequestSummary({
     [formatMessage, shownGroups],
   );
   const eventLabels = useMemo(
-    () => shownEvents.map((event) => formatMessage({ id: EVENT_LABEL_ID[event] })),
+    () => shownEvents.map((event) => appNotificationEventLabel(event, formatMessage)),
     [formatMessage, shownEvents],
   );
   return (
-    <section className="space-y-3" data-testid="app-notifications-request-summary">
+    <section className="stack-y-3" data-testid="app-notifications-request-summary">
       <Separator className="mb-4" />
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex items-start gap-2">
@@ -681,50 +703,69 @@ export function AppNotificationRequestSummary({
           empty={formatMessage({ id: "settings.connectedApps.appNotifications.noEvents" })}
         />
       </Card>
-      {reviewPending && canReview && onApprove ? (
-        <Banner
-          intent="warning"
-          density="sm"
-          live={false}
-          data-testid="app-notifications-review-action"
-          // No displayed revision id means we cannot bind the approval to
-          // what the reviewer saw — the server would 400 it anyway.
-          actions={(
-            <Button type="button" size="sm" variant="outline" className="shrink-0" onClick={onApprove} disabled={reviewing || !pendingRevisionId}>
-              {reviewing ? formatMessage({ id: "settings.connectedApps.appNotifications.approving" }) : formatMessage({ id: "settings.connectedApps.appNotifications.approvePermissionUpdate" })}
-            </Button>
-          )}
-        >
-          {formatMessage({ id: "settings.connectedApps.appNotifications.reviewActionHint" })}
-        </Banner>
-      ) : null}
     </section>
   );
 }
 
 export function InstalledAppNotifications({
   clientId,
+  app,
+  service,
   canManage,
+  promptTextConsent = false,
   onError,
+  onApprovalUpdated,
+  reloadToken,
+  presentation = "full",
+  onState,
 }: {
   clientId: string;
+  /** The App, as the update's review names it. */
+  app: AppUpdateReviewApp;
+  /** The app's client id, as agents call it (`--service`). */
+  service?: string;
   canManage: boolean;
+  /** app_prompt_text_consent on this Server. Off: exactly the permissions view. */
+  promptTextConsent?: boolean;
   onError: (message: string) => void;
+  /** Refresh installed-list notices after a successful approval; `actionEndpoint`: it re-allowed a changed card-button endpoint. */
+  onApprovalUpdated?: (approved: { actionEndpoint: boolean }) => Promise<void> | void;
+  /** A new value (not the first) reads the installation again (a change made in Card buttons), keeping what shows meanwhile. */
+  reloadToken?: number;
+  /** `review`: only what waits on an admin (the installed detail, App detail v6, lists the rest in its Privacy card). */
+  presentation?: "full" | "review";
+  /** The installation as last read, and whose: what the detail's Privacy card lists. */
+  onState?: (state: AppNotificationsInstallationState, clientId: string) => void;
 }) {
   const { formatMessage } = useIntl();
   const [state, setState] = useState<AppNotificationsInstallationState | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  // An approve the server refused, shown in the review where it was pressed.
+  const [approveError, setApproveError] = useState<string | null>(null);
+  const dismissApproveError = useCallback(() => setApproveError(null), []);
+  const onStateRef = useRef(onState);
+  useEffect(() => {
+    onStateRef.current = onState;
+  });
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  // Only the latest read lands, none once unmounted: another App's late answer mustn't show here (the detail switched).
+  const readSeq = useRef(0);
+  useEffect(() => () => void (readSeq.current += 1), []);
+  const load = useCallback(async ({ quiet = false }: { quiet?: boolean } = {}) => {
+    readSeq.current += 1;
+    const seq = readSeq.current;
+    if (!quiet) setLoading(true);
     try {
-      const { data } = await api.get(`/integrations/marketplace/${clientId}/install/app-notifications`);
+      const { data } = await api.get<AppNotificationsInstallationState>(`/integrations/marketplace/${clientId}/install/app-notifications`);
+      if (seq !== readSeq.current) return;
       setState(data);
+      onStateRef.current?.(data, clientId);
     } catch (error: unknown) {
+      if (seq !== readSeq.current) return;
       onError(apiErrorMessage(error, formatMessage({ id: "settings.connectedApps.appNotifications.failedLoadInstalled" })));
     } finally {
-      setLoading(false);
+      if (seq === readSeq.current) setLoading(false);
     }
   }, [clientId, formatMessage, onError]);
   // Load once per app; parent re-renders (a new `onError`, a locale switch) must not refetch.
@@ -734,97 +775,172 @@ export function InstalledAppNotifications({
     void loadForClient();
   }, [clientId]);
 
-  const save = useCallback(async () => {
+  const shownReloadToken = useRef(reloadToken);
+  useEffect(() => {
+    if (shownReloadToken.current === reloadToken) return;
+    shownReloadToken.current = reloadToken;
+    void loadForClient({ quiet: true });
+  }, [reloadToken]);
+
+  // The text this app adds to agent prompts: what this Server confirmed (agents
+  // use it) and the app's current text, which Approve Update also confirms.
+  const promptText = promptTextConsent ? readInstalledAppPromptTextState(state) : null;
+  const pendingText = promptText?.confirmationRequired ? promptText.current : null;
+  // The text this detail shows as current; every grant binds to it, so a text
+  // change that landed after the page loaded is caught even when only the
+  // permissions looked updated.
+  const shownTextRevisionId = promptText?.current?.id ?? null;
+  const promptTextService = service ?? null;
+  // A card-button endpoint the App changed after this Server allowed it: the
+  // review shows the new one, and approving re-allows exactly it.
+  const changedEndpoint = changedActionEndpoint(readAppActionEndpoint(state?.action_endpoint));
+  const shownActionEndpoint = changedEndpoint?.current ?? null;
+
+  // Resolves true once the update is approved, false when it was refused (the refusal is in approveError).
+  const save = useCallback(async (): Promise<boolean> => {
+    if (!state) return false;
     setSaving(true);
-    onError("");
+    setApproveError(null);
     try {
-      await api.put(`/integrations/marketplace/${clientId}/install/app-notifications/grant`);
+      // Approving the app's update needs a sign-in that passed the second step.
+      await withSecondFactorStepUp(() => api.put(
+        `/integrations/marketplace/${clientId}/install/app-notifications/grant`,
+        {
+          ...expectedAppPermissionsBody(state.requested_scopes ?? [], state.requested_groups),
+          ...expectedTextRevisionBody(shownTextRevisionId),
+          ...expectedActionEndpointBody(shownActionEndpoint),
+        },
+      ), "appAccess");
       await load();
+      await onApprovalUpdated?.({ actionEndpoint: shownActionEndpoint !== null });
+      return true;
     } catch (error: unknown) {
-      onError(apiErrorMessage(error, formatMessage({ id: "settings.connectedApps.appNotifications.failedUpdateInstalled" })));
+      // "Verify it's you" closed: nothing changed, nothing to report.
+      if (isSecondFactorStepUpCancelled(error)) return false;
+      const endpointNow = appActionEndpointChangedCurrent(error, shownActionEndpoint);
+      if (endpointNow) {
+        // The installation is read again; the 409's endpoint is what stays shown if that read fails.
+        setState((current) => current ? { ...current, action_endpoint: endpointNow } : current);
+        await load();
+        setApproveError(formatMessage({ id: "appPermissionUpdate.actionEndpointChangedAgain" }));
+        return false;
+      }
+      if (shownTextRevisionId && appTextChangedCurrent(error, shownTextRevisionId)) {
+        // Reread the installation: its confirmed and current text, in place.
+        await load();
+        setApproveError(formatMessage({ id: "appPromptText.textChanged" }));
+        return false;
+      }
+      if (isAppPermissionsChangedError(error)) {
+        await load();
+        setApproveError(formatMessage({ id: "settings.connectedApps.permissionsChanged" }));
+        return false;
+      }
+      if (isExpectedPermissionsRequiredError(error)) {
+        setApproveError(formatMessage({ id: "appPermissionSet.reloadRequired" }));
+        return false;
+      }
+      setApproveError(apiErrorMessage(error, formatMessage({ id: "settings.connectedApps.appNotifications.failedUpdateInstalled" })));
+      return false;
     } finally {
       setSaving(false);
     }
-  }, [clientId, formatMessage, load, onError]);
+  }, [clientId, formatMessage, load, onApprovalUpdated, shownActionEndpoint, shownTextRevisionId, state]);
 
   const formatGroups = useCallback(
-    (groups: readonly AppNotificationGroup[] | undefined) =>
+    (groups: readonly string[] | undefined) =>
       (groups ?? []).map((group) => permissionGroupLabel(group, formatMessage)),
     [formatMessage],
   );
   const formatEvents = useCallback(
-    (events: readonly AppNotificationEvent[] | undefined) =>
-      (events ?? []).map((event) => formatMessage({ id: EVENT_LABEL_ID[event] })),
+    (events: readonly string[] | undefined) =>
+      (events ?? []).map((event) => appNotificationEventLabel(event, formatMessage)),
     [formatMessage],
   );
   const approvedGroupLabels = useMemo(() => formatGroups(state?.approved_groups), [formatGroups, state?.approved_groups]);
   const subscribedEventLabels = useMemo(() => formatEvents(state?.subscribed_events), [formatEvents, state?.subscribed_events]);
   const effectiveEventLabels = useMemo(() => formatEvents(state?.effective_events), [formatEvents, state?.effective_events]);
-  const newlyRequestedGroupLabels = useMemo(
-    () => (state?.requested_groups ?? [])
-      .filter((group) => !state?.approved_groups.includes(group))
-      .map((group) => formatMessage(
-        { id: "settings.connectedApps.appNotifications.newDataGroupPrefix" },
-        { group: permissionGroupLabel(group, formatMessage) },
-      )),
-    [formatMessage, state?.approved_groups, state?.requested_groups],
+  // What Approve Update changes against this Server's approval; it still
+  // sends back the whole requested set (save above).
+  const permissionChange = useMemo(
+    () => appPermissionUpdateChange({
+      requestedScopes: state?.requested_scopes,
+      // Absent only before the state loads (the box isn't shown then).
+      approvedScopes: state?.approved_scopes ?? [],
+      requestedGroups: state?.requested_groups,
+      approvedGroups: state?.approved_groups,
+    }),
+    [state?.approved_groups, state?.approved_scopes, state?.requested_groups, state?.requested_scopes],
   );
+  // What waits on an admin, for the update's banner and review: the permission change, the text, the address.
+  const updateReview = useMemo<AppUpdateReview | null>(() => {
+    const text = promptTextConsent ? readInstalledAppPromptTextState(state) : null;
+    const after = text?.confirmationRequired ? text.current : null;
+    if (!state || (!state.approval_required && !after)) return null;
+    return {
+      change: state.approval_required ? permissionChange : NO_PERMISSION_CHANGE,
+      promptText: after ? { before: text?.confirmed ?? null, after } : null,
+      actionEndpoint: changedActionEndpoint(readAppActionEndpoint(state.action_endpoint)),
+    };
+  }, [permissionChange, promptTextConsent, state]);
 
-  if (loading) return <div className="text-footnote text-foreground-hint"><Separator className="mb-3" />{formatMessage({ id: "settings.connectedApps.appNotifications.loading" })}</div>;
-  if (!state) return null;
+  const reviewOnly = presentation === "review";
+  if (loading) return reviewOnly ? null : <div className="text-footnote text-foreground-hint"><Separator className="mb-3" />{formatMessage({ id: "settings.connectedApps.appNotifications.loading" })}</div>;
+  if (!state || (reviewOnly && !state.approval_required && !pendingText)) return null;
 
   return (
-    <section className="space-y-3" data-testid="installed-app-notifications">
-      <Separator className="mb-4" />
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex items-start gap-2">
-          <Bell size={18} className="mt-0.5 shrink-0 text-foreground-muted" />
-          <div>
-            <AppPermissionsEyebrow />
-            <div className="mt-1 text-footnote text-foreground-muted">{formatMessage({ id: "settings.connectedApps.appNotifications.installedSummary" })}</div>
-          </div>
-        </div>
-        {state.effective_groups.length > 0 ? <Badge appearance="soft" variant="success">{formatMessage({ id: "settings.connectedApps.appNotifications.enabled" })}</Badge> : <Badge appearance="soft" variant="muted">{formatMessage({ id: "settings.connectedApps.appNotifications.disabled" })}</Badge>}
-      </div>
-      {state.app_review_pending ? <Badge appearance="soft" variant="warning">{formatMessage({ id: "settings.connectedApps.appNotifications.appReviewPending" })}</Badge> : null}
-      <Card className={INSET_GROUP}>
-        <ScopeRow
-          label={formatMessage({ id: "settings.connectedApps.appNotifications.approvedData" })}
-          values={approvedGroupLabels}
-          empty={formatMessage({ id: "settings.connectedApps.appNotifications.noDataAccessEmpty" })}
+    <section className="stack-y-3" data-testid="installed-app-notifications" data-presentation={presentation}>
+      {reviewOnly ? null : <Separator className="mb-4" />}
+      {/* A decision waiting on the admin comes first, above the current state (artin, #proj-apps:#97): one banner
+          naming what the update changes, its review a dialog (App detail v6, D17). */}
+      {updateReview ? (
+        <AppUpdatePending
+          app={app}
+          review={updateReview}
+          approving={saving}
+          error={approveError}
+          onApprove={canManage ? save : undefined}
+          onDismissError={dismissApproveError}
         />
-        <ScopeRow
-          label={formatMessage({ id: "settings.connectedApps.appNotifications.developerSubscriptions" })}
-          values={subscribedEventLabels}
-          empty={formatMessage({ id: "settings.connectedApps.appNotifications.noSubscriptions" })}
-        />
-        <ScopeRow
-          label={formatMessage({ id: "settings.connectedApps.appNotifications.activeEvents" })}
-          values={effectiveEventLabels}
-          empty={formatMessage({ id: "settings.connectedApps.appNotifications.noActiveEvents" })}
-        />
-      </Card>
-      {state.approval_required ? (
-        <Banner
-          intent="warning"
-          density="sm"
-          live={false}
-          data-testid="app-notifications-approval-required"
-          actions={canManage ? (
-            <Button type="button" size="sm" variant="outline" className="shrink-0" onClick={save} disabled={saving}>
-              {saving ? formatMessage({ id: "settings.connectedApps.appNotifications.approving" }) : formatMessage({ id: "settings.connectedApps.appNotifications.approveUpdate" })}
-            </Button>
-          ) : undefined}
-        >
-          <div className="min-w-0 space-y-2">
-            <div>{formatMessage({ id: "settings.connectedApps.appNotifications.newDataAccessNotice" })}</div>
-            <ScopeChips
-              values={newlyRequestedGroupLabels}
-              empty={formatMessage({ id: "settings.connectedApps.appNotifications.noNewDataGroups" })}
-            />
-          </div>
-        </Banner>
       ) : null}
+      {reviewOnly ? null : (
+        <>
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex items-start gap-2">
+              <Bell size={18} className="mt-0.5 shrink-0 text-foreground-muted" />
+              <div>
+                <AppPermissionsEyebrow />
+              </div>
+            </div>
+            {state.effective_groups.length > 0 ? <Badge appearance="soft" variant="success">{formatMessage({ id: "settings.connectedApps.appNotifications.enabled" })}</Badge> : <Badge appearance="soft" variant="muted">{formatMessage({ id: "settings.connectedApps.appNotifications.disabled" })}</Badge>}
+          </div>
+          {state.app_review_pending ? <Badge appearance="soft" variant="warning">{formatMessage({ id: "settings.connectedApps.appNotifications.appReviewPending" })}</Badge> : null}
+          <Card className={INSET_GROUP}>
+            <ScopeRow
+              label={formatMessage({ id: "settings.connectedApps.appNotifications.approvedData" })}
+              values={approvedGroupLabels}
+              empty={formatMessage({ id: "settings.connectedApps.appNotifications.noDataAccessEmpty" })}
+            />
+            <ScopeRow
+              label={formatMessage({ id: "settings.connectedApps.appNotifications.developerSubscriptions" })}
+              values={subscribedEventLabels}
+              empty={formatMessage({ id: "settings.connectedApps.appNotifications.noSubscriptions" })}
+            />
+            <ScopeRow
+              label={formatMessage({ id: "settings.connectedApps.appNotifications.activeEvents" })}
+              values={effectiveEventLabels}
+              empty={formatMessage({ id: "settings.connectedApps.appNotifications.noActiveEvents" })}
+            />
+          </Card>
+          {!state.approval_required && !pendingText && promptText?.confirmed ? (
+            <div className="stack-y-2" data-testid="app-prompt-text-confirmed">
+              <div className="text-footnote font-semibold text-foreground">{formatMessage({ id: "appPromptText.title" })}</div>
+              <div className="text-footnote text-foreground-muted">{formatMessage({ id: "appPromptText.installNote" })}</div>
+              <AppPromptTextBlock fields={promptText.confirmed} service={promptTextService} />
+            </div>
+          ) : null}
+        </>
+      )}
     </section>
   );
 }

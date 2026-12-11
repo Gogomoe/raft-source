@@ -1,0 +1,216 @@
+{
+  "protocolVersion": 3,
+  "runtimeId": "codex",
+  "schemaVersion": "codex.create.v1",
+  "dataSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "model"
+    ],
+    "properties": {
+      "model": {
+        "type": "string",
+        "title": "Model",
+        "minLength": 1,
+        "x-optionSource": "model"
+      },
+      "reasoningEffort": {
+        "type": "string",
+        "title": "Reasoning",
+        "x-optionSource": "reasoningEffort"
+      },
+      "fastMode": {
+        "type": "boolean",
+        "title": "Fast mode"
+      },
+      "speed": {
+        "type": "string",
+        "title": "Speed",
+        "x-optionSource": "speed"
+      },
+      "codexAccess": {
+        "type": "string",
+        "title": "Access",
+        "x-optionSource": "codexAccess"
+      },
+      "envVars": {
+        "type": "object",
+        "title": "Environment Variables",
+        "additionalProperties": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "uiSchema": {
+    "order": [
+      "model",
+      "reasoningEffort",
+      "fastMode",
+      "speed",
+      "codexAccess",
+      "envVars"
+    ],
+    "layout": {
+      "advanced": [
+        "/envVars"
+      ]
+    },
+    "localization": {
+      "model": {
+        "label": "Model",
+        "hint": "Models available from this computer's Codex CLI. You can also type a model ID."
+      },
+      "reasoningEffort": {
+        "label": "Reasoning",
+        "hint": "Available values depend on the selected model.",
+        "choices": {
+          "off": {
+            "label": "No reasoning",
+            "description": "Answers directly, without a thinking phase"
+          },
+          "minimal": {
+            "label": "Minimal",
+            "description": "Very light reasoning for the fastest responses"
+          },
+          "low": {
+            "label": "Low",
+            "description": "Fast responses with lighter reasoning"
+          },
+          "medium": {
+            "label": "Medium",
+            "description": "Balances speed and reasoning depth for everyday tasks"
+          },
+          "high": {
+            "label": "High",
+            "description": "Greater reasoning depth for complex problems"
+          },
+          "xhigh": {
+            "label": "Extra high",
+            "description": "Extra high reasoning depth for complex problems"
+          },
+          "max": {
+            "label": "Max",
+            "description": "Maximum reasoning depth for the hardest problems"
+          },
+          "ultra": {
+            "label": "Ultra",
+            "description": "Maximum reasoning with automatic task delegation"
+          }
+        }
+      },
+      "fastMode": {
+        "label": "Fast mode",
+        "hint": "Launch this runtime with higher speed at a higher cost per token."
+      },
+      "speed": {
+        "label": "Speed",
+        "hint": "Speeds this model offers on this computer's Codex account. Faster speeds use more of your plan."
+      },
+      "codexAccess": {
+        "label": "Access",
+        "hint": "Changing it restarts a running agent in a new session: it loses the conversation it is in, but keeps its workspace and memory files.",
+        "choices": {
+          "full": {
+            "label": "All Access (default)",
+            "description": "Codex runs with full access, as today."
+          },
+          "auto": {
+            "label": "Auto",
+            "description": "Codex can write only inside this agent's workspace (and a few folders Raft needs). It can still read the rest of this computer and use the network, so this doesn't separate agents from each other. Background jobs (raft proc) don't work. A git repository at the workspace root can't commit; clone repositories into a folder inside the workspace instead."
+          },
+          "inherit": {
+            "label": "Use this Computer's Codex config",
+            "description": "Codex follows the config.toml in this agent's Codex home: its own CODEX_HOME if you set one in its environment variables, otherwise ~/.codex of the Computer's owner. The agent can usually edit that file, so don't rely on it as a limit: choose Auto to have Raft keep Codex inside the workspace. If the config makes Codex ask for approval, the request is declined (Raft has no one to ask), unless Codex's auto-reviewer is on. Background jobs (raft proc) don't work."
+          }
+        }
+      },
+      "envVars": {
+        "label": "Environment Variables",
+        "hint": "These will be injected into the runtime command environment."
+      }
+    },
+    "rules": [
+      {
+        "scope": "#/properties/fastMode",
+        "effect": "HIDE",
+        "condition": {
+          "scope": "#/properties/model",
+          "schema": {
+            "enum": [
+              "gpt-6.2-astra",
+              "gpt-5-mini"
+            ]
+          }
+        }
+      },
+      {
+        "scope": "#/properties/speed",
+        "effect": "SHOW",
+        "condition": {
+          "scope": "#/properties/model",
+          "schema": {
+            "enum": [
+              "gpt-6.2-astra"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "capabilities": {
+    "providerKinds": [],
+    "writeOnlyPointers": [],
+    "forbiddenPointers": [
+      "/hostUserState"
+    ]
+  },
+  "optionSources": {
+    "model": {
+      "protocolVersion": 1,
+      "runtimeId": "codex",
+      "schemaVersion": "codex.create.v1",
+      "sourceId": "model",
+      "kind": "select",
+      "pointer": "/model"
+    },
+    "speed": {
+      "protocolVersion": 1,
+      "runtimeId": "codex",
+      "schemaVersion": "codex.create.v1",
+      "sourceId": "speed",
+      "kind": "dependent_select",
+      "pointer": "/speed",
+      "dependsOn": "/model"
+    },
+    "codexAccess": {
+      "protocolVersion": 1,
+      "runtimeId": "codex",
+      "schemaVersion": "codex.create.v1",
+      "sourceId": "codexAccess",
+      "kind": "select",
+      "pointer": "/codexAccess"
+    },
+    "reasoningEffort": {
+      "protocolVersion": 1,
+      "runtimeId": "codex",
+      "schemaVersion": "codex.create.v1",
+      "sourceId": "reasoningEffort",
+      "kind": "dependent_select",
+      "pointer": "/reasoningEffort",
+      "dependsOn": "/model"
+    }
+  },
+  "values": {
+    "model": "my-org/codex-custom",
+    "reasoningEffort": "high",
+    "fastMode": true,
+    "speed": "priority",
+    "codexAccess": "full",
+    "envVars": {
+      "EXAMPLE_FLAG": "1"
+    }
+  },
+  "revision": "13c9197f4678a61dd7adbc90"
+}

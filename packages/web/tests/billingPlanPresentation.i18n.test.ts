@@ -34,6 +34,7 @@ function proWithSeats(seats: number) {
     currentAgentSeats: 1,
     currentSeatQuantity: seats,
     proAgentSeatFractionLabel: "1/3",
+    pricing: "seat_v1",
   });
 }
 
@@ -59,6 +60,22 @@ test("the seat sentence renders in BOTH locales from one ICU message", () => {
     "已购买 3 个席位。每位人类占用 1 个席位，每个 Agent 占用 1/3 个席位。",
   );
 });
+test("under per-person pricing the seat sentence says agents take no seat, in both locales", () => {
+  const p = getBillingPlanPresentation({
+    plan: "pro",
+    displayName: null,
+    currentHumanSeats: 3,
+    currentAgentSeats: 0,
+    currentSeatQuantity: 3,
+    proAgentSeatFractionLabel: "1/10",
+    pricing: "person_v2",
+  });
+  assert.equal(p.description, "billing.proSeatsPurchased.person");
+  assert.deepEqual(p.descriptionValues, { count: 3 });
+  assert.equal(render("en", p.description, p.descriptionValues), "3 seats purchased. Each person uses 1 seat; agents don't use seats.");
+  assert.equal(render("zh-cn", p.description, p.descriptionValues), "已购买 3 个席位。每个人占用 1 个席位，Agent 不占用席位。");
+});
+
 
 test("the seat sentence pluralizes in English and does not in Chinese", () => {
   // The old code hand-rolled `seat${n === 1 ? "" : "s"}`. English needs the
@@ -85,6 +102,7 @@ test("server-supplied displayName is NOT rendered as copy", () => {
       currentAgentSeats: 0,
       currentSeatQuantity: 0,
       proAgentSeatFractionLabel: "1/3",
+      pricing: "seat_v1",
     });
     assert.ok(
       !JSON.stringify(p).includes("SERVER-SUPPLIED-NAME"),
@@ -97,10 +115,10 @@ test("each plan maps to its own ids, and every id resolves in both catalogs", ()
   // The compiler guarantees each value IS a catalog key; it cannot guarantee the
   // RIGHT key. Distinctness across plans is what a mis-wire would break.
   const plans = {
-    free: getBillingPlanPresentation({ plan: "free", displayName: null, currentHumanSeats: 0, currentAgentSeats: 0, currentSeatQuantity: 0, proAgentSeatFractionLabel: "1/3" }),
-    pro: getBillingPlanPresentation({ plan: "pro", displayName: null, currentHumanSeats: 0, currentAgentSeats: 0, currentSeatQuantity: 0, proAgentSeatFractionLabel: "1/3" }),
-    founder: getBillingPlanPresentation({ plan: "founder", displayName: null, currentHumanSeats: 0, currentAgentSeats: 0, currentSeatQuantity: 0, proAgentSeatFractionLabel: "1/3" }),
-    partner: getBillingPlanPresentation({ plan: "partner", displayName: null, currentHumanSeats: 0, currentAgentSeats: 0, currentSeatQuantity: 0, proAgentSeatFractionLabel: "1/3" }),
+    free: getBillingPlanPresentation({ plan: "free", displayName: null, currentHumanSeats: 0, currentAgentSeats: 0, currentSeatQuantity: 0, proAgentSeatFractionLabel: "1/3", pricing: "seat_v1" }),
+    pro: getBillingPlanPresentation({ plan: "pro", displayName: null, currentHumanSeats: 0, currentAgentSeats: 0, currentSeatQuantity: 0, proAgentSeatFractionLabel: "1/3", pricing: "seat_v1" }),
+    founder: getBillingPlanPresentation({ plan: "founder", displayName: null, currentHumanSeats: 0, currentAgentSeats: 0, currentSeatQuantity: 0, proAgentSeatFractionLabel: "1/3", pricing: "seat_v1" }),
+    partner: getBillingPlanPresentation({ plan: "partner", displayName: null, currentHumanSeats: 0, currentAgentSeats: 0, currentSeatQuantity: 0, proAgentSeatFractionLabel: "1/3", pricing: "seat_v1" }),
     // Pro has TWO branches — with and without provisioned seats — and they build
     // their presentation separately. Mutation testing caught that: seeding every
     // plan with 0 seats left the with-seats branch unexercised, so injecting a
@@ -131,7 +149,7 @@ test("each plan maps to its own ids, and every id resolves in both catalogs", ()
   }
 });
 
-test("Free and Pro render their distinct Joint Channel allowances in both locales", () => {
+test("Free and Pro render their distinct external channel allowances in both locales", () => {
   const free = getBillingPlanPresentation({
     plan: "free",
     displayName: null,
@@ -139,6 +157,7 @@ test("Free and Pro render their distinct Joint Channel allowances in both locale
     currentAgentSeats: 0,
     currentSeatQuantity: 0,
     proAgentSeatFractionLabel: "1/3",
+    pricing: "seat_v1",
   });
   const pro = getBillingPlanPresentation({
     plan: "pro",
@@ -147,20 +166,21 @@ test("Free and Pro render their distinct Joint Channel allowances in both locale
     currentAgentSeats: 0,
     currentSeatQuantity: 0,
     proAgentSeatFractionLabel: "1/3",
+    pricing: "seat_v1",
   });
 
   assert.ok(free.includedFeatures.includes("billing.limitedTimeFreeJointChannel"));
-  // Free already states its joint channel allowance under "Included"; it must
-  // not repeat a joint channel row under "Not included".
+  // Free already states its external channel allowance under "Included"; it
+  // must not repeat an external channel row under "Not included".
   assert.ok(!free.notIncludedFeatures.includes("billing.unlimitedJointChannels"));
   assert.ok(pro.includedFeatures.includes("billing.unlimitedJointChannels"));
 
-  // Contract v0.3: joint channels allow up to 2 free servers each; paid
-  // servers never count toward that cap.
-  assert.equal(render("en", "billing.limitedTimeFreeJointChannel"), "Use Joint Channels (each Joint Channel has 2 free-server slots)");
-  assert.equal(render("zh-cn", "billing.limitedTimeFreeJointChannel"), "使用联合频道（每个联合频道有连接 2 个免费版服务器的名额）");
-  assert.equal(render("en", "billing.unlimitedJointChannels"), "Use Joint Channels");
-  assert.equal(render("zh-cn", "billing.unlimitedJointChannels"), "使用联合频道");
+  // External channels (#wg-rbac:#16): a Free server is in at most 1 external
+  // channel, hosting or connected; the per-channel free-server slots are gone.
+  assert.equal(render("en", "billing.limitedTimeFreeJointChannel"), "1 external channel");
+  assert.equal(render("zh-cn", "billing.limitedTimeFreeJointChannel"), "1 个外部频道");
+  assert.equal(render("en", "billing.unlimitedJointChannels"), "Use external channels");
+  assert.equal(render("zh-cn", "billing.unlimitedJointChannels"), "使用外部频道");
 });
 
 test("Agent migration is presented as a Pro benefit in both locales", () => {
@@ -171,6 +191,7 @@ test("Agent migration is presented as a Pro benefit in both locales", () => {
     currentAgentSeats: 0,
     currentSeatQuantity: 0,
     proAgentSeatFractionLabel: "1/3",
+    pricing: "seat_v1",
   });
   const pro = getBillingPlanPresentation({
     plan: "pro",
@@ -179,6 +200,7 @@ test("Agent migration is presented as a Pro benefit in both locales", () => {
     currentAgentSeats: 0,
     currentSeatQuantity: 0,
     proAgentSeatFractionLabel: "1/3",
+    pricing: "seat_v1",
   });
 
   assert.ok(free.notIncludedFeatures.includes("billing.agentMigration"));

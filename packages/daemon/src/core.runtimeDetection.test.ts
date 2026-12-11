@@ -4,8 +4,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "vitest";
-import { SERVER_CAPABILITY_RUNTIME_DETECTION_ASYNC_V1, type MachineToServerMessage, type ServerToMachineMessage } from "@botiverse/raft-shared";
-import { DaemonCore, type RuntimeDetection } from "./core";
+import { SERVER_CAPABILITY_MIGRATION_BACKUP_IGNORE_SOURCES_V1, SERVER_CAPABILITY_RUNTIME_DETECTION_ASYNC_V1, type MachineToServerMessage, type ServerToMachineMessage } from "@botiverse/raft-shared";
+import { changedRuntimeVersions, DaemonCore, migrationSummaryMayReportIgnoreSources,
+  migrationSummaryMayReportIgnoredPartial, migrationSummaryMayReportSkippedUnreadable, migrationSummaryMayReportIgnoreLinesNotApplied, type RuntimeDetection } from "./core";
 import type { WebSocketLike } from "./connection";
 import type { RuntimeDetectionRoundOptions, RuntimeDetectionRoundResult } from "./runtimeDetectionRound";
 
@@ -114,6 +115,7 @@ test("task #1268: header capability → pending ready without inventory fields, 
     assert.deepEqual(pending[0]!.runtimeDetection, { status: "pending" });
     assert.equal("runtimes" in pending[0]!, false, "a pending ready carries no runtimes key");
     assert.equal("runtimeVersions" in pending[0]!, false);
+    assert.equal("runtimeCapabilities" in pending[0]!, false, "#proj-runtime:#94: nor runtime capabilities");
     assert.equal(rounds.started.length, 1, "exactly one round per connection");
     assert.deepEqual(rounds.started[0]!.options.knownRuntimeIds.slice(0, 2), ["claude", "codex"]);
     assert.equal(detectorCalls(), 0, "the in-process detector is not used on the async path");
@@ -124,6 +126,8 @@ test("task #1268: header capability → pending ready without inventory fields, 
     assert.equal(frames.length, 2);
     assert.deepEqual(frames[1]!.runtimes, ["round-alpha", "round-beta"]);
     assert.deepEqual(frames[1]!.runtimeVersions, { "round-alpha": "2.0.0" });
+    // The inventory frame carries the capability report (empty: these ids have no driver).
+    assert.deepEqual(frames[1]!.runtimeCapabilities, {});
     assert.deepEqual(frames[1]!.runtimeDetection, { status: "complete", durationMs: 1234 });
   });
 });
@@ -364,4 +368,213 @@ test("task #1268: a round's final frame prepared while a synchronous ready overt
     assert.deepEqual(s.readyFrames().at(-1)!.runtimes, ["sync-runtime"], "the older round result must not land after the synchronous inventory");
     assert.equal(s.readyFrames().length, 2, "pending, then the synchronous inventory; the stale final frame is dropped");
   }, { getComputerLifecycleReadyAcks: async () => { calls++; if (calls === 2) await gate; return []; } });
+});
+
+// Same precedence as asyncDetectionAllowed above: machine:context wins over the
+// handshake header, which counts only until the context arrives.
+const MIGRATION_IGNORE_SOURCES = SERVER_CAPABILITY_MIGRATION_BACKUP_IGNORE_SOURCES_V1;
+const acceptsIgnoreSources = (core: DaemonCore) =>
+  (core as unknown as { serverAcceptsMigrationIgnoreSources(): boolean }).serverAcceptsMigrationIgnoreSources();
+
+test("migration ignore sources: granted by machine:context → true, even without the header", async () => {
+  await withCore(async ({ core, sockets }) => {
+    const socket = sockets[0]!;
+    socket.emitUpgrade(null);
+    socket.emitOpen();
+    socket.emitContext([MIGRATION_IGNORE_SOURCES]);
+    await tick();
+    assert.equal(acceptsIgnoreSources(core), true);
+  });
+});
+
+test("migration ignore sources: header only, before any machine:context → true", async () => {
+  await withCore(async ({ core, sockets }) => {
+    const socket = sockets[0]!;
+    socket.emitUpgrade([MIGRATION_IGNORE_SOURCES]);
+    socket.emitOpen();
+    await tick();
+    assert.equal(acceptsIgnoreSources(core), true);
+  });
+});
+
+test("migration ignore sources: neither header nor context → false", async () => {
+  await withCore(async ({ core, sockets }) => {
+    const socket = sockets[0]!;
+    socket.emitUpgrade(null);
+    socket.emitOpen();
+    assert.equal(acceptsIgnoreSources(core), false);
+    socket.emitContext();
+    await tick();
+    assert.equal(acceptsIgnoreSources(core), false);
+  });
+});
+
+test("migration ignore sources: header says yes but machine:context does not → false (the context wins)", async () => {
+  await withCore(async ({ core, sockets }) => {
+    const socket = sockets[0]!;
+    socket.emitUpgrade([MIGRATION_IGNORE_SOURCES]);
+    socket.emitOpen();
+    socket.emitContext([]);
+    await tick();
+    assert.equal(acceptsIgnoreSources(core), false);
+  });
+});
+
+test("migration ignore sources: a conflicting machine:context → false, whatever it advertises", async () => {
+  await withCore(async ({ core, sockets }) => {
+    const socket = sockets[0]!;
+    socket.emitUpgrade([MIGRATION_IGNORE_SOURCES]);
+    socket.emitOpen();
+    socket.emitContext([MIGRATION_IGNORE_SOURCES]);
+    await tick();
+    assert.equal(acceptsIgnoreSources(core), true);
+    socket.emitServerMessage({ type: "machine:context", machineId: "machine-test", serverId: "server-other", capabilities: [MIGRATION_IGNORE_SOURCES] });
+    await tick();
+    assert.equal(acceptsIgnoreSources(core), false);
+  });
+});
+
+test("per-source ignore counts need both the Server and the target Computer to accept them", () => {
+  // The target parses the control manifest strictly: a Computer before 1.0.60 rejects the field,
+  // so the source sends it only when its lease says the target accepts it.
+  assert.equal(migrationSummaryMayReportIgnoreSources(true, { targetAcceptsIgnoreSources: true }), true);
+  assert.equal(migrationSummaryMayReportIgnoreSources(true, {}), false);
+  assert.equal(migrationSummaryMayReportIgnoreSources(true, { targetAcceptsIgnoreSources: false }), false);
+  assert.equal(migrationSummaryMayReportIgnoreSources(false, { targetAcceptsIgnoreSources: true }), false);
+});
+
+test("a partial mark on the ignored totals needs both the Server and the target Computer to accept it", () => {
+  assert.equal(migrationSummaryMayReportIgnoredPartial(true, { targetAcceptsIgnoredPartial: true }), true);
+  assert.equal(migrationSummaryMayReportIgnoredPartial(true, {}), false);
+  assert.equal(migrationSummaryMayReportIgnoredPartial(true, { targetAcceptsIgnoredPartial: false }), false);
+  assert.equal(migrationSummaryMayReportIgnoredPartial(false, { targetAcceptsIgnoredPartial: true }), false);
+});
+
+test("naming unreadable paths needs both the Server and the target Computer to accept it", () => {
+  assert.equal(migrationSummaryMayReportSkippedUnreadable(true, { targetAcceptsSkippedUnreadable: true }), true);
+  assert.equal(migrationSummaryMayReportSkippedUnreadable(true, {}), false);
+  assert.equal(migrationSummaryMayReportSkippedUnreadable(true, { targetAcceptsSkippedUnreadable: false }), false);
+  assert.equal(migrationSummaryMayReportSkippedUnreadable(false, { targetAcceptsSkippedUnreadable: true }), false);
+});
+
+test("naming ignore lines not applied needs both the Server and the target Computer to accept it", () => {
+  assert.equal(migrationSummaryMayReportIgnoreLinesNotApplied(true, { targetAcceptsIgnoreLinesNotApplied: true }), true);
+  assert.equal(migrationSummaryMayReportIgnoreLinesNotApplied(true, {}), false);
+  assert.equal(migrationSummaryMayReportIgnoreLinesNotApplied(true, { targetAcceptsIgnoreLinesNotApplied: false }), false);
+  assert.equal(migrationSummaryMayReportIgnoreLinesNotApplied(false, { targetAcceptsIgnoreLinesNotApplied: true }), false);
+});
+
+test("#proj-raft-computer:#120: the quiet version check re-announces only when a runtime CLI changed while connected", async () => {
+  await withCore(async ({ sockets, rounds }) => {
+    const socket = sockets[0]!;
+    socket.emitUpgrade([SERVER_CAPABILITY_RUNTIME_DETECTION_ASYNC_V1]);
+    socket.emitOpen();
+    socket.emitContext([SERVER_CAPABILITY_RUNTIME_DETECTION_ASYNC_V1]);
+    await tick();
+    rounds.started[0]!.settle({ status: "complete", detection: ROUND_DETECTION, durationMs: 10 });
+    await waitFor(() => socket.readyFrames().length === 2, "the inventory ready");
+
+    // Same versions: the check runs in its own child and tells the server nothing.
+    await waitFor(() => rounds.started.length === 2, "the first quiet check");
+    rounds.started[1]!.settle({ status: "complete", detection: ROUND_DETECTION, durationMs: 10 });
+    await waitFor(() => rounds.started.length === 3, "the next quiet check");
+    assert.equal(socket.readyFrames().length, 2, "an unchanged check sends no ready");
+
+    // An incomplete check decides nothing.
+    rounds.started[2]!.settle({ status: "incomplete", reason: "deadline", detection: { ids: [], versions: {} }, unfinishedRuntimes: ["round-alpha"], durationMs: 10 });
+    await waitFor(() => rounds.started.length === 4, "the check after an incomplete one");
+    assert.equal(socket.readyFrames().length, 2, "an incomplete check sends no ready");
+
+    // round-alpha was upgraded outside Raft: the same re-emit a web rescan does.
+    rounds.started[3]!.settle({ status: "complete", detection: { ids: ["round-alpha", "round-beta"], versions: { "round-alpha": "2.1.0" } }, durationMs: 10 });
+    await waitFor(() => socket.readyFrames().length === 3 && rounds.started.length === 5, "the rescan's pending ready and its detection round");
+    assert.deepEqual(socket.readyFrames()[2]!.runtimeDetection, { status: "pending" });
+    rounds.started[4]!.settle({ status: "complete", detection: { ids: ["round-alpha", "round-beta"], versions: { "round-alpha": "2.1.0" } }, durationMs: 10 });
+    await waitFor(() => socket.readyFrames().length === 4, "the rescan's inventory ready");
+    assert.deepEqual(socket.readyFrames()[3]!.runtimeVersions, { "round-alpha": "2.1.0" });
+  }, { runtimeVersionRecheckIntervalMs: 30 });
+});
+
+test("#proj-raft-computer:#120: a disconnect cancels a quiet check in flight", async () => {
+  await withCore(async ({ sockets, rounds }) => {
+    const socket = sockets[0]!;
+    socket.emitUpgrade([SERVER_CAPABILITY_RUNTIME_DETECTION_ASYNC_V1]);
+    socket.emitOpen();
+    socket.emitContext([SERVER_CAPABILITY_RUNTIME_DETECTION_ASYNC_V1]);
+    await tick();
+    rounds.started[0]!.settle({ status: "complete", detection: ROUND_DETECTION, durationMs: 10 });
+    await waitFor(() => rounds.started.length === 2, "a quiet check");
+    socket.close();
+    await tick();
+    assert.equal(rounds.started[1]!.cancelled, true);
+  }, { runtimeVersionRecheckIntervalMs: 30 });
+});
+
+test("#proj-raft-computer:#120: changedRuntimeVersions names installs, removals and version changes", () => {
+  const announced = { ids: ["claude", "codex", "grok"], versions: { claude: "2.1.200", codex: "0.163.0" } };
+  assert.deepEqual(changedRuntimeVersions(announced, { ids: ["grok", "codex", "claude"], versions: { claude: "2.1.200", codex: "0.163.0" } }), []);
+  assert.deepEqual(changedRuntimeVersions(announced, { ids: ["claude", "codex", "qwen"], versions: { claude: "2.1.220", codex: "0.163.0", qwen: "0.26.9" } }), ["claude", "grok", "qwen"]);
+  assert.deepEqual(changedRuntimeVersions(announced, { ids: ["claude", "codex", "grok"], versions: { claude: "2.1.200", codex: "0.163.0", grok: "1.0.70" } }), ["grok"]);
+});
+
+test("#proj-raft-computer:#120: a detection the quiet check already rescanned for does not rescan again", async () => {
+  await withCore(async ({ sockets, rounds }) => {
+    const socket = sockets[0]!;
+    socket.emitUpgrade([SERVER_CAPABILITY_RUNTIME_DETECTION_ASYNC_V1]);
+    socket.emitOpen();
+    socket.emitContext([SERVER_CAPABILITY_RUNTIME_DETECTION_ASYNC_V1]);
+    await tick();
+    rounds.started[0]!.settle({ status: "complete", detection: ROUND_DETECTION, durationMs: 10 });
+    await waitFor(() => rounds.started.length === 2, "the first quiet check");
+    const flapping = { ids: ["round-alpha", "round-beta"], versions: { "round-alpha": "2.1.0" } };
+    rounds.started[1]!.settle({ status: "complete", detection: flapping, durationMs: 10 });
+    await waitFor(() => rounds.started.length === 3, "the rescan's round");
+    // The rescan's own detection still sees the old version (the probes disagree).
+    rounds.started[2]!.settle({ status: "complete", detection: ROUND_DETECTION, durationMs: 10 });
+    await waitFor(() => socket.readyFrames().length === 4 && rounds.started.length === 4, "the rescan's ready, then the next check");
+    rounds.started[3]!.settle({ status: "complete", detection: flapping, durationMs: 10 });
+    await waitFor(() => rounds.started.length === 5, "the check after that");
+    assert.equal(socket.readyFrames().length, 4, "the same difference again sends no ready");
+  }, { runtimeVersionRecheckIntervalMs: 30 });
+});
+
+test("#proj-raft-computer:#120: no quiet check against a server without async detection", async () => {
+  await withCore(async ({ sockets, rounds }) => {
+    const socket = sockets[0]!;
+    socket.emitUpgrade(null);
+    socket.emitOpen();
+    socket.emitContext();
+    await waitFor(() => socket.readyFrames().length === 1, "the synchronous ready");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(rounds.started.length, 0, "the in-process probes and the child's would not compare");
+    assert.equal(socket.readyFrames().length, 1);
+  }, { runtimeVersionRecheckIntervalMs: 30 });
+});
+
+test("#proj-raft-computer:#120: after a converged check, a return to an earlier changed version rescans again", async () => {
+  await withCore(async ({ sockets, rounds }) => {
+    const socket = sockets[0]!;
+    socket.emitUpgrade([SERVER_CAPABILITY_RUNTIME_DETECTION_ASYNC_V1]);
+    socket.emitOpen();
+    socket.emitContext([SERVER_CAPABILITY_RUNTIME_DETECTION_ASYNC_V1]);
+    await tick();
+    const v1 = { ids: ["round-alpha", "round-beta"], versions: { "round-alpha": "2.1.0" } };
+    rounds.started[0]!.settle({ status: "complete", detection: ROUND_DETECTION, durationMs: 10 });
+    await waitFor(() => rounds.started.length === 2, "check 1");
+    rounds.started[1]!.settle({ status: "complete", detection: v1, durationMs: 10 });
+    await waitFor(() => rounds.started.length === 3, "rescan to v1");
+    rounds.started[2]!.settle({ status: "complete", detection: v1, durationMs: 10 });
+    await waitFor(() => socket.readyFrames().length === 4 && rounds.started.length === 4, "v1 announced, check 2");
+    // Rolled back and announced (here: a web rescan).
+    rounds.started[3]!.settle({ status: "complete", detection: v1, durationMs: 10 });
+    await waitFor(() => rounds.started.length === 5, "check 3 (converged)");
+    socket.emitServerMessage({ type: "machine:runtimes:rescan" });
+    await waitFor(() => rounds.started.length === 6 && rounds.started[4]!.cancelled, "the web rescan's round replaces the check in flight");
+    rounds.started[5]!.settle({ status: "complete", detection: ROUND_DETECTION, durationMs: 10 });
+    await waitFor(() => rounds.started.length === 7, "the next check after the rescan's ready");
+    // Upgraded to v1 again: rescans, though v1 triggered a rescan before.
+    const readiesBefore = socket.readyFrames().length;
+    rounds.started[6]!.settle({ status: "complete", detection: v1, durationMs: 10 });
+    await waitFor(() => socket.readyFrames().length > readiesBefore, "the re-upgrade is announced");
+  }, { runtimeVersionRecheckIntervalMs: 30 });
 });

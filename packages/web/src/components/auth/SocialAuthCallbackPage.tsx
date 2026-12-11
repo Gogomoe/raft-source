@@ -9,16 +9,21 @@ import type { IntlShape } from "react-intl";
 import { CURRENT_LEGAL_ACCEPTANCE } from "@botiverse/raft-shared";
 import api from "../../api/client";
 import { useAuthStore } from "../../store/authStore";
+import { clearSignupCampaign, signupCampaignBody } from "../../analytics/signupCampaign";
 import { getExternalBrowserLoginUrl, isEmbeddedUserAgentProviderError, PENDING_INVITE_STORAGE_KEY, sanitizeReturnTo, takePendingInviteRedirectPath } from "../../utils/socialAuth";
 import { completeSocialAuthWithOneLinkRefresh } from "../../utils/socialAuthCompletion";
+import { legalAcceptanceRefusalOf } from "../../utils/legalAcceptanceRefusal";
 import { refreshTokensWithDedupe } from "../../utils/refreshCoordinator";
 import Banner from "../ui/Banner";
 import { Button } from "@botiverse/raft-ui";
 import type { SocialAuthProviderId } from "../../hooks/useAuthProviders";
 import CenteredCardFrame from "./CenteredCardFrame";
 import { AuthPageIntro } from "./AuthPageFrame";
-import LegalAcceptanceCheckbox from "./LegalAcceptanceCheckbox";
+import { LegalAcceptanceForm } from "./LegalAcceptanceForm";
 import OpenInBrowserSignInGuide from "./OpenInBrowserSignInGuide";
+import SecondFactorSignInStep from "./SecondFactorSignInStep";
+import { readSecondFactorChallenge } from "./secondFactorSignIn";
+import type { SecondFactorChallenge } from "./secondFactorSignIn";
 
 function isSocialAuthProviderId(value: string | null): value is SocialAuthProviderId {
   return value === "google" || value === "github" || value === "apple";
@@ -26,6 +31,20 @@ function isSocialAuthProviderId(value: string | null): value is SocialAuthProvid
 
 function navigateHome() {
   window.location.replace("/");
+}
+
+// Settings "Connect" failures the user can act on. provider_conflict covers
+// more than one situation and only the server's English message tells them
+// apart, so match conservatively and fall back to generic copy; the raw server
+// text is never shown, and no copy says which account holds anything.
+function linkFailureMessageId(data: { code?: unknown; error?: unknown } | undefined) {
+  // refusal-ok: picks local copy only (not listed); the sentence is not shown on this page, for the privacy reason above.
+  if (data?.code === "email_verification_required") return "pages.socialCallback.linkEmailUnverified" as const;
+  if (data?.code !== "provider_conflict") return null;
+  const message = typeof data.error === "string" ? data.error : "";
+  // refusal-ok: needs a code or details from the server that tell the identity conflict from the others; the sentence is not shown here (no copy says which account holds anything), so until then it only picks between two local messages, and a reworded one falls back to the generic one.
+  if (message.includes("already linked to another")) return "pages.socialCallback.linkConflictIdentity" as const;
+  return "pages.socialCallback.linkConflictGeneric" as const;
 }
 
 function getProviderLabel(
@@ -52,6 +71,38 @@ interface SocialAuthCompletionData {
   linkedProvider?: string;
 }
 
+/**
+ * Signed in with a provider (the completion's body, or its second step's,
+ * which is the same): store the session, then land where the sign-in began.
+ */
+async function enterSocialSignIn(
+  data: SocialAuthCompletionData & { accessToken: string; refreshToken: string },
+  pendingLink: PendingAccountLink | null,
+  fallbackReturnTo: string,
+  session: { setTokens: (accessToken: string, refreshToken: string) => void; loadUser: () => Promise<void> },
+): Promise<void> {
+  if (pendingLink) {
+    assertAccountLinkCompleted(data, pendingLink);
+    clearPendingAccountLink(pendingLink.token);
+  }
+  session.setTokens(data.accessToken, data.refreshToken);
+
+  const pendingInviteRedirect = takePendingInviteRedirectPath();
+  if (pendingInviteRedirect) {
+    // Let the normal invite page consume the token after the OAuth round-trip.
+    // Loading the user here would race App's pending-invite effect with this
+    // callback redirect and can drop the invite before it is accepted.
+    window.location.replace(pendingInviteRedirect);
+    return;
+  }
+
+  await session.loadUser();
+  window.location.replace(sanitizeReturnTo(data.returnTo ?? fallbackReturnTo));
+}
+
+/** The provider sign-in's second step (two-step verification is on), and the link it may finish. */
+type SocialSecondStep = { challenge: SecondFactorChallenge; pendingLink: PendingAccountLink | null };
+
 export default function SocialAuthCallbackPage() {
   const { formatMessage } = useIntl();
   const setTokens = useAuthStore((state) => state.setTokens);
@@ -67,8 +118,8 @@ export default function SocialAuthCallbackPage() {
   const [forgotPassword, setForgotPassword] = useState(false);
   const [error, setError] = useState("");
   const [needsLegalAcceptance, setNeedsLegalAcceptance] = useState(false);
-  const [acceptedLegal, setAcceptedLegal] = useState(false);
   const [finishing, setFinishing] = useState(false);
+  const [secondStep, setSecondStep] = useState<SocialSecondStep | null>(null);
 
   const callbackParams = useMemo(() => {
     const searchParams = new URLSearchParams(window.location.search);
@@ -115,6 +166,8 @@ export default function SocialAuthCallbackPage() {
       const completionBody = {
         ...(pendingLink ? { pendingLinkToken: pendingLink.token } : {}),
         code: callbackParams.code,
+        // The campaign link this tab landed on, for account_created: either post can be the one that creates the account.
+        ...(callbackParams.mode === "link" ? {} : signupCampaignBody()),
         ...(includeLegalAcceptance
           ? {
               acceptTerms: true,
@@ -126,7 +179,8 @@ export default function SocialAuthCallbackPage() {
       };
       const requestCompletion = () => completeSocialAuthWithOneLinkRefresh({
         mode: callbackParams.mode,
-        complete: () => api.post<SocialAuthCompletionData>(`/auth/${callbackParams.provider}/complete`, completionBody),
+        // withCredentials: the code completes only with the cookie its callback left in this browser.
+        complete: () => api.post<SocialAuthCompletionData>(`/auth/${callbackParams.provider}/complete`, completionBody, { withCredentials: true }),
         refresh: refreshTokensWithDedupe,
       });
       if (!includeLegalAcceptance && !initialCompletion.current) {
@@ -135,8 +189,18 @@ export default function SocialAuthCallbackPage() {
       const completion = includeLegalAcceptance ? requestCompletion() : initialCompletion.current!.result;
       if (!includeLegalAcceptance) pendingLink = initialCompletion.current!.pendingLink;
       const { data } = await completion;
+      // The completion was taken (an account was created or signed in): a later account in this tab is not that campaign's.
+      clearSignupCampaign();
 
       if (epoch !== completionEpoch.current) return;
+
+      // Two-step verification is on for this account: no session yet, the
+      // second step's answer carries it (design v2 step-code).
+      const challenge = callbackParams.mode === "link" ? null : readSecondFactorChallenge(data);
+      if (challenge) {
+        setSecondStep({ challenge, pendingLink });
+        return;
+      }
 
       if (data.mode === "login") {
         if (!data.accessToken || !data.refreshToken) {
@@ -146,23 +210,12 @@ export default function SocialAuthCallbackPage() {
         ));
           return;
         }
-        if (pendingLink) {
-          assertAccountLinkCompleted(data, pendingLink);
-          clearPendingAccountLink(pendingLink.token);
-        }
-        setTokens(data.accessToken, data.refreshToken);
-
-        const pendingInviteRedirect = takePendingInviteRedirectPath();
-        if (pendingInviteRedirect) {
-          // Let the normal invite page consume the token after the OAuth round-trip.
-          // Loading the user here would race App's pending-invite effect with this
-          // callback redirect and can drop the invite before it is accepted.
-          window.location.replace(pendingInviteRedirect);
-          return;
-        }
-
-        await loadUser();
-        window.location.replace(sanitizeReturnTo(data.returnTo ?? callbackParams.returnTo));
+        await enterSocialSignIn(
+          { ...data, accessToken: data.accessToken, refreshToken: data.refreshToken },
+          pendingLink,
+          callbackParams.returnTo,
+          { setTokens, loadUser },
+        );
         return;
       }
 
@@ -186,8 +239,16 @@ export default function SocialAuthCallbackPage() {
         setRecovery(true);
         return;
       }
-      const errorCode = err?.response?.data?.error;
-      if (errorCode === "LEGAL_ACCEPTANCE_REQUIRED" || errorCode === "TERMS_CHANGED") {
+      const linkFailureId = callbackParams.mode === "link" ? linkFailureMessageId(err?.response?.data) : null;
+      if (linkFailureId) {
+        setError(formatMessage(
+          { id: linkFailureId },
+          { provider: getProviderLabel(callbackParams.provider, formatMessage) },
+        ));
+        return;
+      }
+      const errorCode = legalAcceptanceRefusalOf(err?.response?.data);
+      if (errorCode) {
         setNeedsLegalAcceptance(true);
         setError(errorCode === "TERMS_CHANGED"
           ? formatMessage({ id: "pages.socialCallback.legalChanged" })
@@ -199,6 +260,24 @@ export default function SocialAuthCallbackPage() {
       if (epoch === completionEpoch.current) setFinishing(false);
     }
   }, [callbackParams, loadUser, setTokens, formatMessage]);
+
+  const finishSecondStep = useCallback(async (body: unknown) => {
+    const data = body as SocialAuthCompletionData;
+    if (!data.accessToken || !data.refreshToken) throw new Error("second_factor_no_session");
+    await enterSocialSignIn(
+      { ...data, accessToken: data.accessToken, refreshToken: data.refreshToken },
+      secondStep?.pendingLink ?? null,
+      callbackParams.returnTo,
+      { setTokens, loadUser },
+    );
+  }, [callbackParams.returnTo, loadUser, secondStep?.pendingLink, setTokens]);
+
+  const isLinkMode = callbackParams.mode === "link";
+  // A Settings connect returns to where it started (the link flow's returnTo), not to sign-in.
+  const handleBack = useCallback(() => {
+    if (isLinkMode) window.location.replace(callbackParams.returnTo);
+    else navigateHome();
+  }, [callbackParams.returnTo, isLinkMode]);
 
   const showRecoveryForgotPassword = useCallback(() => setForgotPassword(true), []);
   const showRecoveryLogin = useCallback(() => setForgotPassword(false), []);
@@ -225,6 +304,16 @@ export default function SocialAuthCallbackPage() {
       : <LoginPage onForgotPassword={showRecoveryForgotPassword} />;
   }
 
+  if (secondStep) {
+    return (
+      <SecondFactorSignInStep
+        challenge={secondStep.challenge}
+        onSignedIn={finishSecondStep}
+        onBack={navigateHome}
+      />
+    );
+  }
+
   if (isEmbeddedUserAgentProviderError(callbackParams.error)) {
     return <OpenInBrowserSignInGuide loginUrl={getExternalBrowserLoginUrl(callbackParams.returnTo)} />;
   }
@@ -238,35 +327,14 @@ export default function SocialAuthCallbackPage() {
       <div className="w-full">
         <AuthPageIntro
           title={formatMessage(
-            { id: "pages.socialCallback.providerSignInTitle" },
+            { id: isLinkMode ? "pages.socialCallback.providerLinkTitle" : "pages.socialCallback.providerSignInTitle" },
             { provider: getProviderLabel(callbackParams.provider, formatMessage) },
           )}
         />
         {needsLegalAcceptance ? (
-          <div className="space-y-4">
-            {error && (
-              <Banner intent="warning">
-                {error}
-              </Banner>
-            )}
-            <LegalAcceptanceCheckbox
-              checked={acceptedLegal}
-              onChange={setAcceptedLegal}
-              disabled={finishing}
-            />
-            <Button
-              type="button"
-              disabled={!acceptedLegal || finishing}
-              onClick={handleFinishWithLegalAcceptance}
-              size="xl"
-              variant="accent"
-              className="w-full"
-            >
-              {finishing ? formatMessage({ id: "pages.socialCallback.finishing" }) : formatMessage({ id: "pages.socialCallback.continue" })}
-            </Button>
-          </div>
+          <LegalAcceptanceForm warning={error} busy={finishing} onContinue={handleFinishWithLegalAcceptance} />
         ) : error ? (
-          <div className="space-y-3">
+          <div className="stack-y-3">
             <Banner intent="warning">
               {error}
             </Banner>
@@ -274,9 +342,9 @@ export default function SocialAuthCallbackPage() {
               type="button"
               variant="outline"
               className="w-full"
-              onClick={navigateHome}
+              onClick={handleBack}
             >
-              {formatMessage({ id: "auth.backToSignIn.button" })}
+              {formatMessage({ id: isLinkMode ? "pages.socialCallback.backToSettings" : "auth.backToSignIn.button" })}
             </Button>
           </div>
         ) : (

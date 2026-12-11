@@ -1,7 +1,9 @@
+import { JointTaskWriteDeniedError } from "../services/jointTaskWriteAuthority";
 import type { Response } from "express";
+import { refuse } from "./refusal";
 import { ChannelConversionInProgressError } from "../services/channelConversionFenceService";
 import { DmTargetResolutionError } from "../services/dmTargetResolutionError";
-import { TaskMutationConflictError } from "../services/taskService";
+import { TaskCreateStatusError, TaskMutationConflictError, TaskSourceMessageError } from "../services/taskService";
 
 /** Preserve the same typed write-admission result on Web and Agent task routes. */
 export function respondToTaskWriteError(error: unknown, res: Response): boolean {
@@ -11,10 +13,20 @@ export function respondToTaskWriteError(error: unknown, res: Response): boolean 
   }
   // A task target like dm:@Twin that names both a human and an agent.
   if (error instanceof DmTargetResolutionError) {
-    res.status(error.status).json(error.toResponseBody());
+    refuse(res, error.status, error.toRefusal());
     return true;
   }
-  if (error instanceof TaskMutationConflictError) {
+  if (error instanceof JointTaskWriteDeniedError || error instanceof TaskMutationConflictError) {
+    res.status(error.status).json({ error: error.message, code: error.code });
+    return true;
+  }
+  // Task v2: a create item's sourceMessageId cannot carry a task.
+  if (error instanceof TaskSourceMessageError) {
+    res.status(error.status).json({ error: error.message, code: error.code });
+    return true;
+  }
+  // A create asked for a status a task can't start in (in_review, done, closed).
+  if (error instanceof TaskCreateStatusError) {
     res.status(error.status).json({ error: error.message, code: error.code });
     return true;
   }

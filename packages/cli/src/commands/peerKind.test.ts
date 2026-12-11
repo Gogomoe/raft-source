@@ -38,6 +38,8 @@ import { taskShowCommand } from "./task/show";
 import { taskUnassignCommand } from "./task/unassign";
 import { taskUnclaimCommand } from "./task/unclaim";
 import { taskUpdateCommand } from "./task/update";
+import { threadFollowCommand } from "./thread/follow";
+import { focusCommand, unfocusCommand } from "./focus/focus";
 import { threadUnfollowCommand } from "./thread/unfollow";
 
 function invalidArg(pattern: RegExp) {
@@ -50,6 +52,8 @@ test("--peer-kind appends the kind to a DM target and keeps a thread suffix", ()
   assert.equal(applyDmPeerKind("dm:@Twin", "HUMAN"), "dm:@Twin~human");
   assert.equal(applyDmPeerKind("dm:@Twin:deadbeef", "agent"), "dm:@Twin~agent:deadbeef");
   assert.equal(applyDmPeerKind("DM:@Twin:deadbeef", "human"), "DM:@Twin~human:deadbeef");
+  assert.equal(applyDmPeerKind("dm:@Twin:fceca319-cd62-4509-b8d1-27f1b96c52d1", "human"), "dm:@Twin~human:fceca319-cd62-4509-b8d1-27f1b96c52d1");
+  assert.equal(applyDmPeerKind("dm:@Twin~agent:FCECA319-CD62-4509-B8D1-27F1B96C52D1", "agent"), "dm:@Twin~agent:FCECA319-CD62-4509-B8D1-27F1B96C52D1");
   // Saying the same kind both ways is not a conflict.
   assert.equal(applyDmPeerKind("dm:@Twin~agent:deadbeef", "agent"), "dm:@Twin~agent:deadbeef");
 });
@@ -72,7 +76,10 @@ test("every command that takes a DM target declares --peer-kind", () => {
     "message send": messageSendCommand,
     "message search": messageSearchCommand,
     "attachment upload": attachmentUploadCommand,
+    "thread follow": threadFollowCommand,
     "thread unfollow": threadUnfollowCommand,
+    "focus": focusCommand,
+    "unfocus": unfocusCommand,
     "reminder schedule": reminderScheduleCommand,
     "action prepare": actionPrepareCommand,
     "task amend": taskAmendCommand,

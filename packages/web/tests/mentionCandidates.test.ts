@@ -11,6 +11,8 @@ import {
   getMentionCandidateDescription,
   getMentionCandidateServerLabel,
   isMemberScopedMentionChannel,
+  canAddFromPrivateMention,
+  mentionsServerWide,
 } from "../src/components/message/mentionCandidates";
 import type {
   MentionCandidate,
@@ -203,25 +205,6 @@ test("mention group builder keeps ranked order when thread prioritization is omi
   assert.deepEqual(createMentionCandidateSearchEntries(displayNameOnlyCandidate()).map((entry) => entry.fields[1]?.raw), ["Only Display"]);
 });
 
-test("Computer and App references keep distinct groups and keyboard order", () => {
-  const resourceCandidates: MentionCandidate[] = [
-    ...candidates,
-    { id: "computer-1", name: "Desk", displayName: "Desk", type: "computer", avatarUrl: null, description: "Office Mac" },
-    { id: "system.reminder", name: "system.reminder", displayName: "Reminder", type: "app", avatarUrl: null },
-  ];
-  const groups = buildMentionCandidateGroups({
-    candidates: resourceCandidates,
-    query: "",
-    channelMemberIds: new Set(["member-idle", "member-recent"]),
-  });
-
-  assert.deepEqual(groups.computers.map((candidate) => candidate.id), ["computer-1"]);
-  assert.deepEqual(groups.apps.map((candidate) => candidate.id), ["system.reminder"]);
-  assert.deepEqual(groups.flat.map((candidate) => candidate.type), [
-    "user", "agent", "user", "agent", "computer", "app",
-  ]);
-});
-
 function displayNameOnlyCandidate(): MentionCandidate[] {
   return [{ id: "display", name: "plain", displayName: "Only Display", type: "user", avatarUrl: null }];
 }
@@ -230,7 +213,7 @@ test("candidate descriptions are normalized for compact dropdown display", () =>
   assert.equal(getMentionCandidateDescription(candidates[2]!), "Builds frontend flows");
   assert.equal(getMentionCandidateDescription(candidates[3]!), "Research and synthesis");
   assert.equal(getMentionCandidateDescription(candidates[0]!), null);
-  assert.equal(getMentionCandidateDescription({ id: "c", name: "Desk", displayName: "Desk", type: "computer", avatarUrl: null, description: "Office\nMac" }), "Office Mac");
+  assert.equal(getMentionCandidateDescription({ id: "c", name: "Desk", displayName: "Desk", type: "agent", avatarUrl: null, description: "Office\nMac" }), "Office Mac");
 });
 
 test("joint mention candidates preserve peer server labels", () => {
@@ -298,6 +281,39 @@ test("mention autocomplete scopes candidates only for private and joint channels
   assert.equal(isMemberScopedMentionChannel(undefined), false);
 });
 
+test("private and joint channel @ list: server-wide only for whoever may add members, with the flag on (#626)", () => {
+  const privateChannel = { type: "private", serverId: "s1", archivedAt: null };
+  const known = (addChannelMembers: boolean) => ({ status: "known" as const, role: null, adminBasis: null, capabilities: { addChannelMembers }, revision: null });
+  const base = {
+    enabled: true,
+    channel: privateChannel,
+    authority: known(true),
+    currentUserId: "u1",
+    currentServerId: "s1",
+    channelHumans: [{ id: "u1", serverId: "s1", role: "member" as const }],
+    serverMembers: [{ userId: "u1", serverId: "s1", role: "member" as const }],
+  };
+  assert.equal(canAddFromPrivateMention(base), true);
+  // Flag off, no Add members capability, authority still loading, archived, joint, a public channel: no.
+  assert.equal(canAddFromPrivateMention({ ...base, enabled: false }), false);
+  assert.equal(canAddFromPrivateMention({ ...base, authority: known(false) }), false);
+  assert.equal(canAddFromPrivateMention({ ...base, authority: { status: "loading" } }), false);
+  assert.equal(canAddFromPrivateMention({ ...base, channel: { ...privateChannel, archivedAt: "2026-11-01T00:00:00.000Z" } }), false);
+  assert.equal(canAddFromPrivateMention({ ...base, channel: { ...privateChannel, type: "joint" } }), true);
+  assert.equal(canAddFromPrivateMention({ ...base, channel: { ...privateChannel, type: "joint" }, authority: known(false) }), false);
+  assert.equal(canAddFromPrivateMention({ ...base, channel: { ...privateChannel, type: "channel" } }), false);
+  assert.equal(canAddFromPrivateMention({ ...base, channel: null }), false);
+  // No role for the viewer on this server (signed out, another server's roster): no.
+  assert.equal(canAddFromPrivateMention({ ...base, currentUserId: null, channelHumans: [], serverMembers: [] }), false);
+
+  assert.equal(mentionsServerWide({ type: "private" }, true), true);
+  assert.equal(mentionsServerWide({ type: "private" }, false), false);
+  assert.equal(mentionsServerWide({ type: "joint" }, true), true);
+  assert.equal(mentionsServerWide({ type: "joint" }, false), false);
+  assert.equal(mentionsServerWide({ type: "channel" }, false), true);
+  assert.equal(mentionsServerWide({ type: "dm" }, false), true);
+});
+
 test("MessageInput #channel autocomplete keeps CJK query text like @mentions", () => {
   assert.equal(AUTOCOMPLETE_TRIGGER_QUERY, String.raw`[\p{L}\p{N}_-]*`);
   assert.equal("hello @铁根".match(MENTION_TRIGGER)?.[1], "铁根");
@@ -323,8 +339,8 @@ test("external (Slack) candidates land in their own group and reach flat", () =>
   assert.deepEqual(groups.externals.map((c) => c.id), ["proj-august", "proj-huarong"]);
   assert.ok(groups.flat.some((c) => c.id === "proj-august"), "external must reach flat");
   assert.ok(groups.flat.some((c) => c.id === "proj-huarong"), "external must reach flat");
-  // Order: inChannel, externals (in-channel group, Slack-tagged), notInChannel,
-  // computers, apps — externals slot between inChannel and notInChannel so the
+  // Order: inChannel, externals (in-channel group, Slack-tagged), notInChannel
+  // — externals slot between inChannel and notInChannel so the
   // keyboard navigation order matches the visual "in this channel → Slack →
   // not in this channel" layout.
   const augIdx = groups.flat.findIndex((c) => c.id === "proj-august");

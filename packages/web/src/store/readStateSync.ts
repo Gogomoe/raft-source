@@ -1,3 +1,4 @@
+import { compareActivitySeq } from "./activitySeq";
 import type { InboxScopeReadFrontier } from "@botiverse/raft-shared";
 // This file is on the STARTUP path, so it consumes the uint64 primitive from
 // its own narrow module rather than the barrel.
@@ -94,9 +95,11 @@ type ReadStateProjectionListener = (serverId: string, scopeId: string, projectio
 
 const channelReadListeners = new Set<ChannelReadListener>();
 const persistedChannelReadListeners = new Set<PersistedChannelReadListener>();
-const acceptedReadStates = new Map<string, { maxReadSeq: number; readStateVersion: number; generation: number }>();
+const acceptedReadStates = new Map<string, { maxReadSeq: number; readStateVersion: number; markedUnread: boolean; generation: number }>();
 const acceptedReadStateProjections = new Map<string, ReadStateProjection>();
 const readStateProjectionListeners = new Set<ReadStateProjectionListener>();
+type MarkedUnreadListener = (serverId: string, scopeId: string, markedUnread: boolean) => void;
+const markedUnreadListeners = new Set<MarkedUnreadListener>();
 let acceptedReadStateGeneration = 0;
 
 export type ReadStateUpdate = {
@@ -106,6 +109,12 @@ export type ReadStateUpdate = {
   readStateVersion: number;
   /** Unread left after the read, when the server computed it (older servers omit it). */
   unreadCount?: number;
+  /**
+   * Marked unread with nothing countable (Mark as Unread on a conversation
+   * whose messages after the read point are all the person's own): shown
+   * unread with no number. Sent only when true; absent means not marked.
+   */
+  markedUnread?: true;
 };
 
 export type ReadStateApplyResult = "accepted" | "stale";
@@ -117,6 +126,66 @@ export interface ReadStateProjection {
   firstUnreadMessageId: string | null;
   firstMentionMessageId: string | null;
   complete: boolean;
+  /**
+   * #triage:#244: the newest seq the projection covers, when it was made
+   * from loaded messages: its read cursor or the newest loaded message. A message the page never received
+   * (the socket was down) is not in it, so a row whose served activity is
+   * newer than this is not covered: see projectionCoversActivity.
+   */
+  throughSeq?: number | null;
+  /**
+   * #triage:#244: the seqs of the loaded messages above the read cursor, set
+   * only on a complete projection (loadedReadStateProjection: the loaded
+   * window reaches back to the read, has no gap and no newer page). Seqs are
+   * server-wide, so a conversation's are not contiguous: a lowering is proven
+   * by the window being complete AND the row's activity message being one of
+   * these (a frozen tab that missed the newest reply does not have it).
+   * Absent: nothing proven above the read.
+   */
+  loadedSeqsAboveRead?: readonly number[];
+  /** The read cursor the projection counted from (diagnostics, #244). */
+  readSeq?: number;
+  /** How many loaded messages, and the lowest loaded seq, it looked at (diagnostics, #244). */
+  loadedCount?: number;
+  loadedMinSeq?: number | null;
+}
+
+/** What a projection covers: its read cursor (all read, loaded or not) and the newest loaded message it counted. */
+export function projectionThroughSeq(messages: readonly { seq?: number | null }[], maxReadSeq: number): number {
+  return messages.reduce((max, message) => (message.seq != null && message.seq > max ? message.seq : max), maxReadSeq);
+}
+
+/**
+ * #triage:#244: may a projection LOWER a row served with activity through
+ * `activitySeq`? A read at or past it proves it (nothing after the read is
+ * left). Otherwise only a complete projection (its window reaches from the
+ * read to the latest with no gap) that has the row's activity message loaded
+ * proves it. Seqs are server-wide (not contiguous within a conversation), so
+ * this is decided by the window's own ordering, never by integer adjacency.
+ * An unknown side proves nothing, so the served (higher) count stays.
+ */
+export function projectionProvesLowering(projection: ReadStateProjection, activitySeq: string | null | undefined): boolean {
+  if (activitySeq == null || compareActivitySeq(activitySeq, "0") < 0) return false; // unknown, or not a canonical seq
+  if (projection.readSeq != null && compareActivitySeq(activitySeq, String(projection.readSeq)) <= 0) return true;
+  if (!projection.complete || !projection.loadedSeqsAboveRead) return false;
+  return projection.loadedSeqsAboveRead.some((seq) => compareActivitySeq(activitySeq, String(seq)) === 0);
+}
+
+/** What a projection made from `messages` read through `maxReadSeq` covers, and its inputs (#244 diagnostics). */
+export function projectionCoverage(messages: readonly { seq?: number | null }[], maxReadSeq: number): Pick<ReadStateProjection, "throughSeq" | "loadedSeqsAboveRead" | "readSeq" | "loadedCount" | "loadedMinSeq"> {
+  const seqs = messages.flatMap((message) => (message.seq != null ? [message.seq] : []));
+  return {
+    throughSeq: projectionThroughSeq(messages, maxReadSeq),
+    loadedSeqsAboveRead: seqs.filter((seq) => seq > maxReadSeq),
+    readSeq: maxReadSeq,
+    loadedCount: messages.length,
+    loadedMinSeq: seqs.length > 0 ? Math.min(...seqs) : null,
+  };
+}
+
+/** Does a projection cover a row served with activity through `activitySeq`? (An unknown side is covered, as before.) */
+export function projectionCoversActivity(projection: ReadStateProjection, activitySeq: string | null | undefined): boolean {
+  return projection.throughSeq == null || compareActivitySeq(activitySeq, String(projection.throughSeq)) <= 0;
 }
 
 function readStateKey(serverId: string, scopeId: string): string {
@@ -145,6 +214,19 @@ export function registerPersistedChannelReadListener(listener: PersistedChannelR
   return () => persistedChannelReadListeners.delete(listener);
 }
 
+/**
+ * Told whenever an accepted read state says the scope is, or is no longer,
+ * marked unread (store/markedUnreadStore keeps the shown flags).
+ */
+export function registerMarkedUnreadListener(listener: MarkedUnreadListener) {
+  markedUnreadListeners.add(listener);
+  return () => markedUnreadListeners.delete(listener);
+}
+
+function notifyMarkedUnread(serverId: string, scopeId: string, markedUnread: boolean) {
+  for (const listener of markedUnreadListeners) listener(serverId, scopeId, markedUnread);
+}
+
 export function registerReadStateProjectionListener(listener: ReadStateProjectionListener) {
   readStateProjectionListeners.add(listener);
   // Stryker disable next-line ArrowFunction: unsubscribe identity is lifecycle glue; projection listener behavior is covered by inbox/thread integration tests.
@@ -169,11 +251,16 @@ function normalizeReadStateScope(payload: unknown): ReadStateScope | null {
   if (!isNonNegativeSafeInteger(readStateVersion)) {
     return reportReadStateIngressCorrupt("readStateVersion", "read_state_version_invalid");
   }
-  // Optional hint: a malformed count is dropped, never the read fact it rides on.
-  const { unreadCount } = payload as Record<string, unknown>;
-  return isNonNegativeSafeInteger(unreadCount)
-    ? { scopeId, maxReadSeq, readStateVersion, unreadCount }
-    : { scopeId, maxReadSeq, readStateVersion };
+  // Optional hints: a malformed count is dropped, never the read fact it rides
+  // on; the mark is true or absent.
+  const { unreadCount, markedUnread } = payload as Record<string, unknown>;
+  return {
+    scopeId,
+    maxReadSeq,
+    readStateVersion,
+    ...(isNonNegativeSafeInteger(unreadCount) ? { unreadCount } : {}),
+    ...(markedUnread === true ? { markedUnread: true as const } : {}),
+  };
 }
 
 export function normalizeReadStateUpdated(payload: unknown): ReadStateUpdate | null {
@@ -212,19 +299,40 @@ export function normalizeReadStateUpdatedBulk(payload: unknown): ReadStateUpdate
     .filter((scope): scope is ReadStateUpdate => scope !== null);
 }
 
+/**
+ * At the version already held, a mark is the honest value: every change of the
+ * flag moves the version, so one carrier that says "marked" at version v (the
+ * server's write) outranks another that omits it at v (a reader that does not
+ * carry the flag, or carries it as absent). The read point itself is unchanged.
+ */
+function upgradeMarkAtSameVersion(
+  serverId: string,
+  scopeId: string,
+  previous: { readStateVersion: number; markedUnread: boolean },
+  readStateVersion: number,
+  markedUnread: boolean,
+): void {
+  if (readStateVersion !== previous.readStateVersion || !markedUnread || previous.markedUnread) return;
+  previous.markedUnread = true;
+  notifyMarkedUnread(serverId, scopeId, true);
+}
+
 export function consumeReadStateUpdate(update: ReadStateUpdate): ReadStateApplyResult {
   const key = readStateKey(update.serverId, update.scopeId);
   const previous = acceptedReadStates.get(key);
   if (previous && update.readStateVersion <= previous.readStateVersion) {
+    upgradeMarkAtSameVersion(update.serverId, update.scopeId, previous, update.readStateVersion, update.markedUnread === true);
     return "stale";
   }
 
   acceptedReadStates.set(key, {
     maxReadSeq: update.maxReadSeq,
     readStateVersion: update.readStateVersion,
+    markedUnread: update.markedUnread === true,
     generation: ++acceptedReadStateGeneration,
   });
   acceptedReadStateProjections.delete(key);
+  notifyMarkedUnread(update.serverId, update.scopeId, update.markedUnread === true);
   return "accepted";
 }
 
@@ -320,9 +428,11 @@ export function consumeReadStateSnapshot(
 
   if (frontier.kind === "absent") {
     if (supersededBySocket) return { kind: "stale", latestActivitySeq: null };
-    if (!acceptedReadStates.has(key)) return { kind: "cleared", latestActivitySeq: null };
+    const cleared = acceptedReadStates.get(key);
+    if (!cleared) return { kind: "cleared", latestActivitySeq: null };
     acceptedReadStates.delete(key);
     acceptedReadStateProjections.delete(key);
+    if (cleared.markedUnread) notifyMarkedUnread(serverId, scopeId, false);
     return { kind: "cleared", latestActivitySeq: null };
   }
 
@@ -343,15 +453,18 @@ export function consumeReadStateSnapshot(
   if (supersededBySocket) return { kind: "stale", latestActivitySeq: rowEvidence };
   const previous = acceptedReadStates.get(key);
   if (previous && frontier.readStateVersion <= previous.readStateVersion) {
+    upgradeMarkAtSameVersion(serverId, scopeId, previous, frontier.readStateVersion, frontier.markedUnread === true);
     return { kind: "stale", latestActivitySeq: rowEvidence };
   }
 
   acceptedReadStates.set(key, {
     maxReadSeq: Number(parsed),
     readStateVersion: frontier.readStateVersion,
+    markedUnread: frontier.markedUnread === true,
     generation: ++acceptedReadStateGeneration,
   });
   acceptedReadStateProjections.delete(key);
+  notifyMarkedUnread(serverId, scopeId, frontier.markedUnread === true);
   return { kind: "accepted", latestActivitySeq: frontier.latestActivity?.seq ?? null };
 }
 
@@ -386,7 +499,7 @@ export function consumeReadStateSnapshotRows(
   });
 }
 
-export function getAcceptedReadState(serverId: string | null | undefined, scopeId: string): { maxReadSeq: number; readStateVersion: number } | null {
+export function getAcceptedReadState(serverId: string | null | undefined, scopeId: string): { maxReadSeq: number; readStateVersion: number; markedUnread: boolean } | null {
   // Stryker disable next-line ConditionalExpression: no-server is a defensive reset-time guard; normal server filtering is covered by other-server tests.
   if (!serverId) return null;
   return acceptedReadStates.get(readStateKey(serverId, scopeId)) ?? null;

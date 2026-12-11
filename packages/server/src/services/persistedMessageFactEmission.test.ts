@@ -1,5 +1,5 @@
+import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
 import { dbTest as test } from "../test/integration/dbTest";
-import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
 
@@ -21,12 +21,9 @@ import {
 import { prepareActionCard } from "./actionCardsService";
 import { broadcastAndDeliver, broadcastSystemMessage, recordInboxFactsForPersistedMessages } from "./messageService";
 import * as taskService from "./taskService";
+import { seedPreV2Task } from "../test/integration/preV2Task";
 import { withChannelDelivery } from "../test/orchestratorStub";
 
-
-afterEach(async () => {
-  await closeTestDatabase();
-});
 
 function createIoStub() {
   const roomChain = {
@@ -122,8 +119,10 @@ test("persisted message boundary emits inbox facts for every countable message c
   });
   assert.ok((await factsForMessage(system.id)).length > 0, "noteworthy system broadcasts must emit inbox facts");
 
-  const { tasks: [task] } = await taskService.createTasks(channel.id, "user", owner.id, [{ title: "task body should emit" }]);
-  assert.ok((await factsForMessage(task.messageId)).length > 0, "task body chat rows must emit inbox facts");
+  // Task creation no longer posts a body chat row (task v2); pre-v2 host
+  // messages still exist, and a status change on them must not add facts.
+  const { task } = await seedPreV2Task(channel.id, "user", owner.id, "task body should emit");
+  assert.ok((await factsForMessage(task.messageId)).length > 0, "pre-v2 task body chat rows carry inbox facts");
 
   const beforeClaimFactCount = (await factsForMessage(task.messageId)).length;
   // v1.4: the task id is the canonical row id; the host message id is separate.
@@ -237,6 +236,7 @@ test("persisted message boundary expands joint storage rows to local projection 
     { channelId: localChannelA.id, userId: ownerA.id },
     { channelId: localChannelB.id, userId: ownerB.id },
   ]);
+  await fillJointMembersFromChannelHumans();
   const [message] = await db.insert(messages).values({
     channelId: canonicalChannel.id,
     senderType: "user",
@@ -351,6 +351,7 @@ test("persisted message boundary skips local joint-face rows", async ({ db: data
     { channelId: localChannelA.id, userId: ownerA.id },
     { channelId: localChannelB.id, userId: ownerB.id },
   ]);
+  await fillJointMembersFromChannelHumans();
   const [message] = await db.insert(messages).values({
     channelId: localChannelA.id,
     senderType: "user",

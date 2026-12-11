@@ -60,6 +60,12 @@ test("inbox message normalization carries the sender time zone from either key c
   assert.equal(normalizeInboxVisibleMessage(message(4)).sender_timezone, null);
 });
 
+test("normalized inbox messages keep an outside sender's origin, from either spelling", () => {
+  assert.deepEqual(normalizeInboxVisibleMessage(message(1, { sender_origin: { kind: "guest" } })).sender_origin, { kind: "guest" });
+  assert.deepEqual(normalizeInboxVisibleMessage(message(2, { senderOrigin: { kind: "other_server", serverSlug: "acme" } })).sender_origin, { kind: "other_server", serverSlug: "acme" });
+  assert.equal("sender_origin" in normalizeInboxVisibleMessage(message(3)), false);
+});
+
 test("agent inbox state machine locally holds exact-target pending messages", () => {
   const pendingMessages = [40, 41, 42, 43, 44].map((seq) => message(seq));
 
@@ -794,5 +800,67 @@ test("task writes forward the model-seen boundary like a send", () => {
     });
     assert.equal(boundaryOnly.outcome, "forward", action);
     assert.equal(boundaryOnly.forwardSeenUpToSeq, 30, action);
+  }
+});
+
+test("freshness hold deduplicates repeated pending messages so heldMessages and newMessageCount stay exact (#triage:#487 / #6344)", () => {
+  const dup = message(81, { message_id: "msg-81", sender_id: "human-1", content: "please check" });
+  const plan = planAgentInboxSideEffect({
+    agentId: "agent-1",
+    action: "send",
+    target: "#general",
+    continueAnyway: false,
+    pendingMessages: [
+      dup,
+      { ...dup },
+      message(82, { message_id: "msg-82", sender_id: "human-1", content: "follow-up" }),
+    ],
+    recentMessages: [],
+  });
+
+  assert.equal(plan.outcome, "held");
+  assert.equal(plan.localResponse?.newMessageCount, 2);
+  assert.equal(plan.localResponse?.shownMessageCount, 2);
+  assert.equal(plan.localResponse?.omittedMessageCount, 0);
+  assert.deepEqual(
+    plan.localResponse?.heldMessages?.map((item) => item.message_id),
+    ["msg-81", "msg-82"],
+  );
+  const decision = recordedDecision(plan.effects);
+  assert.equal(decision.pendingCount, 2);
+  assert.equal(decision.heldMessageCount, 2);
+});
+
+test("freshness hold dedup preserves seq and message_id regardless of duplicate order (#triage:#487 / #6344)", () => {
+  const seqLess = message(0, { message_id: "msg-91", sender_id: "human-1", content: "hello" });
+  delete seqLess.seq;
+  const withSeq = message(91, { message_id: "msg-91", sender_id: "human-1", content: "hello" });
+  const idLess = message(92, { sender_id: "human-1", content: "world" });
+  delete idLess.message_id;
+  delete idLess.id;
+  const withId = message(92, { message_id: "msg-92", sender_id: "human-1", content: "world" });
+
+  for (const pendingMessages of [
+    [seqLess, withSeq, idLess, withId],
+    [withSeq, seqLess, withId, idLess],
+  ]) {
+    const plan = planAgentInboxSideEffect({
+      agentId: "agent-1",
+      action: "send",
+      target: "#general",
+      continueAnyway: false,
+      pendingMessages,
+      recentMessages: [],
+    });
+    assert.equal(plan.outcome, "held");
+    assert.equal(plan.localResponse?.seenUpToSeq, 92);
+    assert.equal(plan.localResponse?.newMessageCount, 2);
+    assert.deepEqual(
+      plan.localResponse?.heldMessages?.map((item) => ({ id: item.message_id, seq: item.seq })),
+      [
+        { id: "msg-91", seq: 91 },
+        { id: "msg-92", seq: 92 },
+      ],
+    );
   }
 });

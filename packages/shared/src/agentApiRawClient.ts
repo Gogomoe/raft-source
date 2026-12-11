@@ -91,13 +91,19 @@ export type AgentApiRawClientMethodArgs<K extends AgentApiRouteKey> =
       ? [AgentApiRequestBodyByRoute[K]] extends [never]
         ? []
         : [body: AgentApiRequestBodyByRoute[K]]
-      : [query: AgentApiRequestQueryByRoute[K]]
+      // A query whose fields are all optional may be left out (`server.info()`).
+      : {} extends AgentApiRequestQueryByRoute[K]
+        ? [query?: AgentApiRequestQueryByRoute[K]]
+        : [query: AgentApiRequestQueryByRoute[K]]
     : [AgentApiRequestQueryByRoute[K]] extends [never]
       ? [AgentApiRequestBodyByRoute[K]] extends [never]
         ? [params: AgentApiRequestParamsByRoute[K]]
         : [params: AgentApiRequestParamsByRoute[K], body: AgentApiRequestBodyByRoute[K]]
       : [AgentApiRequestBodyByRoute[K]] extends [never]
-        ? [params: AgentApiRequestParamsByRoute[K], query: AgentApiRequestQueryByRoute[K]]
+        // As above: an all-optional query may be left out (`messages.resolve(params)`).
+        ? {} extends AgentApiRequestQueryByRoute[K]
+          ? [params: AgentApiRequestParamsByRoute[K], query?: AgentApiRequestQueryByRoute[K]]
+          : [params: AgentApiRequestParamsByRoute[K], query: AgentApiRequestQueryByRoute[K]]
         : [
           params: AgentApiRequestParamsByRoute[K],
           query: AgentApiRequestQueryByRoute[K],

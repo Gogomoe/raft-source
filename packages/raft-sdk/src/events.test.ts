@@ -18,7 +18,7 @@ test("receive projects typed snake/camel message fields and preserves batch curs
     assert.equal(url.searchParams.get("limit"), "100");
     assert.equal(init?.method, "GET");
     assert.equal(init?.cache, "no-store");
-    assert.equal(init?.redirect, "error");
+    assert.equal(init?.redirect, "manual");
     assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${credential}`);
     return Response.json({ ...batch([
       { message_id: "first", seq: 13, sender_type: "human", sender_name: "Ada",
@@ -53,6 +53,27 @@ test("receive projects typed snake/camel message fields and preserves batch curs
   assert.equal(second.senderType, "agent");
   assert.equal(second.senderName, "Bot");
   assert.equal(second.channelId, "channel");
+});
+
+test("an author that is not a Raft account: senderName is +<source>:<name>, externalSender is the structured author", async () => {
+  const sdk = client(async () => Response.json(batch([
+    { message_id: "bridged", seq: 20, sender_type: "third_party_app", sender_name: "+slack:Ada", mentioned: false,
+      external_sender: { source: "slack", display_name: "Ada" }, content: "hello" },
+    { message_id: "raft", seq: 21, sender_type: "human", sender_name: "Ada", content: "hello" },
+    // A source this SDK does not know: no structured author, and the name is still no handle.
+    { message_id: "later", seq: 22, sender_type: "third_party_app", sender_name: "+discord:Ada", mentioned: false,
+      external_sender: { source: "discord", display_name: "Ada" }, content: "hello" },
+  ])));
+  const result = await sdk.events.receive();
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  const [bridged, raft, later] = result.data.events;
+  assert.equal(bridged.senderName, "+slack:Ada");
+  assert.deepEqual(bridged.externalSender, { source: "slack", display_name: "Ada" });
+  assert.equal(raft.senderName, "Ada");
+  assert.equal("externalSender" in raft, false);
+  assert.equal(later.senderName, "+discord:Ada");
+  assert.equal("externalSender" in later, false);
 });
 
 test("empty receive and latest preserve nullable cursor without inventing events", async () => {
@@ -134,6 +155,18 @@ test("third party provenance stays typed and inert; unknown senders are not huma
     { sender_type: "human", external_message: provenance },
   ]))).events.receive();
   assert.equal(forged.ok, false);
+});
+
+test("an anonymous Slack message without optional provenance remains readable by the existing SDK", async () => {
+  const result = await client(async () => Response.json(batch([
+    { sender_type: "third_party_app", sender_id: "", sender_name: "Slack", content: "anonymous body", mentioned: false },
+  ]))).events.receive();
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.data.events[0].senderType, "third_party_app");
+  assert.equal(result.data.events[0].senderName, "Slack");
+  assert.equal(result.data.events[0].content, "anonymous body");
+  assert.equal(result.data.events[0].externalMessage, undefined);
 });
 
 test("cursor ack passes ack=cursor with the previous cursor and reports the Server's ack mode", async () => {

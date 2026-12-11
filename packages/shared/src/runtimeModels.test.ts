@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
+  allowedReasoningEffortsForModel,
   BUILTIN_RUNTIME_HOST_PROVIDER_ENV_SCRUB_KEYS,
-  BUILTIN_RUNTIME_GATEWAY_PROVIDER_ENV_KEYS,
   BUILTIN_RUNTIME_PROVIDER_BLOCKED_HOST_ENV_KEYS,
   BUILTIN_RUNTIME_PROVIDER_ENV_KEYS,
   BUILTIN_RUNTIME_PROVIDERS,
@@ -9,15 +9,17 @@ import {
   PI_BUILTIN_PROVIDER_DEFAULT_MODELS,
   PI_BUILTIN_PROVIDER_CONNECTION_PROBES,
   PI_BUILTIN_PROVIDER_MODELS,
-  PROVIDER_CONNECTION_PROVIDER_IDS,
+  ANTIGRAVITY_AGY_CHOOSES_MODEL,
   getDefaultModel,
   getStaticRuntimeModelSourceSet,
   hasStaticRuntimeModelSource,
   hydrateRuntimeConfig,
+  parseRuntimeConfig,
   RUNTIME_MODELS,
   STATIC_RUNTIME_MODEL_SOURCE_IDS,
   STATIC_RUNTIME_MODEL_SOURCE_VERIFICATION,
   runtimeConfigToLaunchFields,
+  sanitizeRuntimeModelUnavailable,
 } from "./index";
 
 test("only declared closed catalogs are static model sources", () => {
@@ -57,11 +59,13 @@ test("declared static model sources carry their daemon verification contract", (
   assert.equal(getStaticRuntimeModelSourceSet("opencode"), undefined);
 });
 
-test("Codex bundled fallback tracks upstream picker order and default (GPT-6.1 Sol first)", () => {
-  // Upstream codex-rs/models-manager/models.json (rust-v0.162.0) priorities:
-  // gpt-6.1-sol 1, gpt-6-astra 2, gpt-6-sol 3, gpt-6-luna 4, gpt-5.6-sol 5, ...
-  assert.equal(getDefaultModel("codex"), "gpt-6.1-sol");
-  assert.deepEqual(RUNTIME_MODELS.codex.slice(0, 7).map((model) => model.id), [
+test("Codex bundled fallback tracks upstream picker order and default (GPT-6.2 Sol first)", () => {
+  // Upstream codex-rs/models-manager/models.json (rust-v0.169.1) priorities:
+  // gpt-6.2-sol 1, gpt-6.2-astra 2, gpt-6.1-terra 3, gpt-6.1-sol 4, gpt-6-astra 5, ...
+  assert.equal(getDefaultModel("codex"), "gpt-6.2-sol");
+  assert.deepEqual(RUNTIME_MODELS.codex.slice(0, 9).map((model) => model.id), [
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
     "gpt-6.1-sol",
     "gpt-6-astra",
     "gpt-6-sol",
@@ -71,6 +75,20 @@ test("Codex bundled fallback tracks upstream picker order and default (GPT-6.1 S
     "gpt-5.6-luna",
   ]);
   const byId = (id: string) => RUNTIME_MODELS.codex.find((model) => model.id === id);
+  assert.deepEqual(byId("gpt-6.2-sol"), {
+    id: "gpt-6.2-sol",
+    label: "GPT-6.2 Sol",
+    supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    defaultReasoningEffort: "low",
+    verified: "launchable",
+  });
+  assert.deepEqual(byId("gpt-6.2-astra"), {
+    id: "gpt-6.2-astra",
+    label: "GPT-6.2 Astra",
+    supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    defaultReasoningEffort: "low",
+    verified: "launchable",
+  });
   assert.deepEqual(byId("gpt-6.1-sol"), {
     id: "gpt-6.1-sol",
     label: "GPT-6.1 Sol",
@@ -106,6 +124,7 @@ test("Claude model catalog includes latest aliases and selected pinned versions"
       "Claude Opus 4.8",
       "Claude Opus 4.7",
       "Claude Opus 4.6",
+      "Claude Fable 5.2",
       "Claude Fable 5.1",
       "Claude Fable 5",
       "Claude Sonnet 5.5",
@@ -127,6 +146,7 @@ test("Claude model catalog includes latest aliases and selected pinned versions"
     "claude-opus-4-8",
     "claude-opus-4-7",
     "claude-opus-4-6",
+    "claude-fable-5-2",
     "claude-fable-5-1",
     "claude-fable-5",
     "claude-sonnet-5-5",
@@ -185,24 +205,37 @@ test("Grok bundled catalog offers 4.6 without changing the existing default or c
 });
 
 test("Built-in Kimi provider defaults mirror Pi internal defaults independent of display order", () => {
-  assert.equal(PI_BUILTIN_PROVIDER_DEFAULT_MODELS.moonshotai, "moonshotai/kimi-k2.6");
-  assert.equal(PI_BUILTIN_PROVIDER_DEFAULT_MODELS["moonshotai-cn"], "moonshotai-cn/kimi-k2.6");
-  assert.equal(PI_BUILTIN_PROVIDER_DEFAULT_MODELS.openrouter, "openrouter/moonshotai/kimi-k2.6");
+  // pi 1.5.1 moved the Moonshot defaults to K2.7 Code on both sites and openrouter.
+  assert.equal(PI_BUILTIN_PROVIDER_DEFAULT_MODELS.moonshotai, "moonshotai/kimi-k2.7-code");
+  assert.equal(PI_BUILTIN_PROVIDER_DEFAULT_MODELS["moonshotai-cn"], "moonshotai-cn/kimi-k2.7-code");
+  assert.equal(PI_BUILTIN_PROVIDER_DEFAULT_MODELS.openrouter, "openrouter/moonshotai/kimi-k2.7-code");
 
-  assert.equal(PI_BUILTIN_PROVIDER_MODELS.moonshotai[0]?.id, "moonshotai/kimi-k2.7-code");
-  assert.equal(PI_BUILTIN_PROVIDER_MODELS["moonshotai-cn"][0]?.id, "moonshotai-cn/kimi-k2.7-code");
+  // pi 1.5.0 added Kimi K3.1 Pro at the head of both Moonshot providers; the default stays K2.6.
+  assert.equal(PI_BUILTIN_PROVIDER_MODELS.moonshotai[0]?.id, "moonshotai/kimi-k3.1-pro");
+  assert.equal(PI_BUILTIN_PROVIDER_MODELS["moonshotai-cn"][0]?.id, "moonshotai-cn/kimi-k3.1-pro");
   assert.notEqual(PI_BUILTIN_PROVIDER_MODELS.moonshotai[0]?.id, PI_BUILTIN_PROVIDER_DEFAULT_MODELS.moonshotai);
+});
+
+test("Built-in DeepSeek provider defaults to Flash rather than Pro (#oar-raft:d167aacf)", () => {
+  const deepseekModels = PI_BUILTIN_PROVIDER_MODELS.deepseek;
+  assert.equal(PI_BUILTIN_PROVIDER_DEFAULT_MODELS.deepseek, "deepseek/deepseek-flash");
+  assert.equal(getDefaultModel("builtin"), "deepseek/deepseek-flash");
+  assert.equal(deepseekModels[0]?.id, "deepseek/deepseek-v4-pro");
+  assert.notEqual(deepseekModels[0]?.id, PI_BUILTIN_PROVIDER_DEFAULT_MODELS.deepseek);
+  assert.ok(deepseekModels.some((model) => model.id === "deepseek/deepseek-flash"));
+  assert.ok(deepseekModels.some((model) => model.id === "deepseek/deepseek-v4-pro"));
 });
 
 test("Built-in Xiaomi MiMo provider is generated from the Pi model catalog", () => {
   const xiaomiModels = PI_BUILTIN_PROVIDER_MODELS.xiaomi;
 
-  // pi 1.3.0 (as 1.2.0, 1.1.0 and 1.0.2 did) lists MiMo-V2.6 first but keeps V2.5-Pro as the provider default.
-  assert.equal(PI_BUILTIN_PROVIDER_DEFAULT_MODELS.xiaomi, "xiaomi/mimo-v2.5-pro");
+  // pi 1.4.0 made MiMo-V2.6-Pro the provider default when the V2.5 ids left the catalog
+  // (1.3.0 and earlier listed V2.6 first but kept V2.5-Pro as the default).
+  assert.equal(PI_BUILTIN_PROVIDER_DEFAULT_MODELS.xiaomi, "xiaomi/mimo-v2.6-pro");
   assert.equal(xiaomiModels[0]?.id, "xiaomi/mimo-v2.6-pro");
   assert.equal(xiaomiModels[0]?.label, "MiMo-V2.6-Pro");
   assert.ok(xiaomiModels.some((model) => model.id === PI_BUILTIN_PROVIDER_DEFAULT_MODELS.xiaomi));
-  assert.ok(xiaomiModels.some((model) => model.id === "xiaomi/mimo-v2.5-pro-ultraspeed"));
+  assert.ok(xiaomiModels.some((model) => model.id === "xiaomi/mimo-v2.6-pro-ultraspeed"));
 });
 
 test("Built-in provider env keys are generated for every surfaced Pi provider", () => {
@@ -222,19 +255,55 @@ test("Built-in provider env keys are generated for every surfaced Pi provider", 
   assert.ok(BUILTIN_RUNTIME_PROVIDER_BLOCKED_HOST_ENV_KEYS.includes("ANTHROPIC_OAUTH_TOKEN"));
 });
 
-test("Provider Connections accepts exactly the builtin Pi schema provider catalog", () => {
-  assert.deepEqual(
-    [...PROVIDER_CONNECTION_PROVIDER_IDS].sort(),
-    [
-      ...Object.keys(BUILTIN_RUNTIME_PROVIDER_ENV_KEYS),
-      ...Object.keys(BUILTIN_RUNTIME_GATEWAY_PROVIDER_ENV_KEYS),
-    ].sort(),
-  );
+test("every builtin Pi provider's catalog transport uses a known protocol over https", () => {
   for (const [providerId, probe] of Object.entries(PI_BUILTIN_PROVIDER_CONNECTION_PROBES)) {
     assert.ok(
-      ["anthropic-messages", "google-generative-ai", "openai-completions", "openai-responses"].includes(probe.api),
-      `${providerId} must use a connection-test protocol implemented by Provider Connections`,
+      ["anthropic-messages", "google-generative-ai", "mistral-conversations", "openai-completions", "openai-responses"].includes(probe.api),
+      `${providerId} must use a known catalog transport protocol`,
     );
     assert.match(probe.baseUrl, /^https:\/\//u);
   }
+});
+
+test("runtime-reported unavailable models are validated, de-duplicated and length-capped", () => {
+  assert.equal(sanitizeRuntimeModelUnavailable(undefined), undefined);
+  assert.equal(sanitizeRuntimeModelUnavailable([{ id: "" }, null, "x"]), undefined);
+  const entries = sanitizeRuntimeModelUnavailable([
+    { id: "m", label: "  Model\n M ", reason: ` why ${"x".repeat(500)}` },
+    { id: "m", label: "dup", reason: "dup" },
+    { id: "n", reason: 7 },
+  ])!;
+  assert.deepEqual(entries.map((entry) => [entry.id, entry.label]), [["m", "Model M"], ["n", "n"]]);
+  assert.ok(entries[0]!.reason.startsWith("why x") && entries[0]!.reason.length <= 200);
+  assert.equal(entries[1]!.reason, "");
+  assert.equal(sanitizeRuntimeModelUnavailable(Array.from({ length: 80 }, (_, i) => ({ id: `m${i}`, label: "", reason: "" })))!.length, 50);
+});
+
+test("Antigravity has no bundled models: a model only the Computer lists is left to its live list", () => {
+  assert.deepEqual(RUNTIME_MODELS.antigravity, []);
+  assert.ok(allowedReasoningEffortsForModel("antigravity", "gemini-3.8-flash").includes("high"));
+  assert.ok(allowedReasoningEffortsForModel("claude", "claude-unlisted").includes("high"), "other runtimes keep the base set");
+  // #oar-raft:#25: an agent stored with agy's own choice keeps it, never Claude's default.
+  assert.equal(getDefaultModel("antigravity"), ANTIGRAVITY_AGY_CHOOSES_MODEL);
+  const parsed = parseRuntimeConfig({
+    runtimeConfig: { version: 1, runtime: "antigravity", model: { kind: "preset", id: "default" }, mode: { kind: "default" }, reasoningEffort: null, envVars: null },
+  });
+  assert.ok(parsed.ok, "a stored agy default still parses");
+});
+
+test("DeepSeek Harness has fallback/default models so forms and getDefaultModel never fall back to empty or Claude sonnet", () => {
+  assert.deepEqual(
+    RUNTIME_MODELS.dsh.map((model) => model.id),
+    ["default", "deepseek-official/deepseek-flash", "deepseek-official/deepseek-v4-pro"],
+  );
+  assert.equal(getDefaultModel("dsh"), "default");
+  assert.deepEqual(allowedReasoningEffortsForModel("dsh", "default"), []);
+  assert.deepEqual(allowedReasoningEffortsForModel("dsh", "deepseek-official/deepseek-flash"), ["low", "high", "max"]);
+  assert.deepEqual(allowedReasoningEffortsForModel("dsh", "deepseek-official/deepseek-v4-pro"), ["low", "high", "max"]);
+  assert.ok(parseRuntimeConfig({
+    runtimeConfig: { version: 1, runtime: "dsh", model: { kind: "preset", id: "default" }, mode: { kind: "default" }, reasoningEffort: null, envVars: null },
+  }).ok);
+  assert.ok(parseRuntimeConfig({
+    runtimeConfig: { version: 1, runtime: "dsh", model: { kind: "preset", id: "deepseek-official/deepseek-flash" }, mode: { kind: "default" }, reasoningEffort: "high", envVars: null },
+  }).ok);
 });

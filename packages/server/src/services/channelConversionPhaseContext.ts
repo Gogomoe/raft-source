@@ -14,12 +14,55 @@ export type ChannelConversionPhase =
   | "audience_cutover"
   | "residual_cleanup"
   | "finalize"
-  | "done";
+  | "done"
+  /**
+   * channel_conversion_online_move_v1: the start prepared the channel's own
+   * pair (the canonical channel, task identity) in its own transaction; no
+   * fence, writers are admitted, new root messages are stored in the
+   * canonical channel (onlineMoveCanonicalForRoot). The mover
+   * (channelConversionOnlineMover) pairs the source's threads and task
+   * conversations in batches (prepareOnlineMoveThreadsBatch): a reply to a
+   * thread not paired yet is stored in the local thread and moved later.
+   * When none is left without a pair, the job is `online_move`.
+   */
+  | "online_prepare_threads"
+  /**
+   * Every thread and task conversation is paired; the mover moves the rows
+   * still in the source and its local faces into canonical, newest first, in
+   * small batches.
+   */
+  | "online_move"
+  /** Everything moved; the route stays canonical. The switch (step 5) consumes it; the worker leaves it alone. */
+  | "online_moved"
+  /** A cancel of an online move: the mover moves everything back, oldest first, then a final transaction restores the source. */
+  | "online_cancel"
+  /**
+   * The switch (finishOnlineMoveSwitch) committed: the source is the host's
+   * joint projection, its people are joint members, and the cut off people's
+   * leftover personal state is removed in batches (runOnlineSwitchedCleanupBatch)
+   * before the job is done. Not a routed phase (ONLINE_MOVE_ROUTED_PHASES):
+   * the route is the joint projection's.
+   */
+  | "online_switched";
 
 export type ChannelConversionJob = typeof channelConversionJobs.$inferSelect;
 export class ChannelConversionError extends Error {
   constructor(message: string, public readonly code: string) {
     super(message);
+  }
+}
+
+/**
+ * The conversion lock was still held when a request's bounded wait ran out
+ * (lockChannelConversionResourceBoundedInTransaction): a phase is running.
+ * The same 409 `channel_conversion_in_progress` writers get under the fence;
+ * nothing was changed, so the request can simply be sent again.
+ */
+export class ChannelConversionBusyError extends ChannelConversionError {
+  constructor(options?: { cause?: unknown }) {
+    super("A conversion step is running on this channel right now. Try again in a moment.", "channel_conversion_in_progress");
+    this.name = "ChannelConversionBusyError";
+    if (options && "cause" in options) (this as { cause?: unknown }).cause = options.cause;
   }
 }
 
@@ -76,8 +119,6 @@ export async function advance(
       state: stateForLegacyPhase(phase),
       phase,
       status: phase === "done" ? "done" : "running",
-      leaseOwner: null,
-      leaseExpiresAt: null,
       updatedAt: currentDate(),
     })
     .where(eq(channelConversionJobs.id, jobId));
@@ -92,6 +133,7 @@ export function stateForLegacyPhase(phase: ChannelConversionPhase): ChannelConve
   if (phase === "residual_cleanup") return "residual_cleanup";
   if (phase === "finalize") return "verifying";
   if (phase === "done") return "succeeded";
+  if (phase === "online_switched") return "residual_cleanup";
   return "copying";
 }
 
@@ -166,7 +208,7 @@ export async function requireStorageNamespaceId(tx: DatabaseExecutor, canonicalC
 
 export async function persistResourceBatchProgress(tx: DatabaseExecutor, job: ChannelConversionJob, progress: ConversionProgress) {
   await tx.update(channelConversionJobs).set({
-    progress, leaseOwner: null, leaseExpiresAt: null, updatedAt: currentDate(),
+    progress, updatedAt: currentDate(),
   }).where(eq(channelConversionJobs.id, job.id));
 }
 

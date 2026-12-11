@@ -7,7 +7,14 @@ import {
   lockAttachmentReservationsForConsumeWithExecutor,
 } from "./attachmentLifecycleService";
 import { assertChannelWritableInTransaction } from "./channelConversionFenceService";
+import {
+  AttachmentObjectHoldError,
+  addAttachmentObjectHoldsWithExecutor,
+  transferAttachmentObjectHoldsWithExecutor,
+} from "./attachmentObjectHoldService";
 import { UUID_RE } from "../lib/messageId";
+import type { RefusalInput } from "../lib/refusal";
+import { type ResolvedAttachment, withAttachmentObjectMetadata } from "./attachmentRecord";
 
 export type AttachmentLinkErrorCode =
   | "attachment_id_invalid"
@@ -21,13 +28,21 @@ export type AttachmentLinkErrorCode =
 
 export class AttachmentLinkError extends Error {
   readonly code: AttachmentLinkErrorCode;
-  readonly status: number;
+  readonly status: 400 | 410;
+  /** The fix, when it names how to send (a CLI flag, an API field): the refusal's step, never its sentence. */
+  readonly suggestedNextAction?: string;
 
-  constructor(code: AttachmentLinkErrorCode, message: string, status = 400) {
+  constructor(code: AttachmentLinkErrorCode, message: string, status: 400 | 410 = 400, suggestedNextAction?: string) {
     super(message);
     this.name = "AttachmentLinkError";
     this.code = code;
     this.status = status;
+    if (suggestedNextAction) this.suggestedNextAction = suggestedNextAction;
+  }
+
+  /** The refusal every send route answers with (refuse(res, err.status, err.toRefusal())). */
+  toRefusal(): RefusalInput {
+    return { code: this.code, error: this.message, ...(this.suggestedNextAction ? { suggestedNextAction: this.suggestedNextAction } : {}) };
   }
 }
 
@@ -39,10 +54,12 @@ export type AttachmentLinkHooks = Readonly<{
 /** Names the entry by position only; the rejected value is never echoed. */
 export function attachmentIdInvalidMessage(entryNumber: number): string {
   return `Not sent: attachmentIds entry ${entryNumber} is not a single attachment ID. `
-    + "Each entry must be one ID returned when the file was uploaded. "
-    + "CLI: pass one ID per --attachment-id and repeat the flag for more files. "
-    + "API/SDK: put one ID in each attachmentIds entry.";
+    + "Each entry must be one ID returned when the file was uploaded.";
 }
+
+/** How to pass several attachments: the step of attachment_id_invalid (it names a flag, so it is not in the sentence). */
+export const ATTACHMENT_ID_INVALID_NEXT_ACTION =
+  "Pass one ID per --attachment-id and repeat the flag for more files; through the API or SDK, put one ID in each attachmentIds entry.";
 
 /**
  * Reject ids that are not UUIDs before they reach a uuid column, where
@@ -52,7 +69,7 @@ export function attachmentIdInvalidMessage(entryNumber: number): string {
 function assertWellFormedAttachmentIds(attachmentIds: string[]): void {
   const index = attachmentIds.findIndex((id) => typeof id !== "string" || !UUID_RE.test(id));
   if (index < 0) return;
-  throw new AttachmentLinkError("attachment_id_invalid", attachmentIdInvalidMessage(index + 1));
+  throw new AttachmentLinkError("attachment_id_invalid", attachmentIdInvalidMessage(index + 1), 400, ATTACHMENT_ID_INVALID_NEXT_ACTION);
 }
 
 function assertNoDuplicateAttachmentIds(attachmentIds: string[]): void {
@@ -92,7 +109,7 @@ function attachmentOrderMatches(
 export async function getAttachmentsForMessagesWithExecutor(
   executor: DatabaseExecutor,
   messageIds: string[],
-): Promise<Map<string, typeof attachments.$inferSelect[]>> {
+): Promise<Map<string, ResolvedAttachment[]>> {
   if (messageIds.length === 0) return new Map();
   const rows = await executor
     .select({
@@ -100,7 +117,7 @@ export async function getAttachmentsForMessagesWithExecutor(
       object: attachmentObjects,
     })
     .from(attachments)
-    .leftJoin(attachmentObjects, eq(attachmentObjects.id, attachments.objectId))
+    .innerJoin(attachmentObjects, eq(attachmentObjects.id, attachments.objectId))
     .where(inArray(attachments.messageId, [...new Set(messageIds)]))
     .orderBy(
       asc(attachments.messageId),
@@ -109,25 +126,13 @@ export async function getAttachmentsForMessagesWithExecutor(
       asc(attachments.id),
     );
 
-  const byMessage = new Map<string, typeof attachments.$inferSelect[]>();
+  const byMessage = new Map<string, ResolvedAttachment[]>();
   for (const { projection, object } of rows) {
     if (!projection.messageId || projection.revokedAt) continue;
-    // Once a projection has an object binding, physical metadata comes only
-    // from that immutable active object. A missing/non-active object fails
-    // closed instead of silently falling back to mutable legacy columns.
-    if (projection.objectId && (!object || object.lifecycleState !== "active")) continue;
-    const row = object
-      ? {
-          ...projection,
-          mimeType: object.mimeType,
-          sizeBytes: object.sizeBytes,
-          storageKey: object.storageKey,
-          thumbnailKey: object.thumbnailKey,
-          contentHash: object.contentHash,
-          width: object.width,
-          height: object.height,
-        }
-      : projection;
+    // Physical metadata comes only from the projection's immutable object
+    // (object_id is NOT NULL); a non-active object fails closed.
+    if (object.lifecycleState !== "active") continue;
+    const row = withAttachmentObjectMetadata(projection, object);
     const current = byMessage.get(projection.messageId) ?? [];
     current.push(row);
     byMessage.set(projection.messageId, current);
@@ -138,7 +143,7 @@ export async function getAttachmentsForMessagesWithExecutor(
 export async function getAttachmentsForMessageWithExecutor(
   executor: DatabaseExecutor,
   messageId: string,
-): Promise<typeof attachments.$inferSelect[]> {
+): Promise<ResolvedAttachment[]> {
   return (await getAttachmentsForMessagesWithExecutor(executor, [messageId])).get(messageId) ?? [];
 }
 
@@ -158,7 +163,7 @@ export async function linkAttachmentsToMessageWithExecutor(
   mode: AttachmentLinkMode = "new",
   now?: Date,
   hooks: AttachmentLinkHooks = {},
-): Promise<typeof attachments.$inferSelect[]> {
+): Promise<ResolvedAttachment[]> {
   assertWellFormedAttachmentIds(attachmentIds);
   assertNoDuplicateAttachmentIds(attachmentIds);
 
@@ -201,6 +206,8 @@ export async function linkAttachmentsToMessageWithExecutor(
       uploaderId: attachments.uploaderId,
       messageId: attachments.messageId,
       channelId: attachments.channelId,
+      objectId: attachments.objectId,
+      revokedAt: attachments.revokedAt,
     })
     .from(attachments)
     .where(inArray(attachments.id, attachmentIds))
@@ -248,6 +255,34 @@ export async function linkAttachmentsToMessageWithExecutor(
     }
   }
 
+  // The linked attachment now holds its bytes. A pending reservation (same id
+  // as its attachment) hands its hold over in one UPDATE, so the object is
+  // never without a hold; a row without a reservation adds a new hold.
+  try {
+    await transferAttachmentObjectHoldsWithExecutor(executor, rows.flatMap((row) => {
+      if (row.revokedAt) return [];
+      const to = { holderType: "attachment" as const, holderId: row.id, objectId: row.objectId };
+      const reservation = reservations.get(row.id);
+      return reservation?.state === "pending" && reservation.objectId === row.objectId
+        ? [{ from: { holderType: "upload_reservation" as const, holderId: reservation.id, objectId: row.objectId }, to }]
+        : [];
+    }), now);
+    await addAttachmentObjectHoldsWithExecutor(executor, rows.flatMap((row) => {
+      if (row.revokedAt) return [];
+      const reservation = reservations.get(row.id);
+      return reservation?.state === "pending" && reservation.objectId === row.objectId
+        ? []
+        : [{ holderType: "attachment" as const, holderId: row.id, objectId: row.objectId }];
+    }));
+  } catch (error) {
+    if (error instanceof AttachmentObjectHoldError) {
+      throw new AttachmentLinkError(
+        "attachment_not_found",
+        "One or more attachments are no longer stored. Re-upload the file and send the new attachment ID.",
+      );
+    }
+    throw error;
+  }
   await consumeAttachmentReservationsWithExecutor(executor, reservations, messageId, now);
 
   const linked = await getAttachmentsForMessageWithExecutor(executor, messageId);

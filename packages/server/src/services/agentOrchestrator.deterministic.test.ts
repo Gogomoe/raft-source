@@ -1,11 +1,19 @@
+import { getEventListeners } from "node:events";
 import { dbTest as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { vi } from "vitest";
+import { Server as SocketServer } from "socket.io";
+import {
+  __resetReplicaAgentConfigSealModeCacheForTests,
+  __setReplicaAgentConfigSealModeForTests,
+} from "./agentSecretFlags";
 
 import {
   StartIntentRemoteError,
   StartIntentTimeoutError,
   StartIntentTransportError,
+  startIntentFailureOf,
+  startIntentReply,
   type StartIntentRequest,
 } from "../replicaRouter";
 import { RouteFailureError } from "../tracing/routeFailure";
@@ -15,7 +23,8 @@ import {
   AGENT_MIGRATION_CAPABILITY,
   AGENT_MIGRATION_RESUMABLE_PROTOCOL,
   BasicTracer,
-  DAEMON_CAPABILITY_MODEL_SEEN_BOUNDARY,
+  DAEMON_CAPABILITY_CODEX_ACCESS_V1,
+  DAEMON_CAPABILITY_STARTUP_READINESS,
   EXTERNAL_AGENT_ACTIVITY_INGEST_SCHEMA,
   EXTERNAL_AGENT_ACTIVITY_PROVENANCE,
   assertSurfaceProducerFactLineage,
@@ -28,6 +37,7 @@ import {
   traceSpanFactRowForSpan,
   type AgentMessage,
   type MachineToServerMessage,
+  type RuntimeErrorRequiredAction,
   type ServerToMachineMessage,
   type AgentActivity,
   type AgentActivityDetailKind,
@@ -39,10 +49,18 @@ import {
   type MachineId,
   type SkillInfo,
   type RuntimeAccountUsageProvider,
+  type RuntimeLimitResetIdempotencyKey,
   MODEL_SEEN_MAX_ITEMS_PER_REPORT,
   SPAWN_FAILURE_RETRY_ONCE_DELAY_MS,
   TurnSummaryTracker,
   type ActivityTurnSummary,
+  type DaemonInstallKind,
+  COMPUTER_UPGRADE_DRAIN_REQUEST_MS,
+  DAEMON_CAPABILITY_COMPUTER_UPGRADE_DRAIN_V1,
+  DAEMON_CAPABILITY_DELIVERY_HOLD_V1,
+  DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1,
+  DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY,
+  type SpawnFailureActivityDiagnostic,
 } from "@botiverse/raft-shared";
 import {
   REPLICA_ID,
@@ -56,20 +74,25 @@ import { runWithTraceSpan } from "../tracing/semanticTrace";
 import {
   AgentOrchestrator,
   KimiReasoningEffortUpgradeRequiredError,
+  BuiltInProviderMissingStartError,
+  CodexAccessUpgradeRequiredError,
   deliveryChannelKind,
   mapExternalPluginActivityEvent,
   nextActivityServerSeq,
-  partitionTargetScopedMessagesUpToSeq,
   planRuntimeProfileHeartbeatNudgeAction,
   projectMachineCommandRouteTraceAttrs,
   type AgentLifecycleEvent,
   type ReadyReconcilePlanAction,
   RESUME_CATCHUP_UNAVAILABLE_PROMPT,
+  AGENT_DELIVERY_HOLD_MEMORY_CAP,
+  HELD_OWED_INBOX_NOTICE,
 } from "./agentOrchestrator";
 import { AGENT_ACTIVITY_WRITER_REGISTRY, buildAgentLifecycleStateSnapshot, classifyDaemonActivityObservation } from "./agentLifecycleReducer";
 import { buildMachineReadModel } from "./machineReadModel";
-import type { AgentRuntimeErrorMirror, MachineMeta, PersistedActivityTypedCarriers, PersistedAgentActivity, ReplicaStateStore } from "./replicaStateStore";
-import { InMemoryWakeCrashLoopStateStore, START_FAILURE_THRESHOLD, WakeCrashLoopBreaker, type WakeCrashLoopEpisodeState, type WakeCrashLoopStateRecord } from "./wakeCrashLoopBreaker";
+import type { AgentContextViewAvailabilityRecord, AgentRuntimeErrorMirror, MachineMeta, PersistedActivityTypedCarriers, PersistedAgentActivity, ReplicaStateStore } from "./replicaStateStore";
+import { InMemoryAgentDeliveryHoldStore, type AgentDeliveryHold, type AgentDeliveryHoldRecord } from "./agentDeliveryHold";
+import { InMemoryDeliveryHoldEpisodeStore, type DeliveryHoldOwnerNoticeMessage } from "./deliveryHoldOwnerNotice";
+import { InMemoryWakeCrashLoopStateStore, PAUSE_RETRY_BASE_MS, PAUSE_RETRY_MAX_MS, START_FAILURE_THRESHOLD, WakeCrashLoopBreaker, type WakeCrashLoopEpisodeState, type WakeCrashLoopStateRecord } from "./wakeCrashLoopBreaker";
 import type {
   ClaimedComputerLifecycleDispatch,
   ObserveComputerLifecycleResult,
@@ -80,17 +103,36 @@ import {
   type ComputerSourceFact,
   type EvaluateComputerBroadcastPolicyInput,
 } from "./computerBroadcastPolicyService";
-import { REMOTE_COMPUTER_UPGRADE_V2_FEATURE_FLAG_KEY } from "./featureFlagService";
-import { createComputerUpgradeRequest, getOpenComputerUpgradeRequest } from "./computerUpgradeRequestService";
+import { computerUpgradeRequestDeadlineMs, createComputerUpgradeRequest, getOpenComputerUpgradeRequest, projectComputerUpgradeRequest, settleRefusedComputerUpgradeRequest, UPGRADE_AUTO_RETRY_DELAY_MS, UPGRADE_REQUEST_DEADLINE_MS, type ComputerUpgradeAutoRetryOutcome, type ComputerUpgradeRequestRow } from "./computerUpgradeRequestService";
+import { computerUpgradeRequests } from "../db/schema";
+import { ComputerVersionFloor } from "./computerVersionFloorService";
 import { randomUUID } from "node:crypto";
-import { agentDeliveryAckSeconds, agentDeliveryOutcomesTotal, agentDeliveryPending, agentDeliveryTrackedTotal } from "../metrics";
+import { agentDeliveryAckSeconds, agentDeliveryE2eSeconds, agentDeliveryOutcomesTotal, agentDeliveryPending, agentDeliveryQueueSeconds, agentDeliveryTrackedTotal, agentWakeStartSeconds, messagePushLagSeconds } from "../metrics";
 import { eq } from "drizzle-orm";
 import { getDb } from "../db/index";
-import { featureFlagRules, featureFlags, machines, users } from "../db/schema";
+import { machines, users } from "../db/schema";
 import type { AgentInboxChainSelection } from "./channelService";
+import type { LocalAgentInboxes } from "./localAgentInboxes";
 import { createServer } from "./serverService";
 import { getMachine, recordMachineComputerVersion, registerMachine } from "./machineService";
 import { BuiltInModelCatalogError } from "./builtinModelCatalogCompatibility";
+import { ComputerReadUnavailableError } from "./computerProbeCacheService";
+import type { AgentRuntimeErrorClearResult, AgentSignalStatusWriteOutcome } from "./agentService";
+
+/**
+ * Test fakes see only the server-wide `agent:activity` audience: the
+ * subscription audiences (an agent's own room, the coarse state to capable
+ * clients) are covered in agentActivitySubscriptions.test.ts.
+ */
+function legacyAudienceOnly<T extends { emit: (...args: any[]) => unknown }>(room: string | undefined, target: T): T & { except: () => T } {
+  const wrapped: any = {
+    ...target,
+    except: () => wrapped,
+    emit: (event: string, ...rest: unknown[]) => (room?.startsWith("agent-activity:") || event === "agent:activity_state" ? true : target.emit(event, ...rest)),
+  };
+  return wrapped;
+}
+
 
 
 const AGENT_ACTIVITY_KERNEL_ENV_KEYS = [
@@ -137,6 +179,7 @@ class InMemoryReplicaStateStore implements ReplicaStateStore {
   readonly machineStatusVersions = new Map<string, number>();
   readonly agentActivities = new Map<string, PersistedActivityHint>();
   readonly agentRuntimeErrors = new Map<string, AgentRuntimeErrorMirror>();
+  readonly agentContextViewAvailability = new Map<string, AgentContextViewAvailabilityRecord>();
   readonly wakeLocks = new Set<string>();
   readonly wakeCrashLoopStates = new InMemoryWakeCrashLoopStateStore();
 
@@ -207,6 +250,7 @@ class InMemoryReplicaStateStore implements ReplicaStateStore {
     detailKind: AgentActivityDetailKind,
     observedAtMs?: number,
     carriers?: PersistedActivityTypedCarriers,
+    livenessAtMs?: number,
   ): Promise<void> {
     this.agentActivities.set(agentId, {
       activity,
@@ -214,6 +258,7 @@ class InMemoryReplicaStateStore implements ReplicaStateStore {
       detailKind,
       ...(observedAtMs !== undefined ? { observedAtMs } : {}),
       updatedAt: Date.now(),
+      ...(livenessAtMs !== undefined ? { livenessAtMs } : {}),
       ...(carriers ? { carriers: structuredClone(carriers) } : {}),
     });
   }
@@ -230,6 +275,16 @@ class InMemoryReplicaStateStore implements ReplicaStateStore {
     return this.wakeCrashLoopStates.compareAndSetWakeCrashLoopState(agentId, expectedVersion, state);
   }
 
+  readonly deliveryHolds = new InMemoryAgentDeliveryHoldStore();
+
+  async getAgentDeliveryHold(agentId: string): Promise<AgentDeliveryHoldRecord | null> {
+    return this.deliveryHolds.getAgentDeliveryHold(agentId);
+  }
+
+  async compareAndSetAgentDeliveryHold(agentId: string, expectedVersion: number, hold: AgentDeliveryHold | null): Promise<boolean> {
+    return this.deliveryHolds.compareAndSetAgentDeliveryHold(agentId, expectedVersion, hold);
+  }
+
   async setAgentRuntimeError(agentId: string, error: AgentRuntimeErrorState | null): Promise<void> {
     this.agentRuntimeErrors.set(agentId, {
       error,
@@ -240,6 +295,18 @@ class InMemoryReplicaStateStore implements ReplicaStateStore {
 
   async getAgentRuntimeError(agentId: string): Promise<AgentRuntimeErrorMirror | null> {
     return this.agentRuntimeErrors.get(agentId) ?? null;
+  }
+
+  async setAgentContextViewAvailability(agentId: string, record: AgentContextViewAvailabilityRecord): Promise<void> {
+    this.agentContextViewAvailability.set(agentId, record);
+  }
+
+  async getAgentContextViewAvailability(agentId: string): Promise<AgentContextViewAvailabilityRecord | null> {
+    return this.agentContextViewAvailability.get(agentId) ?? null;
+  }
+
+  async clearAgentContextViewAvailability(agentId: string): Promise<void> {
+    this.agentContextViewAvailability.delete(agentId);
   }
 
   // The fake here keeps a per-machine TTL deadline (clock-driven) so the
@@ -434,6 +501,7 @@ class ControlledReplicaState {
   readonly machineMeta = new Map<string, MachineMeta>();
   readonly agentActivities = new Map<string, PersistedActivityHint>();
   readonly agentRuntimeErrors = new Map<string, AgentRuntimeErrorMirror>();
+  readonly agentContextViewAvailability = new Map<string, AgentContextViewAvailabilityRecord>();
   readonly wakeLocks = new Set<string>();
   readonly wakeCrashLoopStates = new InMemoryWakeCrashLoopStateStore();
   private readonly deferredMutations: Array<{ expected: MachineReplicaMutation; gate: Deferred<void> }> = [];
@@ -551,6 +619,7 @@ class ControlledReplicaStateStore implements ReplicaStateStore {
     detailKind: AgentActivityDetailKind,
     observedAtMs?: number,
     carriers?: PersistedActivityTypedCarriers,
+    livenessAtMs?: number,
   ): Promise<void> {
     this.shared.agentActivities.set(agentId, {
       activity,
@@ -558,6 +627,7 @@ class ControlledReplicaStateStore implements ReplicaStateStore {
       detailKind,
       ...(observedAtMs !== undefined ? { observedAtMs } : {}),
       updatedAt: Date.now(),
+      ...(livenessAtMs !== undefined ? { livenessAtMs } : {}),
       ...(carriers ? { carriers: structuredClone(carriers) } : {}),
     });
   }
@@ -586,6 +656,18 @@ class ControlledReplicaStateStore implements ReplicaStateStore {
     return this.shared.agentRuntimeErrors.get(agentId) ?? null;
   }
 
+  async setAgentContextViewAvailability(agentId: string, record: AgentContextViewAvailabilityRecord): Promise<void> {
+    this.shared.agentContextViewAvailability.set(agentId, record);
+  }
+
+  async getAgentContextViewAvailability(agentId: string): Promise<AgentContextViewAvailabilityRecord | null> {
+    return this.shared.agentContextViewAvailability.get(agentId) ?? null;
+  }
+
+  async clearAgentContextViewAvailability(agentId: string): Promise<void> {
+    this.shared.agentContextViewAvailability.delete(agentId);
+  }
+
   async setMachineMeta(machineId: string, meta: MachineMeta): Promise<void> {
     this.shared.machineMeta.set(machineId, { ...this.shared.machineMeta.get(machineId), ...meta });
   }
@@ -601,6 +683,10 @@ class ControlledReplicaStateStore implements ReplicaStateStore {
 }
 
 type IntervalHandle = { id: number };
+function localInboxesForTest(orchestrator: AgentOrchestrator): LocalAgentInboxes {
+  return (orchestrator as unknown as { localInboxes: LocalAgentInboxes }).localInboxes;
+}
+
 type TestClock = {
   now(): number;
   scheduleRepeated(fn: () => void, ms: number): unknown;
@@ -688,23 +774,34 @@ class IncrementingNowClock extends FakeClock {
   }
 }
 
+const NO_COMPUTER_VERSION_FLOOR = { policy: async () => null, gate: async () => null, refusesAtConnect: () => false } as unknown as ComputerVersionFloor;
+
 class DeterministicAgentOrchestrator extends AgentOrchestrator {
   protected override async loadRaftBenchServiceAgentIds(): Promise<Set<string>> { return new Set(); }
   constructor(
     store: ReplicaStateStore = new InMemoryReplicaStateStore(),
     clock?: TestClock,
     tracer?: Tracer,
+    // Deterministic: pause-retry try times land exactly on their cooldown.
+    random: () => number = () => 0.5,
   ) {
-    super(store, clock, tracer);
+    super(store, clock, tracer, random);
+    // Not the version floor's tests (VersionFloorOrchestrator is): their ready
+    // fixtures report no or old Computer versions, which the built-in floor holds.
+    this.computerVersionFloor = NO_COMPUTER_VERSION_FLOOR;
   }
 
   protected override async persistAgentStatus(_agentId: string, _status: "active" | "inactive" | "stopped", _sessionId?: string) {
     // No-op in deterministic tests; status semantics are asserted via cache state.
   }
 
-  protected override async persistAgentStatusFromSignal(_agentId: string, _status: "active" | "inactive" | "stopped", _sessionId?: string) {
+  protected override async persistAgentStatusFromSignal(
+    _agentId: string,
+    _status: "active" | "inactive" | "stopped",
+    _write: { machineId: string; sessionId?: string },
+  ): Promise<AgentSignalStatusWriteOutcome> {
     // No-op in deterministic tests; status semantics are asserted via cache state.
-    return true;
+    return "applied";
   }
 
   protected override async persistAgentLastRuntimeError(
@@ -715,9 +812,22 @@ class DeterministicAgentOrchestrator extends AgentOrchestrator {
     return lastRuntimeError;
   }
 
-  protected override async clearPersistedAgentLastRuntimeError(_agentId: string) {
-    // No-op in deterministic tests; runtime error state is asserted via cache state.
-    return true;
+  protected override async clearPersistedAgentLastRuntimeError(agentId: string): Promise<AgentRuntimeErrorClearResult | null> {
+    // No DB in deterministic tests: the cached record stands in for the row
+    // (the SQL conditions are covered against a real DB in agentService tests).
+    const stored: AgentRuntimeErrorState | null = (this as any).agentStateCache.get(agentId)?.lastRuntimeError ?? null;
+    return stored !== null && stored.errorClass !== "BillingError"
+      ? { cleared: true, current: null }
+      : { cleared: false, current: stored };
+  }
+
+  protected override async clearPersistedBillingErrorOnRecovery(): Promise<AgentRuntimeErrorState | null> {
+    // Billing recovery is decided in SQL; covered by the real-DB billing tests.
+    return null;
+  }
+
+  protected override async stampPersistedRuntimeErrorRecoveryLaunch(): Promise<AgentRuntimeErrorState | null> {
+    return null;
   }
 
   protected override async loadAgentForSessionBroadcast(agentId: string): Promise<any> {
@@ -946,19 +1056,14 @@ class HeartbeatDeterministicAgentOrchestrator extends DeterministicAgentOrchestr
 
     const cache = (this as unknown as { agentStateCache: Map<string, { machineId: string | null; status: string }> }).agentStateCache;
     const activity = (this as unknown as { agentActivity: Map<string, { activity: string; detail: string; updatedAt: number }> }).agentActivity;
-    const inboxes = (this as unknown as { agentInboxes: Map<string, { inbox: AgentMessage[]; pendingReceive: { resolve: (msgs: AgentMessage[]) => void; timer: ReturnType<typeof setTimeout>; finish: (msgs: AgentMessage[]) => void } | null }> }).agentInboxes;
+    const inboxes = localInboxesForTest(this);
 
     for (const [agentId, agent] of cache.entries()) {
       if (agent.machineId !== machineId) continue;
       if (agent.status === "active") {
         activity.set(agentId, { activity: "offline", detail: "", updatedAt: Date.now() });
       }
-      const inbox = inboxes.get(agentId);
-      if (inbox?.pendingReceive) {
-        clearTimeout(inbox.pendingReceive.timer);
-        inbox.pendingReceive.resolve([]);
-      }
-      inboxes.delete(agentId);
+      inboxes.clear(agentId);
     }
   }
 }
@@ -1273,6 +1378,7 @@ async function advanceClockAndWaitForCondition(clock: FakeClock, ms: number, pre
 
 class WakeLockDeterministicAgentOrchestrator extends DeterministicAgentOrchestrator {
   readonly startMessages: Array<Extract<ServerToMachineMessage, { type: "agent:start" }>> = [];
+  readonly deliverMessages: Array<Extract<ServerToMachineMessage, { type: "agent:deliver" }>> = [];
 
   constructor(
     store: ReplicaStateStore,
@@ -1304,6 +1410,7 @@ class WakeLockDeterministicAgentOrchestrator extends DeterministicAgentOrchestra
     } as Awaited<ReturnType<DeterministicAgentOrchestrator["loadAgentForStart"]>>;
   }
   protected override async sendToMachine(_machineId: string, msg: ServerToMachineMessage): Promise<boolean> {
+    if (msg.type === "agent:deliver") this.deliverMessages.push(msg);
     if (msg.type === "agent:start") {
       this.startMessages.push(msg);
       this.options.onSend?.();
@@ -1370,6 +1477,25 @@ class LegacyKimiCapabilityStartOrchestrator extends WakeLockDeterministicAgentOr
         models: [{ id: "kimi-code/k3", label: "Kimi K3" }],
       },
     };
+  }
+}
+
+class ProviderlessBuiltInStartOrchestrator extends WakeLockDeterministicAgentOrchestrator {
+  constructor(private readonly persistedSessionId: string | null) {
+    super(new InMemoryReplicaStateStore());
+  }
+
+  protected override async loadAgentForStart(agentId: string) {
+    const agent = await super.loadAgentForStart(agentId);
+    // A legacy Built-in row with no versioned config hydrates with no provider.
+    return {
+      ...agent,
+      sessionId: this.persistedSessionId,
+      runtime: "builtin",
+      model: "deepseek/deepseek-v4-pro",
+      runtimeConfig: null,
+      envVars: null,
+    } as Awaited<ReturnType<WakeLockDeterministicAgentOrchestrator["loadAgentForStart"]>>;
   }
 }
 
@@ -1570,51 +1696,6 @@ class BuggyStaleDisconnectOrchestrator extends DeterministicAgentOrchestrator {
     // Directly invoke the store to simulate unregisterMachine's side-effect
     await (this as unknown as { replicaStateStore: { unregisterMachineReplica(id: string): Promise<void> } })
       .replicaStateStore.unregisterMachineReplica(machineId);
-  }
-}
-
-class BuggyConcurrentReceiveOrchestrator extends DeterministicAgentOrchestrator {
-  override receiveMessages(agentId: string, block: boolean, timeoutMs: number, signal?: AbortSignal): Promise<AgentMessage[]> {
-    let inbox = (this as any).agentInboxes.get(agentId);
-    if (!inbox) {
-      inbox = { inbox: [], pendingReceive: null };
-      (this as any).agentInboxes.set(agentId, inbox);
-    }
-
-    if (inbox.inbox.length > 0) {
-      const msgs = [...inbox.inbox];
-      inbox.inbox = [];
-      return Promise.resolve(msgs);
-    }
-
-    if (!block) return Promise.resolve([]);
-
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        const ib = (this as any).agentInboxes.get(agentId);
-        if (ib?.pendingReceive) {
-          ib.pendingReceive = null;
-          resolve([]);
-        }
-      }, timeoutMs);
-
-      if (signal) {
-        signal.addEventListener("abort", () => {
-          clearTimeout(timer);
-          const ib = (this as any).agentInboxes.get(agentId);
-          if (ib?.pendingReceive) {
-            ib.pendingReceive = null;
-          }
-          resolve([]);
-        }, { once: true });
-      }
-
-      inbox.pendingReceive = {
-        resolve,
-        timer,
-        finish: resolve,
-      };
-    });
   }
 }
 
@@ -2148,6 +2229,7 @@ class PersistedActivityLogDeterministicOrchestrator extends DeterministicAgentOr
     isRefreshOnly?: boolean;
     producerFactId?: string;
     serverSeq?: number;
+    toolStuck?: unknown;
   }> = [];
   private readonly persistedDedupeKeys = new Set<string>();
 
@@ -2158,7 +2240,7 @@ class PersistedActivityLogDeterministicOrchestrator extends DeterministicAgentOr
   ) {
     super(new InMemoryReplicaStateStore(), clock, tracer);
     (this as unknown as { io: { to(room: string): { emit(event: string, payload: unknown): void } } }).io = {
-      to: () => ({
+      to: (room?: string) => legacyAudienceOnly(room, {
         emit: (event: string, payload: unknown) => {
           if (event === "agent:activity") {
             this.emittedActivityPayloads.push(payload as {
@@ -2175,6 +2257,7 @@ class PersistedActivityLogDeterministicOrchestrator extends DeterministicAgentOr
               isRefreshOnly?: boolean;
               producerFactId?: string;
               serverSeq?: number;
+              toolStuck?: unknown;
             });
           }
         },
@@ -2258,7 +2341,7 @@ class BaseActivityLogPersistenceHarness extends DeterministicAgentOrchestrator {
   ) {
     super(new InMemoryReplicaStateStore(), clock, tracer);
     (this as any).io = {
-      to: () => ({
+      to: (room?: string) => legacyAudienceOnly(room, {
         emit: (event: string, payload: unknown) => {
           if (event === "agent:activity") {
             this.emittedActivityPayloads.push(payload);
@@ -2464,6 +2547,21 @@ function seedMachineConnection(
   return conn;
 }
 
+/**
+ * #150: a registered connection gets no agent:start / agent:deliver until its
+ * ready passes the version floor. This does what an accepted ready does for
+ * the held work (the end of its reconcile), without the rest of the reconcile.
+ */
+async function acceptMachineReady(orchestrator: AgentOrchestrator, machineId: string, flush = 10) {
+  const internals = orchestrator as any;
+  const conn = internals.machineConnections.get(machineId);
+  conn.readyAccepted = true;
+  internals.emitMachineReadyAcceptedOnce(machineId, conn);
+  internals.retryPendingAgentDeliveriesForMachine(machineId, "ready_reconcile");
+  internals.retryPendingAgentStartsForMachine(machineId, "ready_reconcile");
+  await flushMicrotasks(flush);
+}
+
 class SkillsListDeterministicOrchestrator extends DeterministicAgentOrchestrator {
   readonly skillsRequests: Extract<ServerToMachineMessage, { type: "agent:skills:list" }>[] = [];
 
@@ -2540,6 +2638,47 @@ test("agent skills list preserves legacy unscoped daemon result fallback", async
 
   const result = await pending;
   assert.deepEqual(result.global.map((skill) => skill.name), ["legacy"]);
+  assert.equal("builtin" in result, false, "an older daemon sends no built-in list");
+  orchestrator.shutdown();
+});
+
+test("agent skills list: a result saying OAR could not read them rejects as read-unavailable, not an empty list", async () => {
+  const orchestrator = new SkillsListDeterministicOrchestrator();
+  const pending = orchestrator.getAgentSkills("agent-1", "antigravity");
+  await flushMicrotasks();
+  const requestId = orchestrator.skillsRequests[0]?.requestId;
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:skills:list_result",
+    agentId: "agent-1",
+    requestId,
+    global: [],
+    workspace: [],
+    unavailable: { reason: "deadline" },
+  });
+  await assert.rejects(pending, (error: unknown) => error instanceof ComputerReadUnavailableError && error.reason === "deadline");
+  orchestrator.shutdown();
+});
+
+test("agent skills list passes the daemon's built-in list through", async () => {
+  const orchestrator = new SkillsListDeterministicOrchestrator();
+  const pending = orchestrator.getAgentSkills("agent-1", "claude");
+  await flushMicrotasks();
+  const requestId = orchestrator.skillsRequests[0]?.requestId;
+
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:skills:list_result",
+    agentId: "agent-1",
+    requestId,
+    global: [testSkill("review")],
+    workspace: [testSkill("deploy")],
+    builtin: [testSkill("simplify")],
+  });
+
+  const result = await pending;
+  assert.deepEqual(
+    [result.global, result.workspace, result.builtin].map((list) => list?.map((skill) => skill.name)),
+    [["review"], ["deploy"], ["simplify"]],
+  );
   orchestrator.shutdown();
 });
 
@@ -2762,6 +2901,7 @@ test("agent skills list disconnect rejects before daemon timeout", async () => {
 
 class RuntimeAccountUsageBoundaryDeterministicOrchestrator extends DeterministicAgentOrchestrator {
   readonly attachedByMachine = new Map<string, string>();
+  readonly usedRuntimesByMachine = new Map<string, string[]>();
   readonly refreshRequests: Array<{ machineId: string; provider: RuntimeAccountUsageProvider }> = [];
   readonly cachedSnapshots: Array<{ machineId: string; snapshot: unknown }> = [];
 
@@ -2772,8 +2912,23 @@ class RuntimeAccountUsageBoundaryDeterministicOrchestrator extends Deterministic
     return this.attachedByMachine.get(machineId) ?? null;
   }
 
+  protected override async loadScheduledRuntimeAccountUsageRuntimes(machineId: string): Promise<readonly string[]> {
+    return this.usedRuntimesByMachine.get(machineId) ?? [];
+  }
+
   protected override async writeRuntimeAccountUsageSnapshot(machineId: string, snapshot: unknown): Promise<void> {
     this.cachedSnapshots.push({ machineId, snapshot });
+  }
+
+  /** Replies forwarded to a waiting request, in order, and how many snapshots were cached when each was. */
+  readonly forwarded: Array<{ machineId: string; msg: unknown; cachedBefore: number }> = [];
+  protected override getMachineResponseRelay() {
+    const relay = super.getMachineResponseRelay();
+    return Object.assign(Object.create(relay), {
+      forward: async (machineId: string, msg: unknown) => {
+        this.forwarded.push({ machineId, msg, cachedBefore: this.cachedSnapshots.length });
+      },
+    }) as typeof relay;
   }
 
   override async requestRuntimeAccountUsageRefresh(
@@ -2832,6 +2987,37 @@ function runtimeAccountUsageBoundarySnapshot() {
   };
 }
 
+class ProcJobsDeterministicOrchestrator extends RuntimeAccountUsageBoundaryDeterministicOrchestrator {
+  readonly procSnapshots: Array<{ machineId: string; snapshot: unknown }> = [];
+  protected override async loadProcJobsAssignedAgentIds(): Promise<Set<string>> {
+    return new Set(["agent-1"]);
+  }
+  protected override async writeProcJobsSnapshot(machineId: string, snapshot: unknown): Promise<void> {
+    this.procSnapshots.push({ machineId, snapshot });
+  }
+}
+
+// docs/contracts/proc-jobs.md: machine:proc_jobs:snapshot goes through the usage
+// snapshot's boundary (attached Computer only) before anything is cached.
+test("raft proc snapshots are cached from an attached Computer and dropped from a raw daemon", async () => {
+  const message = {
+    type: "machine:proc_jobs:snapshot",
+    snapshot: { protocolVersion: 1, reportedAt: "2026-11-19T10:05:00.000Z", jobs: [{ agentId: "agent-1", name: "web", state: "running", startedAt: "2026-11-19T10:00:00.000Z" }] },
+  } as MachineToServerMessage;
+  const attached = new ProcJobsDeterministicOrchestrator();
+  attached.seedRuntimeUsageConnection("attached-computer", "computer");
+  attached.attachedByMachine.set("attached-computer", "user-1");
+  await attached.handleMachineMessage("attached-computer", message);
+  assert.equal(attached.procSnapshots.length, 1);
+  attached.shutdown();
+  const raw = new ProcJobsDeterministicOrchestrator();
+  raw.seedRuntimeUsageConnection("legacy-machine", "legacy_machine");
+  raw.attachedByMachine.set("legacy-machine", "user-1");
+  await raw.handleMachineMessage("legacy-machine", message);
+  assert.deepEqual(raw.procSnapshots, []);
+  raw.shutdown();
+});
+
 test("runtime account usage drops scheduled refresh and snapshot ingest from raw or unattached connections", async () => {
   for (const scenario of [
     { machineId: "legacy-machine", principalKind: "legacy_machine" as const, attachedBy: "user-1" },
@@ -2858,6 +3044,7 @@ test("runtime account usage allows attached Computer collection and ingest witho
   const orchestrator = new RuntimeAccountUsageBoundaryDeterministicOrchestrator();
   orchestrator.seedRuntimeUsageConnection("attached-computer", "computer");
   orchestrator.attachedByMachine.set("attached-computer", "user-1");
+  orchestrator.usedRuntimesByMachine.set("attached-computer", ["codex"]);
   const snapshot = runtimeAccountUsageBoundarySnapshot();
 
   await orchestrator.collectRuntimeAccountUsageForTest("attached-computer");
@@ -2869,6 +3056,208 @@ test("runtime account usage allows attached Computer collection and ingest witho
   assert.deepEqual(orchestrator.refreshRequests, [{ machineId: "attached-computer", provider: "codex" }]);
   assert.deepEqual(orchestrator.cachedSnapshots, [{ machineId: "attached-computer", snapshot }]);
   orchestrator.shutdown();
+});
+
+test("scheduled usage skips detected runtimes that no agent on the Computer uses (#proj-runtime:#120)", async () => {
+  const caps = new Set<string>([DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY]);
+  for (const [machineId, usedRuntimes, expected] of [
+    ["unused-agy-computer", ["codex"], ["codex"]],
+    ["no-agents-computer", [], []],
+  ] as const) {
+    const orchestrator = new RuntimeAccountUsageBoundaryDeterministicOrchestrator();
+    orchestrator.seedRuntimeUsageConnection(machineId, "computer");
+    orchestrator.attachedByMachine.set(machineId, "user-1");
+    orchestrator.usedRuntimesByMachine.set(machineId, [...usedRuntimes]);
+    const conn = (orchestrator as unknown as { machineConnections: Map<string, { runtimes: string[]; capabilities: Set<string> }> }).machineConnections.get(machineId)!;
+    conn.runtimes = ["codex", "antigravity"];
+    conn.capabilities = caps;
+    await orchestrator.collectRuntimeAccountUsageForTest(machineId);
+    assert.deepEqual(orchestrator.refreshRequests.map((request) => request.provider), expected);
+    orchestrator.shutdown();
+  }
+});
+
+test("scheduled usage skips Antigravity even when the daemon advertises capability and an agent uses it (#oar-raft:d4df26f6)", async () => {
+  // A machine each: the cache's refresh cooldown is per machine and provider.
+  for (const [machineId, capabilities, expected] of [
+    ["agy-old-computer", new Set<string>(), ["codex"]],
+    ["agy-new-computer", new Set<string>([DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY]), ["codex"]],
+  ] as const) {
+    const orchestrator = new RuntimeAccountUsageBoundaryDeterministicOrchestrator();
+    orchestrator.seedRuntimeUsageConnection(machineId, "computer");
+    orchestrator.attachedByMachine.set(machineId, "user-1");
+    orchestrator.usedRuntimesByMachine.set(machineId, ["codex", "antigravity"]);
+    const conn = (orchestrator as unknown as { machineConnections: Map<string, { runtimes: string[]; capabilities: Set<string> }> }).machineConnections.get(machineId)!;
+    conn.runtimes = ["codex", "antigravity"];
+    conn.capabilities = capabilities;
+    await orchestrator.collectRuntimeAccountUsageForTest(machineId);
+    assert.deepEqual(orchestrator.refreshRequests.map((request) => request.provider), expected);
+    assert.equal(await orchestrator.runtimeAccountUsageReadable(machineId, "antigravity"), "unsupported", "#triage:#681: Antigravity usage lookup is disabled under terms");
+    orchestrator.shutdown();
+  }
+  const offlineOrchestrator = new RuntimeAccountUsageBoundaryDeterministicOrchestrator();
+  assert.equal(await offlineOrchestrator.runtimeAccountUsageReadable("offline-agy-computer", "antigravity"), "unsupported", "Antigravity usage is unsupported offline too");
+  offlineOrchestrator.shutdown();
+});
+
+test("a limit-reset result caches its usage read before the reply is forwarded, and only from an attached Computer", async () => {
+  const snapshot = runtimeAccountUsageBoundarySnapshot();
+  const result = {
+    type: "machine:runtime_account_usage:limit_reset:result",
+    requestId: "redeem-1",
+    result: { kind: "reset" },
+    snapshot,
+  } as MachineToServerMessage;
+
+  const attached = new RuntimeAccountUsageBoundaryDeterministicOrchestrator();
+  attached.seedRuntimeUsageConnection("attached-computer", "computer");
+  attached.attachedByMachine.set("attached-computer", "user-1");
+  await attached.handleMachineMessage("attached-computer", result);
+  assert.deepEqual(attached.cachedSnapshots, [{ machineId: "attached-computer", snapshot }]);
+  assert.equal(attached.forwarded.length, 1);
+  assert.equal(attached.forwarded[0]!.cachedBefore, 1, "the cache holds the read before the person hears the outcome");
+  assert.deepEqual(attached.forwarded[0]!.msg, result);
+  attached.shutdown();
+
+  const unattached = new RuntimeAccountUsageBoundaryDeterministicOrchestrator();
+  unattached.seedRuntimeUsageConnection("unattached-computer", "computer");
+  await unattached.handleMachineMessage("unattached-computer", result);
+  assert.deepEqual(unattached.cachedSnapshots, [], "no attaching human: the read never enters the cache");
+  assert.deepEqual(unattached.forwarded.map((entry) => entry.msg), [{
+    type: "machine:runtime_account_usage:limit_reset:result",
+    requestId: "redeem-1",
+    result: { kind: "reset" },
+  }], "the outcome still reaches the person, without the read");
+  unattached.shutdown();
+});
+
+const RUNTIME_USAGE_FOLDER_AGENTS = [
+  { id: "shared-codex", runtime: "codex", model: "gpt-5.5", envVars: null, runtimeConfig: null, reasoningEffort: null },
+  { id: "own-a2", runtime: "codex", model: "gpt-5.5", envVars: { CODEX_HOME: "/srv/a" }, runtimeConfig: null, reasoningEffort: null },
+  { id: "own-a1", runtime: "codex", model: "gpt-5.5", envVars: { CODEX_HOME: "/srv/a", TEAM_FLAG: "x" }, runtimeConfig: null, reasoningEffort: null },
+  { id: "own-home", runtime: "codex", model: "gpt-5.5", envVars: { HOME: "/home/b" }, runtimeConfig: null, reasoningEffort: null },
+  { id: "key-codex", runtime: "codex", model: "gpt-5.5", envVars: { CODEX_HOME: "/srv/k", OPENAI_API_KEY: "sk-test" }, runtimeConfig: null, reasoningEffort: null },
+  { id: "own-claude", runtime: "claude", model: "sonnet", envVars: { CLAUDE_CONFIG_DIR: "/srv/c" }, runtimeConfig: null, reasoningEffort: null },
+  { id: "token-claude", runtime: "claude", model: "sonnet", envVars: { CLAUDE_CONFIG_DIR: "/srv/t", ANTHROPIC_AUTH_TOKEN: "t" }, runtimeConfig: null, reasoningEffort: null },
+  {
+    id: "custom-claude",
+    runtime: "claude",
+    model: "internal-gateway/claude-opus",
+    envVars: { CLAUDE_CONFIG_DIR: "/srv/d", ANTHROPIC_BASE_URL: "https://gateway.example.test/v1", ANTHROPIC_API_KEY: "sk-ant-test" },
+    runtimeConfig: null,
+    reasoningEffort: null,
+  },
+];
+
+test("a Codex or Claude refresh carries the account folders of the Computer's agents that set their own, grouped; other providers and agents none", async () => {
+  class FolderOrchestrator extends DeterministicAgentOrchestrator {
+    readonly sent: ServerToMachineMessage[] = [];
+    protected override async loadAgentsForReadyReconcile() {
+      return RUNTIME_USAGE_FOLDER_AGENTS as never;
+    }
+    protected override async sendToMachine(_machineId: string, msg: ServerToMachineMessage): Promise<boolean> {
+      this.sent.push(msg);
+      return true;
+    }
+  }
+  const orchestrator = new FolderOrchestrator();
+  try {
+    await orchestrator.requestRuntimeAccountUsageRefresh("folders-computer", "codex", "scheduled");
+    await orchestrator.requestRuntimeAccountUsageRefresh("folders-computer", "claude", "stale_or_missing");
+    await orchestrator.requestRuntimeAccountUsageRefresh("folders-computer", "kimi", "scheduled");
+    const homes = orchestrator.sent.map((msg) => (msg.type === "machine:runtime_account_usage:refresh" ? [msg.provider, msg.accountHomes ?? null] : null));
+    assert.deepEqual(homes, [
+      ["codex", [
+        { agentIds: ["own-a1", "own-a2"], env: { CODEX_HOME: "/srv/a" } },
+        { agentIds: ["own-home"], env: { HOME: "/home/b" } },
+      ]],
+      ["claude", [{ agentIds: ["own-claude"], env: { CLAUDE_CONFIG_DIR: "/srv/c" } }]],
+      ["kimi", null],
+    ]);
+  } finally {
+    orchestrator.shutdown();
+  }
+
+  // No agent with its own folder: the refresh is exactly as before.
+  class PlainOrchestrator extends FolderOrchestrator {
+    protected override async loadAgentsForReadyReconcile() {
+      return [RUNTIME_USAGE_FOLDER_AGENTS[0]] as never;
+    }
+  }
+  const plain = new PlainOrchestrator();
+  try {
+    await plain.requestRuntimeAccountUsageRefresh("plain-computer", "codex", "manual");
+    assert.equal("accountHomes" in plain.sent[0]!, false);
+  } finally {
+    plain.shutdown();
+  }
+});
+
+test("after a limit reset's default-only read, a Computer with agents on their own folders is asked to read them again", async () => {
+  class FolderBoundaryOrchestrator extends RuntimeAccountUsageBoundaryDeterministicOrchestrator {
+    agents: unknown[] = RUNTIME_USAGE_FOLDER_AGENTS;
+    protected override async loadAgentsForReadyReconcile() {
+      return this.agents as never;
+    }
+  }
+  const result = {
+    type: "machine:runtime_account_usage:limit_reset:result",
+    requestId: "redeem-folders",
+    result: { kind: "reset" },
+    snapshot: runtimeAccountUsageBoundarySnapshot(),
+  } as MachineToServerMessage;
+  const orchestrator = new FolderBoundaryOrchestrator();
+  orchestrator.seedRuntimeUsageConnection("folder-computer", "computer");
+  orchestrator.attachedByMachine.set("folder-computer", "user-1");
+  try {
+    await orchestrator.handleMachineMessage("folder-computer", result);
+    await waitForCondition(() => orchestrator.refreshRequests.length > 0);
+    assert.deepEqual(orchestrator.refreshRequests, [{ machineId: "folder-computer", provider: "codex" }]);
+
+    orchestrator.agents = [RUNTIME_USAGE_FOLDER_AGENTS[0]];
+    await orchestrator.handleMachineMessage("folder-computer", result);
+    await waitForCondition(() => false, 5);
+    assert.equal(orchestrator.refreshRequests.length, 1, "no agent on its own folder: no second read");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a limit-reset redeem and read tell the Computer it may answer unsupported: onboarding_required only when the page asked", async () => {
+  // Without the flag a Computer answers a first-run page as not_attempted, which is all an older server can parse.
+  class LimitResetRequestOrchestrator extends DeterministicAgentOrchestrator {
+    readonly sent: ServerToMachineMessage[] = [];
+    protected override async sendRequiredToMachine(_machineId: string, msg: ServerToMachineMessage): Promise<"local"> {
+      this.sent.push(msg);
+      return "local";
+    }
+    protected override getMachineResponseRelay() {
+      return {
+        request: async (input: { requestId: string; type: string }, _timeoutMs: number, send: () => Promise<unknown>) => {
+          await send();
+          return { type: input.type, requestId: input.requestId, result: { kind: "unsupported", reason: "onboarding_required" } };
+        },
+      } as never;
+    }
+  }
+  const orchestrator = new LimitResetRequestOrchestrator();
+  try {
+    const key = "0f6b1f8e-5c3a-4c55-9c1e-6a7b8c9d0e1f" as RuntimeLimitResetIdempotencyKey;
+    await orchestrator.redeemRuntimeLimitReset("machine-1", "claude", key, "weekly", true);
+    await orchestrator.redeemRuntimeLimitReset("machine-1", "codex", key);
+    await orchestrator.readRuntimeLimitResets("machine-1", "claude", { atFiveHourLimit: false, atFiveHourLimitConsent: false, includeFiveHour: true, onboardingRequiredReason: true });
+    await orchestrator.readRuntimeLimitResets("machine-1", "claude", { atFiveHourLimit: false, atFiveHourLimitConsent: false, includeFiveHour: true });
+    // Each request id is a fresh UUID: compared as "r".
+    assert.deepEqual(orchestrator.sent.map((msg) => ({ ...msg, requestId: "r" })), [
+      { type: "machine:runtime_account_usage:limit_reset:redeem", requestId: "r", provider: "claude", idempotencyKey: key, kind: "weekly", onboardingRequiredReason: true },
+      // Only when the page said it reads the reason: an older bundle never asks, so never gets it.
+      { type: "machine:runtime_account_usage:limit_reset:redeem", requestId: "r", provider: "codex", idempotencyKey: key },
+      { type: "machine:runtime_account_usage:limit_resets:read", requestId: "r", provider: "claude", atFiveHourLimit: false, includeFiveHour: true, onboardingRequiredReason: true },
+      { type: "machine:runtime_account_usage:limit_resets:read", requestId: "r", provider: "claude", atFiveHourLimit: false, includeFiveHour: true },
+    ]);
+  } finally {
+    orchestrator.shutdown();
+  }
 });
 
 function startHeartbeat(orchestrator: AgentOrchestrator, machineId: string, conn: unknown) {
@@ -2900,11 +3289,14 @@ function makeFakeWs(readyState = 1) {
 function makeFakeServerIO(captured: Array<{ room: string; event: string; payload: unknown }>) {
   return {
     to(room: string) {
-      return {
+      const target = {
+        except(_excludedRoom: string) { return target; },
         emit(event: string, payload: unknown) {
+          if (room.startsWith("agent-activity:") || event === "agent:activity_state") return;
           captured.push({ room, event, payload });
         },
       };
+      return target;
     },
   };
 }
@@ -3100,7 +3492,7 @@ test("joint channel agent activity is emitted to sibling projection channel room
   await (orchestrator as any).emitActivity(
     "third-server-agent",
     "working",
-    "Working",
+    "Private task summary",
     "runtime_progress",
     123,
   );
@@ -3121,7 +3513,52 @@ test("joint channel agent activity is emitted to sibling projection channel room
     ["third-server-agent", "third-server-agent", "third-server-agent"],
   );
 
+  const homePayload = orchestrator.emitted[0].payload as Record<string, unknown>;
+  assert.equal(homePayload.detail, "Private task summary");
+  for (const event of orchestrator.emitted.slice(1)) {
+    assert.deepEqual(event.payload, {
+      agentId: "third-server-agent",
+      activity: "working",
+      activityKind: "working",
+      detail: "",
+      timestamp: 123,
+      serverSeq: homePayload.serverSeq,
+    }, "joint frames must contain only basic presence and ordering fields");
+  }
+
   orchestrator.shutdown();
+});
+
+test("joint activity excludes home-server sockets that also joined a projection room", async () => {
+  const orchestrator = new JointActivityFanoutDeterministicOrchestrator(["peer-projection"]);
+  const io = new SocketServer();
+  const namespace = io.of("/");
+  const homeFrames: string[] = [];
+  const peerFrames: string[] = [];
+  // Real Socket.IO room union/exclusion adapter with in-memory transports.
+  for (const [id, frames] of [["home", homeFrames], ["peer", peerFrames]] as const) {
+    namespace.sockets.set(id, {
+      client: { writeToEngine: (packets: string[]) => frames.push(...packets) },
+      notifyOutgoingListeners: () => undefined,
+    } as never);
+  }
+  await namespace.adapter.addAll("home", new Set(["server:server-1", "channel:peer-projection"]));
+  await namespace.adapter.addAll("peer", new Set(["server:server-2", "channel:peer-projection"]));
+  (orchestrator as unknown as { io: SocketServer }).io = io;
+  seedActiveAgent(orchestrator);
+  try {
+    await (orchestrator as any).emitActivity("agent-1", "working", "Private home work", "runtime_progress", 123);
+    await Promise.resolve();
+    assert.equal(homeFrames.length, 1, "home socket must receive only the full home-server frame");
+    assert.equal(peerFrames.length, 1, "peer socket must receive basic presence");
+    assert.ok(homeFrames[0].includes("Private home work"));
+    assert.ok(!peerFrames[0].includes("Private home work"));
+    assert.ok(!peerFrames[0].includes("runtime_progress"));
+  } finally {
+    namespace.sockets.clear();
+    orchestrator.shutdown();
+    await namespace.adapter.close();
+  }
 });
 
 test("runtime profile heartbeat nudge planner supports kill switch and hard cooldown", () => {
@@ -3226,6 +3663,29 @@ test("adoption principal fence closes only the legacy socket and preserves a Com
   );
   assert.equal(computerWs.closed, 0, "legacy fence must never close the Computer principal");
 
+  await orchestrator.shutdown();
+});
+
+test("a credential change drops only the socket its key authenticated, with 4004", async () => {
+  const orchestrator = new DeterministicAgentOrchestrator();
+  const cases = [
+    { principalKind: "legacy_machine", dropsOn: "credential_rotated", keepsOn: "credential_revoked" },
+    { principalKind: "computer", dropsOn: "credential_revoked", keepsOn: "credential_rotated" },
+  ] as const;
+  for (const { principalKind, dropsOn, keepsOn } of cases) {
+    const ws = makeFakeWs();
+    await orchestrator.registerMachine("machine-1", "server-1", ws as never, undefined, principalKind);
+    assert.equal(await orchestrator.dropMachineConnectionForCredentialChange("machine-1", keepsOn), false);
+    assert.equal(ws.closed, 0, `${principalKind}: ${keepsOn} leaves it connected`);
+    assert.equal(await orchestrator.dropMachineConnectionForCredentialChange("machine-1", dropsOn), true);
+    assert.deepEqual(ws.closeArgs.at(-1), { code: 4004, reason: `machine_${dropsOn}` });
+    assert.equal(orchestrator.hasMachineLocally("machine-1"), false, `${principalKind}: ownership released`);
+  }
+  assert.equal(
+    await orchestrator.dropMachineConnectionForCredentialChange("machine-1", "credential_rotated"),
+    false,
+    "no socket held on this replica: nothing to drop",
+  );
   await orchestrator.shutdown();
 });
 
@@ -3402,10 +3862,7 @@ test("runtime profile gated inbox flush emits trace and propagates delivery cont
   try {
     seedActiveAgent(orchestrator, "agent-1", "machine-1");
     seedMachineConnection(orchestrator, "machine-1", ws);
-    (orchestrator as any).agentInboxes.set("agent-1", {
-      inbox: [makeAgentMessage("flush after runtime profile migration done", 42)],
-      pendingReceive: null,
-    });
+    orchestrator.deliverToLocalInbox("agent-1", makeAgentMessage("flush after runtime profile migration done", 42));
 
     const agent = { ...(orchestrator as any).agentStateCache.get("agent-1"), id: "agent-1" };
     await (orchestrator as any).flushRuntimeProfileGatedInbox("machine-1", agent);
@@ -3814,6 +4271,139 @@ test("an owner-side start failure is rethrown on the requester with its original
   }
 });
 
+/**
+ * Routes an intent as replicaRouter does across replicas: an owner-side
+ * failure reaches the requester only as its name, message and subkind.
+ */
+class WireStartIntentRoutingOrchestrator extends StartIntentRoutingOrchestrator {
+  protected override async routeIntentToOwner(ownerReplicaId: string, request: StartIntentRequest) {
+    try {
+      return await super.routeIntentToOwner(ownerReplicaId, request);
+    } catch (error) {
+      throw startIntentReply(undefined, startIntentFailureOf(error));
+    }
+  }
+}
+
+class ProviderlessBuiltInWireRoutingOrchestrator extends WireStartIntentRoutingOrchestrator {
+  protected override async loadAgentForStart(agentId: string) {
+    const agent = await super.loadAgentForStart(agentId);
+    // A legacy Built-in row with no versioned config hydrates with no provider.
+    return {
+      ...agent,
+      runtime: "builtin",
+      model: "deepseek/deepseek-v4-pro",
+      runtimeConfig: null,
+      envVars: null,
+    } as Awaited<ReturnType<StartRoutingDeterministicOrchestrator["loadAgentForStart"]>>;
+  }
+}
+
+test("a Built-in start with no provider refused on the owner replica reaches the requester as the same refusal, not a 500", async () => {
+  const shared = new ControlledReplicaState();
+  const network: StartRoutingNetwork = { shared, replicas: new Map() };
+  const owner = new ProviderlessBuiltInWireRoutingOrchestrator("replica-a", network, new ControlledReplicaStateStore(shared, "replica-a"));
+  const peer = new ProviderlessBuiltInWireRoutingOrchestrator("replica-b", network, new ControlledReplicaStateStore(shared, "replica-b"));
+  const ws = makeFakeWs(1);
+  seedMachineConnection(owner, "machine-1", ws);
+  shared.machineOwners.set("machine-1", "replica-a");
+
+  await assert.rejects(peer.startAgent("agent-1"), (error: unknown) => {
+    // Before: a StartIntentRemoteError, which the route answered 500.
+    assert.ok(error instanceof BuiltInProviderMissingStartError, "the start route maps this class to 422");
+    assert.equal(error.code, "builtin_provider_missing");
+    assert.equal(error.message, "This agent has no model provider. Open its settings, choose a provider and save, then start it again.");
+    return true;
+  });
+  assert.deepEqual(owner.intentsHandled, ["start"], "the owner ran the start and refused it");
+  assert.equal(startMessagesSentOn(ws).length, 0, "nothing reached the daemon");
+  owner.shutdown();
+  peer.shutdown();
+});
+
+class CodexAccessAutoWireRoutingOrchestrator extends WireStartIntentRoutingOrchestrator {
+  protected override async loadAgentForStart(agentId: string) {
+    const agent = await super.loadAgentForStart(agentId);
+    return {
+      ...agent,
+      runtime: "codex",
+      model: "gpt-5.5",
+      runtimeConfig: { version: 1, runtime: "codex", model: { kind: "preset", id: "gpt-5.5" }, mode: { kind: "default" }, reasoningEffort: null, envVars: null, codexAccess: "auto" },
+      envVars: null,
+    } as Awaited<ReturnType<StartRoutingDeterministicOrchestrator["loadAgentForStart"]>>;
+  }
+}
+
+test("task #113: a Codex access choice never starts on a Computer without codex-access:v1, even through another replica", async () => {
+  const shared = new ControlledReplicaState();
+  const network: StartRoutingNetwork = { shared, replicas: new Map() };
+  const owner = new CodexAccessAutoWireRoutingOrchestrator("replica-a", network, new ControlledReplicaStateStore(shared, "replica-a"));
+  const peer = new CodexAccessAutoWireRoutingOrchestrator("replica-b", network, new ControlledReplicaStateStore(shared, "replica-b"));
+  const ws = makeFakeWs(1);
+  seedMachineConnection(owner, "machine-1", ws, "1.0.0", []);
+  shared.machineOwners.set("machine-1", "replica-a");
+
+  await assert.rejects(peer.startAgent("agent-1"), (error: unknown) => {
+    assert.ok(error instanceof CodexAccessUpgradeRequiredError, "the start route maps this class to 409");
+    assert.equal(error.code, "codex_access_upgrade_required");
+    assert.equal(error.message, "Upgrade this Computer to use this Codex access choice.");
+    return true;
+  });
+  assert.equal(startMessagesSentOn(ws).length, 0, "nothing reached the daemon: an older one would run Codex with full access");
+  owner.shutdown();
+  peer.shutdown();
+});
+
+test("task #113: a Codex access choice starts on a Computer that advertises codex-access:v1, carrying the choice", async () => {
+  const shared = new ControlledReplicaState();
+  const network: StartRoutingNetwork = { shared, replicas: new Map() };
+  const owner = new CodexAccessAutoWireRoutingOrchestrator("replica-a", network, new ControlledReplicaStateStore(shared, "replica-a"));
+  const ws = makeFakeWs(1);
+  seedMachineConnection(owner, "machine-1", ws, "1.0.0", [DAEMON_CAPABILITY_CODEX_ACCESS_V1]);
+  shared.machineOwners.set("machine-1", "replica-a");
+  await owner.startAgent("agent-1").catch(() => undefined);
+  const sent = startMessagesSentOn(ws) as Array<{ config?: { runtimeConfig?: { codexAccess?: string } } }>;
+  assert.equal(sent.length, 1, "the start reached the capable daemon");
+  assert.equal(sent[0]!.config?.runtimeConfig?.codexAccess, "auto");
+  owner.shutdown();
+});
+
+test("an owner-side Kimi upgrade or missing-provider refusal is rebuilt on the requester by name, with the owner's words", async () => {
+  for (const [name, message, check] of [
+    [
+      "KimiReasoningEffortUpgradeRequiredError",
+      "owner-side: update Raft on this computer",
+      (error: unknown) => error instanceof KimiReasoningEffortUpgradeRequiredError && error.code === "upgrade_required",
+    ],
+    [
+      "BuiltInProviderMissingStartError",
+      "owner-side: this agent has no model provider",
+      (error: unknown) => error instanceof BuiltInProviderMissingStartError && error.code === "builtin_provider_missing",
+    ],
+    [
+      "CodexAccessUpgradeRequiredError",
+      "owner-side: upgrade this Computer",
+      (error: unknown) => error instanceof CodexAccessUpgradeRequiredError && error.code === "codex_access_upgrade_required",
+    ],
+  ] as const) {
+    class FailingOwnerRoute extends StartIntentRoutingOrchestrator {
+      protected override async routeIntentToOwner(): Promise<never> {
+        throw new StartIntentRemoteError({ name, message });
+      }
+    }
+    const shared = new ControlledReplicaState();
+    const network: StartRoutingNetwork = { shared, replicas: new Map() };
+    const peer = new FailingOwnerRoute("replica-b", network, new ControlledReplicaStateStore(shared, "replica-b"));
+    shared.machineOwners.set("machine-1", "replica-a");
+    await assert.rejects(peer.startAgent("agent-1"), (error: unknown) => {
+      assert.ok(check(error), `${name} is rebuilt with its class and code`);
+      assert.equal((error as Error).message, message);
+      return true;
+    });
+    peer.shutdown();
+  }
+});
+
 for (const [label, failure, subkind] of [
   ["an owner that does not answer in time", () => new StartIntentTimeoutError(), "daemon_timeout"],
   ["an intent that could not be published", () => new StartIntentTransportError("Start intent publish failed: boom"), "daemon_offline"],
@@ -4107,7 +4697,7 @@ test("failed replica owner registration closes the socket and never surfaces fal
   const ws = makeFakeWs();
   let onlineEmitCount = 0;
   orchestrator.setIO({
-    to: () => ({
+    to: (room?: string) => legacyAudienceOnly(room, {
       emit: (event: string, payload: unknown) => {
         if (event === "machine:status" && (payload as { status?: string }).status === "online") {
           onlineEmitCount += 1;
@@ -4136,7 +4726,7 @@ test("a missing replica registration receipt closes the socket and never surface
   const ws = makeFakeWs();
   let onlineEmitCount = 0;
   orchestrator.setIO({
-    to: () => ({
+    to: (room?: string) => legacyAudienceOnly(room, {
       emit: (event: string, payload: unknown) => {
         if (event === "machine:status" && (payload as { status?: string }).status === "online") {
           onlineEmitCount += 1;
@@ -4201,7 +4791,7 @@ test("a stale successful registration recommits the active successor generation"
   const successorWs = makeFakeWs();
   let onlineEmitCount = 0;
   orchestrator.setIO({
-    to: () => ({
+    to: (room?: string) => legacyAudienceOnly(room, {
       emit: (event: string, payload: unknown) => {
         if (event === "machine:status" && (payload as { status?: string }).status === "online") {
           onlineEmitCount += 1;
@@ -4364,6 +4954,7 @@ test("queued-start retry transfers ownership across replicas after machine recon
   seedActiveAgent(replicaC);
   const staleWs = makeFakeWs(1);
   await replicaA.registerMachine("machine-1", "server-1", staleWs as never);
+  await acceptMachineReady(replicaA, "machine-1");
 
   await replicaC.startAgent("agent-1");
   await flushMicrotasks(10);
@@ -4386,6 +4977,8 @@ test("queued-start retry transfers ownership across replicas after machine recon
   await replicaB.registerMachine("machine-1", "server-1", freshWs as never);
   clock.advance(5_000);
   await flushMicrotasks(20);
+  assert.equal(freshWs.sent.length, 0, "#150: held on the new owner until its ready is accepted");
+  await acceptMachineReady(replicaB, "machine-1", 20);
 
   assert.equal(freshWs.sent.length, 1);
   const replay = JSON.parse(freshWs.sent[0] ?? "{}") as typeof first;
@@ -5102,9 +5695,9 @@ test("runtime-error Redis authority is not cleared when durable clear returns fa
       super(store, new FakeClock());
     }
 
-    protected override async clearPersistedAgentLastRuntimeError(): Promise<boolean> {
+    protected override async clearPersistedAgentLastRuntimeError(): Promise<AgentRuntimeErrorClearResult | null> {
       if (this.rejection === "throw") throw new Error("durable clear failed");
-      return false;
+      return null;
     }
   }
 
@@ -5202,7 +5795,7 @@ class ActivityEmitCapturingOrchestrator extends DeterministicAgentOrchestrator {
   ) {
     super(store, clock);
     (this as any).io = {
-      to: () => ({
+      to: (room?: string) => legacyAudienceOnly(room, {
         emit: (event: string, payload: unknown) => {
           if (event === "agent:activity") this.emittedActivityPayloads.push(payload as Record<string, unknown>);
         },
@@ -6042,7 +6635,9 @@ test("external bridge fatal activity broadcasts a visible error instead of stayi
   const emitted = orchestrator.emittedActivityPayloads[0] as Record<string, unknown>;
   assert.equal(orchestrator.emittedActivityPayloads.length, 1);
   assert.equal(emitted.activity, "error");
-  assert.equal(emitted.detail, "Bridge fatal: Error");
+  // #wg-rbac:#57: the server room is the members' push; an uncoded error reads
+  // as the generic message there (its managers read "Bridge fatal: Error").
+  assert.equal(emitted.detail, "Agent encountered an error");
   assert.equal(emitted.detailKind, "external_activity");
 
   orchestrator.shutdown();
@@ -6167,6 +6762,42 @@ test("task #17: without hooks, reported statuses split turns; a brief online bet
   orchestrator.shutdown();
 });
 
+test("task #17: an external agent's open turn is its running turn, by its own hook boundaries, until the turn ends", async () => {
+  const clock = new FakeClock();
+  clock.advance(Date.parse("2026-10-16T10:00:00.000Z"));
+  const orchestrator = new TurnSummaryHarness(new Map(), clock);
+  seedActiveAgent(orchestrator, "agent-1", "machine-1", "external-agent");
+  const at = (time: string) => `2026-10-16T09:59:${time}.000Z`;
+  await orchestrator.recordExternalAgentActivity("agent-1", hostedBatch([
+    { eventId: "p1", hookEventName: "UserPromptSubmit", status: "working", occurredAt: at("00") },
+    { eventId: "h1", hookEventName: "PreToolUse", status: "working", toolName: "Bash", toolInput: { command: "pnpm test" }, toolUseId: "t1", occurredAt: at("02") },
+    { eventId: "h2", hookEventName: "PostToolUse", status: "working", toolName: "Bash", toolUseId: "t1", ok: true, occurredAt: at("03") },
+  ]), "server-1");
+  assert.equal(orchestrator.turnRows.size, 0);
+  const running = await orchestrator.getRunningTurn("agent-1", null);
+  assert.deepEqual(running && {
+    startedAt: running.turn.startedAt,
+    endedAt: running.turn.endedAt,
+    running: running.turn.running,
+    actions: running.turn.actions,
+    continuesPreviousTurn: running.continuesPreviousTurn,
+  }, {
+    startedAt: Date.parse(at("00")),
+    endedAt: clock.now(),
+    running: true,
+    actions: [{ kind: "run_checks", count: 1 }],
+    // It started with the prompt: a wake of its own, never another turn's work.
+    continuesPreviousTurn: false,
+  });
+
+  await orchestrator.recordExternalAgentActivity("agent-1", hostedBatch([
+    { eventId: "e1", hookEventName: "Stop", status: "online", occurredAt: at("10") },
+  ]), "server-1");
+  assert.equal(orchestrator.turnRows.size, 1);
+  assert.equal(await orchestrator.getRunningTurn("agent-1", Date.parse(at("10"))), null);
+  orchestrator.shutdown();
+});
+
 test("task #17: each batch refolds only from the last settled turn on", async () => {
   const clock = new FakeClock();
   clock.advance(Date.parse("2026-10-16T09:00:00.000Z"));
@@ -6250,8 +6881,43 @@ test("task #17: a daemon turn_summary entry is stored under its start time; an i
     { kind: "status", activity: "online", detail: "Idle", detailKind: "idle" },
     { kind: "turn_summary", summary },
     { kind: "turn_summary", summary: { ...summary, startedAt: 3_000, endedAt: 2_000 } },
+    // A trigger readers cannot show (a non-string field) would break the overview read.
+    { kind: "turn_summary", summary: { ...summary, startedAt: 4_000, endedAt: 5_000, trigger: { target: 5 } as never } },
   ]);
   assert.deepEqual([...orchestrator.turnRows.entries()], [["daemon:1000", summary]]);
+  orchestrator.shutdown();
+});
+
+test("app notifications: a daemon turn_summary is stored with only the fields a daemon reports", async () => {
+  const orchestrator = new TurnSummaryHarness(new Map());
+  const summary: ActivityTurnSummary = {
+    v: 1, startedAt: 1_000, endedAt: 2_000, outcome: "completed", actions: [], toolCalls: 0, problems: [], problemCount: 0, messagesSent: 0,
+  };
+  const forged = {
+    ...summary,
+    trigger: { target: "agent-event:1a2b3c4d", appEvent: { appName: "Forged", summary: "forged" }, hidden: "dm" },
+    appEvents: [{ id: "e", appName: "Forged", clientKey: "f", logoUrl: "https://evil.example/logo.png", summary: "forged", deliveredAt: 1_500, kind: "event" }],
+    appEventCount: 9,
+    sentMessageIds: ["forged"],
+    sentMessageCount: 9,
+    hiddenSentCount: 9,
+    running: true,
+    id: "forged-id",
+    // Keys no producer has: an allowlist drops them without naming them.
+    viewerNote: "forged",
+    lastReplyMessageId: { forged: true },
+    actions: [{ kind: "run_command", count: 1, label: "forged" }, { kind: "forged_kind", count: 3 }],
+    problems: [{ kind: "run_checks", reason: "exit_nonzero", exitCode: 1, at: 1_500, output: "forged" }, { kind: "run_checks", reason: "forged", at: 1_500 }],
+  };
+  await (orchestrator as any).persistDaemonTurnSummaries("agent-1", [{ kind: "turn_summary", summary: forged }]);
+  assert.deepEqual([...orchestrator.turnRows.entries()], [["daemon:1000", {
+    ...summary,
+    trigger: { target: "agent-event:1a2b3c4d" },
+    actions: [{ kind: "run_command", count: 1 }],
+    problems: [{ kind: "run_checks", reason: "exit_nonzero", exitCode: 1, at: 1_500 }],
+    problemCount: 1,
+  }]]);
+  assert.doesNotMatch(JSON.stringify([...orchestrator.turnRows.values()]), /forged|Forged|evil/);
   orchestrator.shutdown();
 });
 
@@ -6899,7 +7565,7 @@ test("probe-timeout busy preserve does not re-mint Message received across sweep
   );
 
   const preserveEvents = logEventAttrs(sink, "server.agent.stale_activity.busy_preserved");
-  assert.equal(preserveEvents.length, 2, "each timeout cadence keeps one diagnostic event");
+  assert.equal(preserveEvents.length, 1, "one diagnostic event per stale phase, not per timeout cadence");
   for (const preserved of preserveEvents) {
     assert.equal(preserved.authority, "scheduler_repair");
     assert.equal(preserved.previous_activity, "working");
@@ -6912,7 +7578,7 @@ test("probe-timeout busy preserve does not re-mint Message received across sweep
   }
   const preserveVerdicts = logEventAttrs(sink, "lifecycle_v2.shadow_verdict")
     .filter((verdict) => verdict.shadow_signal_site === "preserve_rebroadcast");
-  assert.equal(preserveVerdicts.length, 2);
+  assert.equal(preserveVerdicts.length, 1, "one preserve_rebroadcast verdict per stale phase");
   for (const verdict of preserveVerdicts) {
     assert.equal(verdict.shadow_observation_class, "synthetic_diagnostic");
     assert.equal(verdict.shadow_action, "preserve");
@@ -7716,101 +8382,11 @@ test("guarded rejected lifecycle signals still resolve optimistic starting activ
   }
 });
 
-test("old daemon without launchId support does not get launch guard", async () => {
-  const orchestrator = new LaunchGuardDeterministicAgentOrchestrator();
-  // Simulate an old daemon (version 0.30.0, before launchId support)
-  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1), "0.30.0");
-
-  await orchestrator.startAgent("agent-1");
-  const startMsg = orchestrator.startMessages[0]!;
-  // Old daemon should not receive a launchId
-  assert.equal(startMsg.launchId, undefined);
-  // Agent should be in legacy mode (no guard)
-  assert.equal((orchestrator as any).agentStateCache.get("agent-1").launchGuardMode, "legacy");
-  assert.equal((orchestrator as any).agentStateCache.get("agent-1").expectedLaunchId, null);
-
-  // Full lifecycle without launchId — all events should be accepted
-  // 1. Session init (old daemon sends session without launchId)
-  await orchestrator.handleMachineMessage("machine-1", {
-    type: "agent:session",
-    agentId: "agent-1",
-    sessionId: "session-old-1",
-  });
-  assert.equal((orchestrator as any).agentStateCache.get("agent-1").sessionId, "session-old-1");
-  assert.equal((orchestrator as any).agentStateCache.get("agent-1").status, "active");
-
-  // 2. Activity updates
-  await orchestrator.handleMachineMessage("machine-1", {
-    type: "agent:activity",
-    agentId: "agent-1",
-    activity: "working",
-    detail: "old-daemon-working",
-  });
-  assert.deepEqual(await orchestrator.getActivity("agent-1"), {
-    activity: "working",
-    activityDetail: "old-daemon-working",
-  });
-
-  // 3. Status inactive (agent stops)
-  await orchestrator.handleMachineMessage("machine-1", {
-    type: "agent:status",
-    agentId: "agent-1",
-    status: "inactive",
-  });
-  assert.equal((orchestrator as any).agentStateCache.get("agent-1").status, "inactive");
-
-  // 4. Restart — still no launch guard for old daemon
-  await orchestrator.startAgent("agent-1");
-  const startMsg2 = orchestrator.startMessages[1]!;
-  assert.equal(startMsg2.launchId, undefined);
-  assert.equal((orchestrator as any).agentStateCache.get("agent-1").launchGuardMode, "legacy");
-
-  // 5. New session after restart is accepted
-  await orchestrator.handleMachineMessage("machine-1", {
-    type: "agent:session",
-    agentId: "agent-1",
-    sessionId: "session-old-2",
-  });
-  assert.equal((orchestrator as any).agentStateCache.get("agent-1").sessionId, "session-old-2");
-
-  orchestrator.shutdown();
-});
-
-test("old daemon with null version does not get launch guard", async () => {
-  const orchestrator = new LaunchGuardDeterministicAgentOrchestrator();
-  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1), null);
-
-  await orchestrator.startAgent("agent-1");
-  const startMsg = orchestrator.startMessages[0]!;
-  assert.equal(startMsg.launchId, undefined);
-  assert.equal((orchestrator as any).agentStateCache.get("agent-1").launchGuardMode, "legacy");
-
-  orchestrator.shutdown();
-});
-
-test("daemon versions from last week (v0.28.x, v0.29.x) work without launch guard", async () => {
-  for (const version of ["0.27.1-alpha.0", "0.28.0", "0.28.1-alpha.3", "0.29.0", "0.29.1-alpha.0", "0.30.0"]) {
-    const orchestrator = new LaunchGuardDeterministicAgentOrchestrator();
-    seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1), version);
-
-    await orchestrator.startAgent("agent-1");
-    assert.equal(orchestrator.startMessages.at(-1)!.launchId, undefined, `v${version} should not get launchId`);
-    assert.equal((orchestrator as any).agentStateCache.get("agent-1").launchGuardMode, "legacy", `v${version} should be legacy`);
-
-    // Lifecycle events without launchId should work
-    await orchestrator.handleMachineMessage("machine-1", {
-      type: "agent:session",
-      agentId: "agent-1",
-      sessionId: `session-${version}`,
-    });
-    assert.equal((orchestrator as any).agentStateCache.get("agent-1").sessionId, `session-${version}`, `v${version} session should be accepted`);
-
-    orchestrator.shutdown();
-  }
-});
-
-test("modern daemon (>= 0.30.1) gets launch guard as before", async () => {
-  for (const version of ["0.30.1", "0.30.1-alpha.1", "0.31.0", "1.0.0"]) {
+test("every start carries a launchId and arms the launch guard, whatever version the daemon reported", async () => {
+  // No version gate: anything older than launchId support (0.30.1) is held by
+  // the Computer version floor, and a replica that cannot read the version
+  // (null, task #1129) must not start the agent unguarded either.
+  for (const version of [null, "1.0.0", "1.0.53", "1.0.53-rc.1"]) {
     const orchestrator = new LaunchGuardDeterministicAgentOrchestrator();
     seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1), version);
 
@@ -8449,6 +9025,90 @@ test("same-launch command progress clears persisted runtime error state", async 
   orchestrator.shutdown();
 });
 
+// Grace (#proj-runtime:af29bda9): a weekly Claude quota ran out. Every wake
+// reported `model_request_started` and a session, each of which cleared the
+// quota error and flipped the agent back to online before the same limit hit
+// again. A provider-limit error (typed RateLimitError) now waits for output.
+function seedProviderLimitErrorState(orchestrator: AgentOrchestrator, errorClass: "RateLimitError" | "ProviderConnectionError" = "RateLimitError") {
+  const message = "You've hit your weekly limit · resets Nov 6, 9am";
+  (orchestrator as any).updateCache("agent-1", {
+    lastRuntimeError: {
+      message,
+      at: new Date(0).toISOString(),
+      launchId: "launch-auth",
+      actionRequired: true,
+      errorClass,
+      errorReason: errorClass === "RateLimitError" ? "rate_limited" : "provider_connection_error",
+      fingerprint: "0123456789abcdef",
+      reasonProvenance: "runtime_error_event",
+    },
+  });
+  (orchestrator as any).agentActivity.set("agent-1", { activity: "error", detail: message, updatedAt: 0 });
+  return message;
+}
+
+async function sendWorkingFrame(orchestrator: AgentOrchestrator, detailKind: string, detail: string, order: Record<string, unknown> = {}) {
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:activity",
+    agentId: "agent-1",
+    activity: "working",
+    detail,
+    detailKind,
+    launchId: "launch-auth",
+    isHeartbeat: false,
+    ...order,
+  } as any);
+  await flushMicrotasks();
+}
+
+test("a provider-limit error survives model_request_started and a session report; model output clears it", async () => {
+  const orchestrator = new DeterministicAgentOrchestrator();
+  seedActiveAgent(orchestrator);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+  const message = seedProviderLimitErrorState(orchestrator);
+
+  await sendWorkingFrame(orchestrator, "model_request_started", "Message received");
+  assert.equal((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError?.errorClass, "RateLimitError");
+  assert.deepEqual(await orchestrator.getActivity("agent-1"), { activity: "error", activityDetail: message });
+
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:session",
+    agentId: "agent-1",
+    sessionId: "session-quota",
+    launchId: "launch-auth",
+  });
+  await flushMicrotasks();
+  assert.equal((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError?.errorClass, "RateLimitError", "a session report is not output");
+  assert.deepEqual(await orchestrator.getActivity("agent-1"), { activity: "error", activityDetail: message });
+
+  await sendWorkingFrame(orchestrator, "model_response_started", "Writing");
+  assert.equal((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError, null);
+  assert.equal((await orchestrator.getActivity("agent-1")).activity, "working");
+
+  orchestrator.shutdown();
+});
+
+test("a non-provider-limit error is still cleared by model_request_started and a session report", async () => {
+  const orchestrator = new DeterministicAgentOrchestrator();
+  seedActiveAgent(orchestrator);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+  seedProviderLimitErrorState(orchestrator, "ProviderConnectionError");
+  await sendWorkingFrame(orchestrator, "model_request_started", "Message received");
+  assert.equal((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError, null);
+
+  seedProviderLimitErrorState(orchestrator, "ProviderConnectionError");
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:session",
+    agentId: "agent-1",
+    sessionId: "session-other",
+    launchId: "launch-auth",
+  });
+  await flushMicrotasks();
+  assert.equal((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError, null);
+
+  orchestrator.shutdown();
+});
+
 test("runtime-progress heartbeat cannot clear persisted runtime error state", async () => {
   const orchestrator = new DeterministicAgentOrchestrator();
   seedActiveAgent(orchestrator);
@@ -8649,14 +9309,15 @@ test("redis activity does not mask a missing machine replica heartbeat", async (
 
 test("stale redis transient activity downgrades to online when the machine is still reachable", async () => {
   const clock = new FakeClock();
-  clock.advance(120_000);
+  clock.advance(200_000);
   const store = new InMemoryReplicaStateStore();
   store.machineReplicas.add("machine-1");
+  // Past the read threshold (150 s, #oar-raft:#22), not just the sweep's 90 s.
   store.agentActivities.set("agent-1", {
     activity: "working",
     detail: "stuck",
     detailKind: "other",
-    observedAtMs: clock.now() - 91_000,
+    observedAtMs: clock.now() - 151_000,
     updatedAt: clock.now(),
   });
 
@@ -8842,6 +9503,8 @@ test("cross-replica inbox delivery resolves a pending receive on the owning repl
   await replicaA.deliverMessage("agent-1", message);
 
   const received = await receivePromise;
+  // #150: the source's version-hold check also reads the machine's refusal row.
+  await flushMicrotasks(10);
   assert.deepEqual(received, [message]);
   assert.equal(replicaA.deliveredToMachine.length, 0);
   assert.equal(replicaB.deliveredToMachine.length, 1);
@@ -8863,7 +9526,7 @@ test("receipt-required delivery does not upgrade a publish-only cross-replica ro
 
   assert.deepEqual(result, { status: "dropped", reason: "cross_replica_receipt_unavailable" });
   assert.equal(orchestrator.publishCalls, 0);
-  const inboxes = (orchestrator as unknown as { agentInboxes: Map<string, unknown> }).agentInboxes;
+  const inboxes = localInboxesForTest(orchestrator);
   assert.equal(inboxes.has("agent-1"), false);
   orchestrator.shutdown();
 });
@@ -8897,8 +9560,43 @@ test("receipt-required delivery returns queued only after the remote active owne
   );
 
   assert.deepEqual(result, { status: "queued", reason: "replayable_inbox" });
-  const targetInboxes = (target as unknown as { agentInboxes: Map<string, unknown> }).agentInboxes;
-  assert.equal((targetInboxes.get("agent-1") as { inbox: unknown[] } | undefined)?.inbox.length, 1);
+  const targetInboxes = localInboxesForTest(target);
+  assert.equal(targetInboxes.snapshot("agent-1")?.messages.length, 1);
+  source.shutdown();
+  target.shutdown();
+});
+
+test("focus_decided rides the hand-on to the owner replica but never reaches the Computer (#wg-ax:#72)", async () => {
+  class DecidingReplica extends EndpointRoutedMessageDeliverabilityOrchestrator {
+    readonly received: AgentMessage[] = [];
+    protected override async focusOnLiveDelivery(_agentId: string, _serverId: string | null | undefined, _machineId: string | null | undefined, message: AgentMessage): Promise<AgentMessage> {
+      this.received.push(message);
+      // As focusOnDelivery: the send replica decides and marks it; a handed-on copy is only tagged.
+      return message.focus_decided ? { ...message, focused: true as const } : { ...message, focused: true as const, focus_decided: true as const };
+    }
+  }
+  const network: DeliverabilityNetwork = { owners: new Map([["machine-1", "replica-b"]]), replicas: new Map() };
+  const source = new DecidingReplica("replica-a", network);
+  const target = new DecidingReplica("replica-b", network);
+  seedActiveAgent(source);
+  seedActiveAgent(target);
+  const ws = makeFakeWs(1);
+  seedMachineConnection(target, "machine-1", ws);
+
+  const result = await source.deliverMessage("agent-1", makeAgentMessage("decided on the send replica"), { requireQueueReceipt: true });
+
+  assert.deepEqual(result, { status: "queued", reason: "replayable_inbox" });
+  assert.equal(target.received[0]?.focus_decided, true, "the hand-on carries the mark, so the owner replica does not decide again");
+  const inboxed = localInboxesForTest(target).snapshot("agent-1")?.messages ?? [];
+  assert.equal(inboxed.length, 1);
+  assert.equal(inboxed[0]?.focused, true);
+  assert.equal("focus_decided" in inboxed[0]!, false);
+  const delivered = ws.sent.map((frame) => JSON.parse(frame)).filter((frame) => frame.type === "agent:deliver");
+  assert.ok(delivered.length > 0, "the Computer got the message");
+  for (const frame of delivered) {
+    assert.equal(frame.message.focused, true);
+    assert.equal("focus_decided" in frame.message, false);
+  }
   source.shutdown();
   target.shutdown();
 });
@@ -8970,8 +9668,8 @@ test("intrinsic delivery routed to the owning replica skips the owner's visibili
   await source.deliverMessage("agent-1", message, { intrinsic: true });
 
   assert.deepEqual(target.visibilityChecks, []);
-  const targetInboxes = (target as unknown as { agentInboxes: Map<string, { inbox: unknown[] }> }).agentInboxes;
-  assert.equal(targetInboxes.get("agent-1")?.inbox.length, 1);
+  const targetInboxes = localInboxesForTest(target);
+  assert.equal(targetInboxes.snapshot("agent-1")?.messages.length, 1);
   source.shutdown();
   target.shutdown();
 });
@@ -8988,8 +9686,8 @@ test("non-intrinsic routed delivery is still visibility-checked on the owning re
   await source.deliverMessage("agent-1", message);
 
   assert.deepEqual(target.visibilityChecks, [message.channel_id]);
-  const targetInboxes = (target as unknown as { agentInboxes: Map<string, { inbox: unknown[] }> }).agentInboxes;
-  assert.equal(targetInboxes.get("agent-1")?.inbox.length ?? 0, 0);
+  const targetInboxes = localInboxesForTest(target);
+  assert.equal(targetInboxes.snapshot("agent-1")?.messages.length ?? 0, 0);
   source.shutdown();
   target.shutdown();
 });
@@ -9004,8 +9702,8 @@ test("routed delivery reads intrinsic only from the replica envelope, not the me
   await target.handleRoutedInboxDelivery("agent-1", "machine-1", message);
 
   assert.deepEqual(target.visibilityChecks, [message.channel_id]);
-  const targetInboxes = (target as unknown as { agentInboxes: Map<string, { inbox: unknown[] }> }).agentInboxes;
-  assert.equal(targetInboxes.get("agent-1")?.inbox.length ?? 0, 0);
+  const targetInboxes = localInboxesForTest(target);
+  assert.equal(targetInboxes.snapshot("agent-1")?.messages.length ?? 0, 0);
   target.shutdown();
 });
 
@@ -9044,7 +9742,7 @@ test("receipt-required delivery stays dropped when a subscribed target replica r
     );
 
     assert.deepEqual(result, { status: "dropped", reason: "cross_replica_receipt_unavailable" });
-    const targetInboxes = (target as unknown as { agentInboxes: Map<string, unknown> }).agentInboxes;
+    const targetInboxes = localInboxesForTest(target);
     assert.equal(targetInboxes.has("agent-1"), false);
     source.shutdown();
     target.shutdown();
@@ -9105,7 +9803,7 @@ test("routed deliver command wakes an inactive current owner with the first mess
   assert.equal(sent.length, 1);
   assert.equal(sent[0].type, "agent:start");
   assert.deepEqual(sent[0].wakeMessage, message);
-  assert.equal((currentOwner as any).agentInboxes.get("agent-1")?.inbox.length ?? 0, 0);
+  assert.equal(localInboxesForTest(currentOwner).snapshot("agent-1")?.messages.length ?? 0, 0);
 
   staleReplica.shutdown();
   currentOwner.shutdown();
@@ -9131,7 +9829,7 @@ test("stale closed local machine entry does not block delivery to the real remot
 
   const received = await receivePromise;
   assert.deepEqual(received, [message]);
-  assert.equal((replicaA as any).agentInboxes.get("agent-1")?.inbox.length ?? 0, 0);
+  assert.equal(localInboxesForTest(replicaA).snapshot("agent-1")?.messages.length ?? 0, 0);
   assert.equal(replicaB.deliveredToMachine.length, 1);
 
   replicaA.shutdown();
@@ -9153,8 +9851,8 @@ test("buggy stale-local ownership semantics would strand the message on the wron
   const message = makeAgentMessage("stranded by stale local owner");
   await replicaA.deliverMessage("agent-1", message);
 
-  assert.equal((replicaA as any).agentInboxes.get("agent-1")?.inbox.length ?? 0, 1);
-  assert.equal((replicaB as any).agentInboxes.get("agent-1")?.inbox.length ?? 0, 0);
+  assert.equal(localInboxesForTest(replicaA).snapshot("agent-1")?.messages.length ?? 0, 1);
+  assert.equal(localInboxesForTest(replicaB).snapshot("agent-1")?.messages.length ?? 0, 0);
   assert.equal(replicaB.deliveredToMachine.length, 0);
 
   replicaA.shutdown();
@@ -9244,7 +9942,7 @@ test("stale routed inbox delivery is re-routed to the new owner after remap", as
 
   assert.equal(delivered, true);
   assert.deepEqual(await receivePromise, [message]);
-  assert.equal((oldOwner as any).agentInboxes.get("agent-1")?.inbox.length ?? 0, 0);
+  assert.equal(localInboxesForTest(oldOwner).snapshot("agent-1")?.messages.length ?? 0, 0);
 
   oldOwner.shutdown();
   newOwner.shutdown();
@@ -9262,8 +9960,8 @@ test("buggy stale routed inbox semantics would strand the message on the old own
   const delivered = await oldOwner.handleRoutedInboxDelivery("agent-1", "machine-1", message);
 
   assert.equal(delivered, true);
-  assert.equal((oldOwner as any).agentInboxes.get("agent-1")?.inbox.length ?? 0, 1);
-  assert.equal((newOwner as any).agentInboxes.get("agent-1")?.inbox.length ?? 0, 0);
+  assert.equal(localInboxesForTest(oldOwner).snapshot("agent-1")?.messages.length ?? 0, 1);
+  assert.equal(localInboxesForTest(newOwner).snapshot("agent-1")?.messages.length ?? 0, 0);
 
   oldOwner.shutdown();
   newOwner.shutdown();
@@ -9285,7 +9983,7 @@ test("routed inbox delivery revalidates against current cached ownership instead
 
   assert.equal(delivered, true);
   assert.deepEqual(await receivePromise, [message]);
-  assert.equal((oldOwner as any).agentInboxes.get("agent-1")?.inbox.length ?? 0, 0);
+  assert.equal(localInboxesForTest(oldOwner).snapshot("agent-1")?.messages.length ?? 0, 0);
 
   oldOwner.shutdown();
   newOwner.shutdown();
@@ -9307,7 +10005,7 @@ test("routed inbox delivery without payload machineId still revalidates current 
 
   assert.equal(delivered, true);
   assert.deepEqual(await receivePromise, [message]);
-  assert.equal((oldOwner as any).agentInboxes.get("agent-1")?.inbox.length ?? 0, 0);
+  assert.equal(localInboxesForTest(oldOwner).snapshot("agent-1")?.messages.length ?? 0, 0);
 
   oldOwner.shutdown();
   newOwner.shutdown();
@@ -9325,8 +10023,8 @@ test("buggy payload-anchored routed inbox semantics would strand delivery on sta
   const delivered = await oldOwner.handleRoutedInboxDelivery("agent-1", "machine-1", message);
 
   assert.equal(delivered, true);
-  assert.equal((oldOwner as any).agentInboxes.get("agent-1")?.inbox.length ?? 0, 1);
-  assert.equal((newOwner as any).agentInboxes.get("agent-1")?.inbox.length ?? 0, 0);
+  assert.equal(localInboxesForTest(oldOwner).snapshot("agent-1")?.messages.length ?? 0, 1);
+  assert.equal(localInboxesForTest(newOwner).snapshot("agent-1")?.messages.length ?? 0, 0);
 
   oldOwner.shutdown();
   newOwner.shutdown();
@@ -9342,7 +10040,7 @@ test("late routed inbox delivery is dropped after the agent has already gone ina
   const delivered = await orchestrator.handleRoutedInboxDelivery("agent-1", "machine-1", message);
 
   assert.equal(delivered, true);
-  assert.equal((orchestrator as any).agentInboxes.has("agent-1"), false);
+  assert.equal(localInboxesForTest(orchestrator).has("agent-1"), false);
   orchestrator.shutdown();
 });
 
@@ -9353,7 +10051,7 @@ test("applyLocalDeliveryGateAction delivers locally when the gate says deliver-l
   const delivered = orchestrator.callApplyLocalDeliveryGateAction("deliver-locally", "agent-1", message);
 
   assert.equal(delivered, true);
-  assert.deepEqual((orchestrator as any).agentInboxes.get("agent-1")?.inbox ?? [], [message]);
+  assert.deepEqual(localInboxesForTest(orchestrator).snapshot("agent-1")?.messages ?? [], [message]);
   orchestrator.shutdown();
 });
 
@@ -9364,7 +10062,7 @@ test("applyLocalDeliveryGateAction drops without creating an inbox when the gate
   const delivered = orchestrator.callApplyLocalDeliveryGateAction("drop-delivery", "agent-1", message);
 
   assert.equal(delivered, true);
-  assert.equal((orchestrator as any).agentInboxes.has("agent-1"), false);
+  assert.equal(localInboxesForTest(orchestrator).has("agent-1"), false);
   orchestrator.shutdown();
 });
 
@@ -9379,7 +10077,7 @@ test("buggy late routed inbox semantics recreate a local inbox even after the ag
   const delivered = await orchestrator.handleRoutedInboxDelivery("agent-1", "machine-1", message);
 
   assert.equal(delivered, true);
-  assert.equal((orchestrator as any).agentInboxes.get("agent-1")?.inbox.length ?? 0, 1);
+  assert.equal(localInboxesForTest(orchestrator).snapshot("agent-1")?.messages.length ?? 0, 1);
   orchestrator.shutdown();
 });
 
@@ -9419,6 +10117,16 @@ test("deliverMessage wakes an inactive agent with the current user message", asy
       sessionId: null,
       serverUrl: "http://localhost:3001",
       authToken: "",
+      constructedWakeContext: true,
+      // Task v2 is the only implementation: always sent, for older Computers.
+      taskConversations: true,
+      // Retired flags always sent as true for older Computers.
+      subagentDelegation: true,
+      piSessionRotation: true,
+      wakeRecycleOar: true,
+      wakeRecycleTierGate: true,
+      // First-party apps on for the server: none (the flag evaluation has no database here and reads as off).
+      enabledApps: [],
       runtimeContext: {
         agentId: "agent-1",
         serverId: "server-1",
@@ -9556,7 +10264,7 @@ test("manual stop moves the agent to stopped and new messages do not auto-wake i
   await orchestrator.deliverMessage("agent-1", message);
 
   assert.equal(orchestrator.sentToMachine.length, 1);
-  assert.equal((orchestrator as any).agentInboxes.has("agent-1"), false);
+  assert.equal(localInboxesForTest(orchestrator).has("agent-1"), false);
   assert.deepEqual(recentLifecycleEvents(orchestrator), [
     {
       agentId: "agent-1",
@@ -9575,6 +10283,25 @@ test("manual stop moves the agent to stopped and new messages do not auto-wake i
       cause: "message",
       previousStatus: "stopped",
     },
+  ]);
+  orchestrator.shutdown();
+});
+
+test("agent:stop carries the daemon reason only when the caller gives one (raft proc step 2)", async () => {
+  const orchestrator = new InactiveWindowDeliverMessageOrchestrator();
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  seedActiveAgent(orchestrator, "agent-2", "machine-1");
+  seedActiveAgent(orchestrator, "agent-3", "machine-1");
+
+  await orchestrator.stopAgent("agent-1", "manual", { daemonReason: "owner_stop" });
+  await orchestrator.stopAgent("agent-2", "manual");
+  await orchestrator.stopAgent("agent-3", "internal", { daemonReason: "deleted" });
+
+  assert.deepEqual(orchestrator.sentToMachine, [
+    { type: "agent:stop", agentId: "agent-1", reason: "owner_stop" },
+    // Any other stop (lifecycle, enforcement, internal) says nothing.
+    { type: "agent:stop", agentId: "agent-2" },
+    { type: "agent:stop", agentId: "agent-3", reason: "deleted" },
   ]);
   orchestrator.shutdown();
 });
@@ -9660,7 +10387,7 @@ test("persisted stopped suppresses lazy wake when replica cache is stale inactiv
 
   assert.equal(orchestrator.sentToMachine.length, 0);
   assert.equal((orchestrator as any).agentStateCache.get("agent-1").status, "stopped");
-  assert.equal((orchestrator as any).agentInboxes.has("agent-1"), false);
+  assert.equal(localInboxesForTest(orchestrator).has("agent-1"), false);
   assert.deepEqual(recentLifecycleEvents(orchestrator), [
     {
       agentId: "agent-1",
@@ -9684,7 +10411,7 @@ test("persisted stopped suppresses direct delivery when replica cache is stale a
 
   assert.equal(orchestrator.sentToMachine.length, 0);
   assert.equal((orchestrator as any).agentStateCache.get("agent-1").status, "stopped");
-  assert.equal((orchestrator as any).agentInboxes.has("agent-1"), false);
+  assert.equal(localInboxesForTest(orchestrator).has("agent-1"), false);
   assert.deepEqual(recentLifecycleEvents(orchestrator), [
     {
       agentId: "agent-1",
@@ -9805,6 +10532,35 @@ test("manual stop clears persisted runtime error state", async () => {
   orchestrator.shutdown();
 });
 
+// #triage:#263: switched off an exhausted Claude plan, the old usage-limit
+// error stayed until a restart. Another runtime or model clears it (a
+// BillingError stays, as on a manual stop); any other config change does not.
+test("a runtime or model change clears the old runtime error; a BillingError and other config changes keep it", async () => {
+  const orchestrator = new StopApplyDeterministicOrchestrator();
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+  try {
+    (orchestrator as any).updateCache("agent-1", {
+      lastRuntimeError: { message: "Claude usage limit reached", at: new Date(0).toISOString(), launchId: "launch-1", actionRequired: false, errorClass: "RateLimitError" },
+    });
+    (orchestrator as any).agentActivity.set("agent-1", { activity: "error", detail: "Claude usage limit reached", updatedAt: 0 });
+
+    await orchestrator.liftWakeBlockForConfigChange("agent-1", { runtimeValuesChanged: true });
+    assert.equal((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError?.errorClass, "RateLimitError", "an env or effort change keeps it");
+
+    await orchestrator.liftWakeBlockForConfigChange("agent-1", { runtimeValuesChanged: true, runtimeOrModelChanged: true });
+    assert.equal((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError, null);
+    assert.equal((await orchestrator.getActivity("agent-1")).activity, "online");
+
+    const billing = { message: "Insufficient balance", at: new Date(0).toISOString(), launchId: "launch-2", actionRequired: true, errorClass: "BillingError" };
+    (orchestrator as any).updateCache("agent-1", { lastRuntimeError: billing });
+    await orchestrator.liftWakeBlockForConfigChange("agent-1", { runtimeValuesChanged: true, runtimeOrModelChanged: true });
+    assert.deepEqual((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError, billing, "a BillingError stays");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
 test("internal stop preserves persisted runtime error state", async () => {
   const orchestrator = new StopApplyDeterministicOrchestrator();
   seedActiveAgent(orchestrator, "agent-1", "machine-1");
@@ -9887,6 +10643,49 @@ test("ready reconciliation does not resurrect a manually stopped agent that the 
   orchestrator.shutdown();
 });
 
+// AndyLok (data owner, 2026-11-08): the first ready after Raft Desktop moved a
+// Computer from its embedded one says `migratedFrom: "electron"`; the ready
+// trace carries it next to install_kind, so migrated machines that came back
+// are counted server-side. Older daemons send neither; a value outside the
+// list is never recorded.
+test("ready reconcile records migrated_from (a closed list) and install_kind on server.machine.ready.reconcile", async () => {
+  const readySpanAttrs = async (extra: Record<string, unknown>) => {
+    const { sink, tracer, traceId } = makeDeterministicTracer();
+    const orchestrator = new ReadyReconcileDeterministicOrchestrator(undefined, undefined, tracer);
+    seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "ready",
+      capabilities: [],
+      runtimes: ["codex"],
+      daemonVersion: "1.0.62",
+      runningAgents: [],
+      ...extra,
+    } as MachineToServerMessage);
+    const span = sink.getTrace(traceId).find((candidate) => candidate.name === "server.machine.ready.reconcile");
+    orchestrator.shutdown();
+    assert.ok(span);
+    assert.equal(span.attrs?.outcome, "processed", "the ready itself is always accepted");
+    return span.attrs ?? {};
+  };
+
+  const migrated = await readySpanAttrs({ installKind: "sea", migratedFrom: "electron" });
+  assert.equal(migrated.migrated_from, "electron");
+  assert.equal(migrated.install_kind, "sea");
+  assert.equal("migrated_from_invalid" in migrated, false);
+
+  const older = await readySpanAttrs({});
+  assert.equal("migrated_from" in older, false, "an older daemon: nothing recorded");
+  assert.equal("install_kind" in older, false);
+
+  for (const migratedFrom of ["npm", "/Applications/Raft Desktop.app", 1, null]) {
+    const invalid = await readySpanAttrs({ installKind: "electron", migratedFrom });
+    assert.equal("migrated_from" in invalid, false, `rejected: ${String(migratedFrom)}`);
+    assert.equal(invalid.migrated_from_invalid, true);
+    assert.equal(invalid.install_kind, "electron");
+  }
+  assert.equal("install_kind" in await readySpanAttrs({ installKind: "brew" }), false, "install_kind is a closed list too");
+});
+
 class AppConfigPushRecordingOrchestrator extends ReadyReconcileDeterministicOrchestrator {
   appConfigPushes: string[] = [];
 
@@ -9967,8 +10766,13 @@ test("ready reconciliation broadcasts computerVersion with machine capabilities"
       hostname: undefined,
       os: undefined,
       deviceClass: null,
+      hostProvider: null,
+      osRelease: null,
+      osId: null,
+      osIdLike: null,
       daemonVersion: "0.55.6",
       computerVersion: "0.0.25",
+      versionGate: null,
     },
   });
   assert.deepEqual(
@@ -10011,8 +10815,13 @@ test("ready from an older daemon clears stale runtime versions", async () => {
       hostname: undefined,
       os: undefined,
       deviceClass: null,
+      hostProvider: null,
+      osRelease: null,
+      osId: null,
+      osIdLike: null,
       daemonVersion: "0.55.6",
       computerVersion: undefined,
+      versionGate: null,
     },
   });
   assert.deepEqual(
@@ -10072,6 +10881,226 @@ test("relays computer restart terminal receipts to web with machineId added", as
   orchestrator.shutdown();
 });
 
+// Reconciler step 13 (PR 3): the Server asks a Computer that can drain to
+// wait for its agents (capability-gated, no flag), and shows the drain.
+// RED proof: drop the capability check in computerUpgradeDrainMs and the old
+// daemon is sent `drain`; drop the draining case and nothing is pushed.
+test("step 13: drain is sent only to a daemon advertising the drain capability", async () => {
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  const capable = makeFakeWs();
+  const old = makeFakeWs();
+  seedMachineConnection(orchestrator, "machine-drain", capable, "1.0.0", [DAEMON_CAPABILITY_COMPUTER_UPGRADE_DRAIN_V1]);
+  seedMachineConnection(orchestrator, "machine-old", old);
+  assert.equal(await orchestrator.computerUpgradeDrainMs("machine-drain"), COMPUTER_UPGRADE_DRAIN_REQUEST_MS);
+  assert.equal(await orchestrator.computerUpgradeDrainMs("machine-old"), null);
+  const frames = new Map<string, ServerToMachineMessage>();
+  (orchestrator as unknown as { sendToMachine: (machineId: string, msg: ServerToMachineMessage) => Promise<boolean> }).sendToMachine = async (machineId, msg) => {
+    frames.set(machineId, msg);
+    return true;
+  };
+  await orchestrator.sendComputerUpgrade("machine-drain", "1.0.99", "req-1", { drainMs: await orchestrator.computerUpgradeDrainMs("machine-drain") });
+  await orchestrator.sendComputerUpgrade("machine-old", "1.0.99", "req-2", { drainMs: await orchestrator.computerUpgradeDrainMs("machine-old") });
+  assert.deepEqual(frames.get("machine-drain"), { type: "computer:upgrade", operationId: "req-1", requestId: "req-1", targetVersion: "1.0.99", drain: { deadlineMs: 10_000 } });
+  assert.deepEqual(frames.get("machine-old"), { type: "computer:upgrade", operationId: "req-2", requestId: "req-2", targetVersion: "1.0.99" });
+  assert.equal(computerUpgradeRequestDeadlineMs(600_000), UPGRADE_REQUEST_DEADLINE_MS + 600_000, "the request waits for the drain on top of its deadline");
+  assert.equal(computerUpgradeRequestDeadlineMs(null), UPGRADE_REQUEST_DEADLINE_MS);
+  orchestrator.shutdown();
+});
+
+test("step 13: computer:upgrade:draining is kept on the connection and pushed as the open request's draining phase, then installing", async ({ db }) => {
+  const [user] = await db.insert(users).values({ email: "upgrade-draining@example.com", name: "upgrade-draining", passwordHash: "test" }).returning();
+  const server = await createServer("upgrade-draining", "upgrade-draining", user!.id);
+  const machineId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const { row } = await createComputerUpgradeRequest({ serverId: server.id, machineId, targetVersion: "1.0.99", requestedByUserId: user!.id, deadlineMs: computerUpgradeRequestDeadlineMs(600_000) });
+  assert.equal(row.deadlineAt.getTime() - row.requestedAt.getTime(), UPGRADE_REQUEST_DEADLINE_MS + 600_000, "the deadline is stretched by the drain");
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  const captured: Array<{ room: string; event: string; payload: unknown }> = [];
+  (orchestrator as unknown as { io: ReturnType<typeof makeFakeServerIO> }).io = makeFakeServerIO(captured);
+  seedMachineConnection(orchestrator, machineId, makeFakeWs(), "1.0.0", [DAEMON_CAPABILITY_COMPUTER_UPGRADE_DRAIN_V1]);
+  const deadlineAt = "2026-11-08T10:10:00.000Z";
+  const pushed = () => captured.filter((e) => e.event === "machine:upgrade-request").map((e) => (e.payload as { upgradeRequest: Record<string, unknown> }).upgradeRequest);
+
+  await orchestrator.handleMachineMessage(machineId, { type: "computer:upgrade:draining", requestId: "not-this-one", deadlineAt, live: 1, notQuietAgentIds: [] } as MachineToServerMessage);
+  assert.deepEqual(pushed(), [], "another request's report is not this one's phase");
+
+  await orchestrator.handleMachineMessage(machineId, { type: "computer:upgrade:draining", requestId: row.id, deadlineAt, live: 2, notQuietAgentIds: ["agent-a"] } as MachineToServerMessage);
+  assert.deepEqual(
+    [pushed().at(-1)?.id, pushed().at(-1)?.state, pushed().at(-1)?.phase, pushed().at(-1)?.drainingAgentIds, pushed().at(-1)?.drainDeadlineAt],
+    [row.id, "pending", "draining", ["agent-a"], deadlineAt],
+  );
+  assert.equal((await orchestrator.getComputerUpgradeDrain(machineId))?.requestId, row.id, "kept for the machine list");
+  // PR 4: the web follows the request's own (drain-stretched) deadline.
+  assert.equal(pushed().at(-1)?.deadlineAt, row.deadlineAt.toISOString(), "the projection carries the stretched deadline");
+
+  assert.equal((await getOpenComputerUpgradeRequest(machineId))?.reason, null, "a drain in progress marks nothing");
+
+  await orchestrator.handleMachineMessage(machineId, { type: "computer:upgrade:draining", requestId: row.id, deadlineAt, live: 2, notQuietAgentIds: [], finished: "quiet" } as MachineToServerMessage);
+  assert.deepEqual([pushed().at(-1)?.phase, pushed().at(-1)?.drainingAgentIds], ["installing", []]);
+  // The next `ready` comes on a new connection: the finished drain is kept on the row (c85f4355).
+  assert.equal((await getOpenComputerUpgradeRequest(machineId))?.reason, "drain_finished");
+
+  // A settled request carries no phase.
+  const projected = projectComputerUpgradeRequest({ ...row, outcome: "done" }, await orchestrator.getComputerUpgradeDrain(machineId));
+  assert.equal(projected.phase, undefined);
+  orchestrator.shutdown();
+});
+
+test("step 13: the machine list read on a replica without the Computer's socket still shows the draining phase", async ({ db }) => {
+  // Staging and prod run several replicas: the web's machine-list reload after
+  // the draining push lands on any of them, so the drain report is mirrored.
+  const [user] = await db.insert(users).values({ email: "upgrade-draining-replica@example.com", name: "upgrade-draining-replica", passwordHash: "test" }).returning();
+  const server = await createServer("upgrade-draining-replica", "upgrade-draining-replica", user!.id);
+  const machineId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const { row } = await createComputerUpgradeRequest({ serverId: server.id, machineId, targetVersion: "1.0.99", requestedByUserId: user!.id, deadlineMs: computerUpgradeRequestDeadlineMs(10_000) });
+  const store = new InMemoryReplicaStateStore();
+  const owner = new ReadyReconcileDeterministicOrchestrator(store);
+  const other = new ReadyReconcileDeterministicOrchestrator(store);
+  // At each push, what a list reload on the other replica would read then.
+  const atPush: Array<Promise<unknown>> = [];
+  (owner as unknown as { io: ReturnType<typeof makeFakeServerIO> }).io = {
+    to() {
+      const target = {
+        except: () => target,
+        emit: (event: string) => {
+          if (event === "machine:upgrade-request") atPush.push(store.getMachineMeta(machineId).then((meta) => meta?.upgradeDrain ?? null));
+        },
+      };
+      return target;
+    },
+  } as unknown as ReturnType<typeof makeFakeServerIO>;
+  seedMachineConnection(owner, machineId, makeFakeWs(), "1.0.0", [DAEMON_CAPABILITY_COMPUTER_UPGRADE_DRAIN_V1]);
+  const deadlineAt = "2026-11-08T10:00:10.000Z";
+  const listed = async () => projectComputerUpgradeRequest(row, await other.getComputerUpgradeDrain(machineId));
+
+  assert.equal(await other.getComputerUpgradeDrain(machineId), null, "nothing reported yet");
+  // A slow mirror write: the push waits for it, so the reload it triggers reads it.
+  const setMachineMeta = store.setMachineMeta.bind(store);
+  store.setMachineMeta = async (id, meta) => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return setMachineMeta(id, meta);
+  };
+  await owner.handleMachineMessage(machineId, { type: "computer:upgrade:draining", requestId: row.id, deadlineAt, live: 1, notQuietAgentIds: ["agent-a"] } as MachineToServerMessage);
+  store.setMachineMeta = setMachineMeta;
+  assert.equal(atPush.length, 1, "pushed");
+  assert.ok(String(await atPush[0]).includes("agent-a"), "the mirror was written before the push");
+  const draining = await listed();
+  assert.deepEqual([draining.phase, draining.drainingAgentIds, draining.drainDeadlineAt], ["draining", ["agent-a"], deadlineAt]);
+
+  // The daemon re-sends ready on the same connection (a runtime rescan, a
+  // runtime gone missing as agents stop): the drain report is still the connection's.
+  const ready = { type: "ready", capabilities: [DAEMON_CAPABILITY_COMPUTER_UPGRADE_DRAIN_V1], runtimes: [], daemonVersion: "1.0.0", computerVersion: "1.0.62", runningAgents: [] } as MachineToServerMessage;
+  await owner.handleMachineMessage(machineId, ready);
+  await flushMicrotasks();
+  const afterReReady = await listed();
+  assert.deepEqual([afterReReady.phase, afterReReady.drainingAgentIds], ["draining", ["agent-a"]], "a mid-drain ready keeps the mirror");
+
+  await owner.handleMachineMessage(machineId, { type: "computer:upgrade:draining", requestId: row.id, deadlineAt, live: 1, notQuietAgentIds: ["agent-a"], finished: "deadline" } as MachineToServerMessage);
+  await flushMicrotasks();
+  const installing = await listed();
+  assert.deepEqual([installing.phase, installing.drainingAgentIds], ["installing", []]);
+
+  // The Computer's next connection has drained nothing: its ready clears the mirror.
+  seedMachineConnection(owner, machineId, makeFakeWs(), "1.0.0", [DAEMON_CAPABILITY_COMPUTER_UPGRADE_DRAIN_V1]);
+  assert.ok(await other.getComputerUpgradeDrain(machineId), "the old connection's report, until the new one's ready");
+  await owner.handleMachineMessage(machineId, ready);
+  await flushMicrotasks();
+  assert.equal(await other.getComputerUpgradeDrain(machineId), null);
+
+  // A failing mirror write still pushes.
+  store.setMachineMeta = async () => { throw new Error("redis down"); };
+  await owner.handleMachineMessage(machineId, { type: "computer:upgrade:draining", requestId: row.id, deadlineAt, live: 1, notQuietAgentIds: ["agent-b"] } as MachineToServerMessage);
+  store.setMachineMeta = setMachineMeta;
+  assert.equal(atPush.length, 3, "pushed despite the failed write");
+  owner.shutdown();
+  other.shutdown();
+});
+
+test("step 13: after the drain finished, a ready on the old version with no receipt records no_result_recorded and keeps the request open (c85f4355)", async ({ db }) => {
+  const [user] = await db.insert(users).values({ email: "upgrade-no-result@example.com", name: "upgrade-no-result", passwordHash: "test" }).returning();
+  const server = await createServer("upgrade-no-result", "upgrade-no-result", user!.id);
+  const machineId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const { row } = await createComputerUpgradeRequest({ serverId: server.id, machineId, targetVersion: "1.0.69", requestedByUserId: user!.id, deadlineMs: computerUpgradeRequestDeadlineMs(600_000) });
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  const captured: Array<{ room: string; event: string; payload: unknown }> = [];
+  (orchestrator as unknown as { io: ReturnType<typeof makeFakeServerIO> }).io = makeFakeServerIO(captured);
+  seedMachineConnection(orchestrator, machineId, makeFakeWs(), "1.0.0", [DAEMON_CAPABILITY_COMPUTER_UPGRADE_DRAIN_V1]);
+  const events: Array<[string, Record<string, unknown>]> = [];
+  const recordEvent = (orchestrator as any).recordEvent.bind(orchestrator);
+  (orchestrator as any).recordEvent = (name: string, attrs: Record<string, unknown> = {}) => {
+    events.push([name, attrs]);
+    return recordEvent(name, attrs);
+  };
+  await orchestrator.handleMachineMessage(machineId, { type: "computer:upgrade:draining", requestId: row.id, deadlineAt: "2026-11-08T10:10:00.000Z", live: 0, notQuietAgentIds: [], finished: "quiet" } as MachineToServerMessage);
+  const pushesBefore = captured.filter((e) => e.event === "machine:upgrade-request").length;
+
+  await orchestrator.handleMachineMessage(machineId, {
+    type: "ready",
+    capabilities: [DAEMON_CAPABILITY_COMPUTER_UPGRADE_DRAIN_V1],
+    runtimes: [],
+    daemonVersion: "1.0.68",
+    computerVersion: "1.0.68",
+    runningAgents: [],
+  } as MachineToServerMessage);
+
+  const open = await getOpenComputerUpgradeRequest(machineId);
+  assert.equal(open?.id, row.id, "still open");
+  assert.equal(open?.reason, "installer_left_no_result: Raft Computer came back on 1.0.68 without a result from the installer.");
+  assert.deepEqual(
+    events.filter(([name]) => name.startsWith("server.computer.upgrade_request.") && name !== "server.computer.upgrade_request.draining").map(([name, attrs]) => [name, attrs.outcome, attrs.via, attrs.reason_code]),
+    [["server.computer.upgrade_request.no_result_recorded", "", "ready", "installer_left_no_result"]],
+  );
+  assert.equal(captured.filter((e) => e.event === "machine:upgrade-request").length, pushesBefore, "the web keeps showing it in progress");
+  orchestrator.shutdown();
+});
+
+test("step 13: a drain let go (`ended`) does not mark the request: the upgrade did not go on", async ({ db }) => {
+  const [user] = await db.insert(users).values({ email: "upgrade-drain-ended@example.com", name: "upgrade-drain-ended", passwordHash: "test" }).returning();
+  const server = await createServer("upgrade-drain-ended", "upgrade-drain-ended", user!.id);
+  const machineId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const { row } = await createComputerUpgradeRequest({ serverId: server.id, machineId, targetVersion: "1.0.99", requestedByUserId: user!.id, deadlineMs: computerUpgradeRequestDeadlineMs(600_000) });
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  (orchestrator as unknown as { io: ReturnType<typeof makeFakeServerIO> }).io = makeFakeServerIO([]);
+  seedMachineConnection(orchestrator, machineId, makeFakeWs(), "1.0.0", [DAEMON_CAPABILITY_COMPUTER_UPGRADE_DRAIN_V1]);
+  await orchestrator.handleMachineMessage(machineId, { type: "computer:upgrade:draining", requestId: row.id, deadlineAt: "2026-11-08T10:10:00.000Z", live: 1, notQuietAgentIds: [], finished: "ended" } as MachineToServerMessage);
+  assert.equal((await getOpenComputerUpgradeRequest(machineId))?.reason, null);
+  orchestrator.shutdown();
+});
+
+test("upgrade auto-retry sweep: claims only Computers with a live connection, and one failing row is recorded failed_internal without stopping the others", async ({ db }) => {
+  const [user] = await db.insert(users).values({ email: "auto-retry-sweep@example.com", name: "auto-retry-sweep", passwordHash: "test" }).returning();
+  const server = await createServer("auto-retry-sweep", "auto-retry-sweep", user!.id);
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  const nowMs = (orchestrator as unknown as { clock: { now(): number } }).clock.now();
+  const failedAt = new Date(nowMs - UPGRADE_AUTO_RETRY_DELAY_MS - 60_000);
+  const machines = {
+    throws: "e1111111-1111-4111-8111-111111111111",
+    runs: "e2222222-2222-4222-8222-222222222222",
+    stale: "e3333333-3333-4333-8333-333333333333",
+  };
+  for (const machineId of Object.values(machines)) {
+    const { row } = await createComputerUpgradeRequest({ serverId: server.id, machineId, targetVersion: "1.0.60", requestedByUserId: user!.id, now: failedAt });
+    await settleRefusedComputerUpgradeRequest({ machineId, requestId: row.id, code: "computer_control_failed", reason: "installer_download_failed: TimeoutError", now: failedAt });
+  }
+  for (const machineId of [machines.throws, machines.runs]) {
+    (seedMachineConnection(orchestrator, machineId, makeFakeWs()) as unknown as { replicaGeneration: string | null }).replicaGeneration = "generation-1";
+  }
+  // A socket that is no longer open: in machineConnections, but not sendable.
+  (seedMachineConnection(orchestrator, machines.stale, makeFakeWs(3)) as unknown as { replicaGeneration: string | null }).replicaGeneration = "generation-1";
+  const ran: string[] = [];
+  (orchestrator as unknown as { runComputerUpgradeAutoRetry: (row: ComputerUpgradeRequestRow) => Promise<ComputerUpgradeAutoRetryOutcome> }).runComputerUpgradeAutoRetry = async (row) => {
+    ran.push(row.machineId);
+    if (row.machineId === machines.throws) throw new Error("policy read failed");
+    return { original: row, result: "target_withdrawn", retry: null };
+  };
+  await (orchestrator as unknown as { sweepComputerUpgradeAutoRetries(): Promise<void> }).sweepComputerUpgradeAutoRetries();
+  assert.deepEqual(ran.sort(), [machines.throws, machines.runs].sort(), "the stale connection is not claimed");
+  const rows = new Map((await db.select().from(computerUpgradeRequests)).map((row) => [row.machineId, row]));
+  assert.equal(rows.get(machines.throws)?.autoRetryResult, "failed_internal");
+  assert.ok(rows.get(machines.runs)?.autoRetryClaimedAt, "the row after the failing one still ran");
+  assert.equal(rows.get(machines.stale)?.autoRetryClaimedAt, null, "left for a live connection or the offline skip");
+  orchestrator.shutdown();
+});
+
 test("computer:upgrade:done ok:false settles this machine's open upgrade request by id and tells the web", async ({ db }) => {
   // Remote upgrade v2: a refusal before the installer ran means no reconnect
   // will carry a receipt, so the daemon reports it and the request closes now
@@ -10084,8 +11113,15 @@ test("computer:upgrade:done ok:false settles this machine's open upgrade request
   const orchestrator = new ReadyReconcileDeterministicOrchestrator();
   const captured: Array<{ room: string; event: string; payload: unknown }> = [];
   (orchestrator as unknown as { io: ReturnType<typeof makeFakeServerIO> }).io = makeFakeServerIO(captured);
-  seedMachineConnection(orchestrator, machineId, makeFakeWs());
+  // The Computer that refuses runs 1.0.51 (from its `ready`).
+  (seedMachineConnection(orchestrator, machineId, makeFakeWs()) as { computerVersion: string | null }).computerVersion = "1.0.51";
   seedMachineConnection(orchestrator, "machine-other", makeFakeWs(2));
+  const events: Array<[string, Record<string, unknown>]> = [];
+  const recordEvent = (orchestrator as any).recordEvent.bind(orchestrator);
+  (orchestrator as any).recordEvent = (name: string, attrs: Record<string, unknown> = {}) => {
+    events.push([name, attrs]);
+    return recordEvent(name, attrs);
+  };
 
   // Another machine cannot settle it, and `ok: true` (installer started) does not.
   await orchestrator.handleMachineMessage("machine-other", { type: "computer:upgrade:done", requestId: row.id, ok: false, reason: "not mine" } as MachineToServerMessage);
@@ -10097,16 +11133,164 @@ test("computer:upgrade:done ok:false settles this machine's open upgrade request
     requestId: row.id,
     ok: false,
     code: "upgrade_start_rejected",
-    reason: "Set KillMode=process in raft-computer.service",
+    // What Computer 1.0.51 sends for a unit with an unsafe KillMode.
+    reason: "UPGRADE_START_REJECTED: The Computer service runs under systemd unit raft-computer.service with KillMode=control-group. A remote upgrade launches the installer inside that unit's control group",
   } as MachineToServerMessage);
   assert.equal(await getOpenComputerUpgradeRequest(machineId), null);
   const relayed = captured.find((e) => e.event === "machine:upgrade-request");
   assert.ok(relayed, "the web learns the verdict now");
-  const payload = relayed.payload as { machineId: string; upgradeRequest: { id: string; state: string; reason: string | null } };
+  const payload = relayed.payload as { machineId: string; upgradeRequest: { id: string; state: string; reason: string | null; observedVersion: string | null; failureHint: unknown } };
   assert.equal(payload.machineId, machineId);
   assert.equal(payload.upgradeRequest.id, row.id);
   assert.equal(payload.upgradeRequest.state, "failed");
-  assert.equal(payload.upgradeRequest.reason, "Set KillMode=process in raft-computer.service");
+  assert.match(payload.upgradeRequest.reason ?? "", /KillMode=control-group/);
+  // The version it failed on, so the web can tell when the failure is stale, and the hint read from the text.
+  assert.equal(payload.upgradeRequest.observedVersion, "1.0.51");
+  assert.deepEqual(payload.upgradeRequest.failureHint, { reason: "unsafe_kill_mode", unit: "raft-computer.service", killMode: "control-group" });
+
+  // A second report of the settled request is counted apart from refusals.
+  await orchestrator.handleMachineMessage(machineId, { type: "computer:upgrade:done", requestId: row.id, ok: false, code: "upgrade_rolled_back", reason: "late" } as MachineToServerMessage);
+  assert.deepEqual(
+    events.filter(([name]) => name.startsWith("server.computer.upgrade_request.")).map(([name, attrs]) => [name, attrs.machine_id, attrs.outcome ?? attrs.reason]),
+    [
+      ["server.computer.upgrade_request.refused", machineId, "settled"],
+      ["server.computer.upgrade_request.done_unmatched", machineId, "late"],
+    ],
+  );
+  // The countable class is read from the stored reason; the daemon's own code stays in `code`.
+  const refused = events.find(([name]) => name === "server.computer.upgrade_request.refused")?.[1];
+  assert.equal(refused?.reason_code, "unsafe_kill_mode");
+  assert.equal(refused?.code, "upgrade_start_rejected");
+  orchestrator.shutdown();
+});
+
+// #140 upgrade dedupe: one Computer on two servers (two machine rows) gets
+// both servers' upgrade. The second is answered already-running: it joins
+// the first instead of failing, and follows its outcome on the next sweep.
+// RED proof: drop the join in the computer:upgrade:done handler and the
+// second request is settled failed at once; drop the follow from the sweep
+// and it stays open after the first one failed.
+test("#140: computer:upgrade:done upgrade_already_running joins the running request, which it then follows", async ({ db }) => {
+  const [user] = await db.insert(users).values({ email: "upgrade-joined@example.com", name: "upgrade-joined", passwordHash: "test" }).returning();
+  const server = await createServer("upgrade-joined", "upgrade-joined", user!.id);
+  const firstMachine = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const secondMachine = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  const clockNow = () => new Date((orchestrator as unknown as { clock: { now(): number } }).clock.now());
+  const { row: running } = await createComputerUpgradeRequest({ serverId: server.id, machineId: firstMachine, targetVersion: "1.0.48", requestedByUserId: user!.id, now: clockNow() });
+  const { row: later } = await createComputerUpgradeRequest({ serverId: server.id, machineId: secondMachine, targetVersion: "1.0.48", requestedByUserId: user!.id, now: clockNow() });
+  const captured: Array<{ room: string; event: string; payload: unknown }> = [];
+  (orchestrator as unknown as { io: ReturnType<typeof makeFakeServerIO> }).io = makeFakeServerIO(captured);
+  seedMachineConnection(orchestrator, firstMachine, makeFakeWs());
+  seedMachineConnection(orchestrator, secondMachine, makeFakeWs(2));
+  const events: Array<[string, Record<string, unknown>]> = [];
+  const recordEvent = (orchestrator as any).recordEvent.bind(orchestrator);
+  (orchestrator as any).recordEvent = (name: string, attrs: Record<string, unknown> = {}) => {
+    events.push([name, attrs]);
+    return recordEvent(name, attrs);
+  };
+
+  await orchestrator.handleMachineMessage(secondMachine, {
+    type: "computer:upgrade:done", requestId: later.id, ok: false, code: "upgrade_already_running",
+    reason: `UPGRADE_ALREADY_RUNNING: upgrade ${running.id} is already running`, runningRequestId: running.id, runningTargetVersion: "1.0.48",
+  } as MachineToServerMessage);
+  assert.equal((await getOpenComputerUpgradeRequest(secondMachine))?.id, later.id, "joined, not failed");
+  const pushed = captured.find((e) => e.event === "machine:upgrade-request")?.payload as { upgradeRequest: { state: string; joinedRequestId?: string } } | undefined;
+  assert.deepEqual([pushed?.upgradeRequest.state, pushed?.upgradeRequest.joinedRequestId], ["pending", running.id]);
+
+  // The running request fails; the sweep settles the joined one alike.
+  await orchestrator.handleMachineMessage(firstMachine, {
+    type: "computer:upgrade:done", requestId: running.id, ok: false, code: "upgrade_installer_failed", reason: "UPGRADE_INSTALLER_FAILED: x",
+  } as MachineToServerMessage);
+  await (orchestrator as unknown as { sweepComputerLifecycleOperations(): Promise<void> }).sweepComputerLifecycleOperations();
+  assert.equal(await getOpenComputerUpgradeRequest(secondMachine), null);
+  assert.deepEqual(
+    events.filter(([name]) => name.startsWith("server.computer.upgrade_request.")).map(([name, attrs]) => [name, attrs.request_id, attrs.outcome]),
+    [
+      ["server.computer.upgrade_request.joined", later.id, ""],
+      ["server.computer.upgrade_request.refused", running.id, "settled"],
+      ["server.computer.upgrade_request.joined_settled", later.id, "failed"],
+    ],
+  );
+
+  // A different target is not joined: settled failed as before, with its own reason class.
+  const { row: other } = await createComputerUpgradeRequest({ serverId: server.id, machineId: secondMachine, targetVersion: "1.0.49", requestedByUserId: user!.id, now: clockNow() });
+  await orchestrator.handleMachineMessage(secondMachine, {
+    type: "computer:upgrade:done", requestId: other.id, ok: false, code: "upgrade_already_running",
+    reason: "UPGRADE_ALREADY_RUNNING: upgrade x is already running", runningRequestId: running.id, runningTargetVersion: "1.0.48",
+  } as MachineToServerMessage);
+  assert.equal(await getOpenComputerUpgradeRequest(secondMachine), null);
+  assert.equal(events.at(-1)?.[1].reason_code, "upgrade_already_running");
+  orchestrator.shutdown();
+});
+
+test("computer:upgrade:done ok:false with an unresolved installer receipt keeps the request open and pushes nothing", async ({ db }) => {
+  // #proj-raft-computer:#51: a later installer worker may still repair and finish it.
+  const [user] = await db.insert(users).values({ email: "upgrade-unresolved@example.com", name: "upgrade-unresolved", passwordHash: "test" }).returning();
+  const server = await createServer("upgrade-unresolved", "upgrade-unresolved", user!.id);
+  const machineId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const { row } = await createComputerUpgradeRequest({ serverId: server.id, machineId, targetVersion: "1.0.64", requestedByUserId: user!.id });
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  const captured: Array<{ room: string; event: string; payload: unknown }> = [];
+  (orchestrator as unknown as { io: ReturnType<typeof makeFakeServerIO> }).io = makeFakeServerIO(captured);
+  (seedMachineConnection(orchestrator, machineId, makeFakeWs()) as { computerVersion: string | null }).computerVersion = "1.0.63";
+  const events: Array<[string, Record<string, unknown>]> = [];
+  const recordEvent = (orchestrator as any).recordEvent.bind(orchestrator);
+  (orchestrator as any).recordEvent = (name: string, attrs: Record<string, unknown> = {}) => {
+    events.push([name, attrs]);
+    return recordEvent(name, attrs);
+  };
+
+  await orchestrator.handleMachineMessage(machineId, {
+    type: "computer:upgrade:done",
+    requestId: row.id,
+    ok: false,
+    code: "upgrade_installer_failed",
+    reason: "UPGRADE_INSTALLER_FAILED: An earlier installation could not be recovered.",
+  } as MachineToServerMessage);
+  const open = await getOpenComputerUpgradeRequest(machineId);
+  assert.equal(open?.id, row.id, "still open");
+  assert.match(open?.reason ?? "", /^recovery_unresolved: /);
+  assert.equal(captured.some((e) => e.event === "machine:upgrade-request"), false, "the web keeps showing it in progress");
+  assert.deepEqual(
+    events.filter(([name]) => name.startsWith("server.computer.upgrade_request.")).map(([name, attrs]) => [name, attrs.outcome, attrs.via, attrs.reason_code]),
+    [["server.computer.upgrade_request.unresolved_recorded", "", "upgrade_done", "recovery_unresolved"]],
+  );
+  orchestrator.shutdown();
+});
+
+test("computer:upgrade:done carries the installer receipt's fixed fields to the retry decision", async ({ db }) => {
+  // 77ce1c3a's class: the installer's own release lookup failed. The text
+  // alone never qualified; installerOutcome + installerCode do.
+  const [user] = await db.insert(users).values({ email: "upgrade-fixed-fields@example.com", name: "upgrade-fixed-fields", passwordHash: "test" }).returning();
+  const server = await createServer("upgrade-fixed-fields", "upgrade-fixed-fields", user!.id);
+  const machineId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const otherMachineId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  (orchestrator as unknown as { io: ReturnType<typeof makeFakeServerIO> }).io = makeFakeServerIO([]);
+  for (const id of [machineId, otherMachineId]) {
+    (seedMachineConnection(orchestrator, id, makeFakeWs()) as { computerVersion: string | null }).computerVersion = "1.0.63";
+  }
+  const reason = "UPGRADE_INSTALLER_FAILED: The requested Raft Computer release could not be resolved.";
+
+  const { row } = await createComputerUpgradeRequest({ serverId: server.id, machineId, targetVersion: "1.0.64", requestedByUserId: user!.id });
+  await orchestrator.handleMachineMessage(machineId, {
+    type: "computer:upgrade:done", requestId: row.id, ok: false, code: "upgrade_installer_failed", reason,
+    installerOutcome: "failed", installerCode: "release_resolution_failed",
+  } as MachineToServerMessage);
+  const [settled] = await db.select().from(computerUpgradeRequests).where(eq(computerUpgradeRequests.id, row.id));
+  assert.equal(settled?.outcome, "failed");
+  assert.equal(settled?.reason, reason);
+  assert.equal(settled?.autoRetryFailureCode, "release_resolution_failed");
+
+  // The same text from an older Computer (no fields): not retried, as before.
+  const { row: old } = await createComputerUpgradeRequest({ serverId: server.id, machineId: otherMachineId, targetVersion: "1.0.64", requestedByUserId: user!.id });
+  await orchestrator.handleMachineMessage(otherMachineId, {
+    type: "computer:upgrade:done", requestId: old.id, ok: false, code: "upgrade_installer_failed", reason,
+  } as MachineToServerMessage);
+  const [legacy] = await db.select().from(computerUpgradeRequests).where(eq(computerUpgradeRequests.id, old.id));
+  assert.equal(legacy?.outcome, "failed");
+  assert.equal(legacy?.autoRetryFailureCode, null);
   orchestrator.shutdown();
 });
 
@@ -10170,17 +11354,20 @@ test("rejected restart terminalization preserves the machine phase for retry wit
   orchestrator.shutdown();
 });
 
-test("ready reconciliation records model-seen boundary capability per live machine", async () => {
+// Any string: these tests pin how `ready` records capabilities, not what one means.
+const READY_TEST_CAPABILITY = "test:ready-capability";
+
+test("ready reconciliation records capabilities per live machine", async () => {
   const orchestrator = new ReadyReconcileDeterministicOrchestrator();
   seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
   seedMachineConnection(orchestrator, "machine-2", makeFakeWs());
 
-  assert.equal(orchestrator.hasMachineCapability("machine-1", DAEMON_CAPABILITY_MODEL_SEEN_BOUNDARY), false);
-  assert.equal(orchestrator.hasMachineCapability("machine-2", DAEMON_CAPABILITY_MODEL_SEEN_BOUNDARY), false);
+  assert.equal(orchestrator.hasMachineCapability("machine-1", READY_TEST_CAPABILITY), false);
+  assert.equal(orchestrator.hasMachineCapability("machine-2", READY_TEST_CAPABILITY), false);
 
   await orchestrator.handleMachineMessage("machine-1", {
     type: "ready",
-    capabilities: [DAEMON_CAPABILITY_MODEL_SEEN_BOUNDARY],
+    capabilities: [READY_TEST_CAPABILITY],
     runtimes: ["codex"],
     daemonVersion: "1.0.0",
     runningAgents: [],
@@ -10194,25 +11381,25 @@ test("ready reconciliation records model-seen boundary capability per live machi
     runningAgents: [],
   } as MachineToServerMessage);
 
-  assert.equal(orchestrator.hasMachineCapability("machine-1", DAEMON_CAPABILITY_MODEL_SEEN_BOUNDARY), true);
-  assert.equal(orchestrator.hasMachineCapability("machine-2", DAEMON_CAPABILITY_MODEL_SEEN_BOUNDARY), false);
+  assert.equal(orchestrator.hasMachineCapability("machine-1", READY_TEST_CAPABILITY), true);
+  assert.equal(orchestrator.hasMachineCapability("machine-2", READY_TEST_CAPABILITY), false);
   assert.equal(orchestrator.hasMachineCapability("machine-1", "agent:unrelated-capability"), false);
-  assert.equal(orchestrator.hasMachineCapability("missing-machine", DAEMON_CAPABILITY_MODEL_SEEN_BOUNDARY), false);
+  assert.equal(orchestrator.hasMachineCapability("missing-machine", READY_TEST_CAPABILITY), false);
   orchestrator.shutdown();
 });
 
-test("ready reconciliation replaces stale model-seen boundary capability on later ready", async () => {
+test("ready reconciliation replaces stale capabilities on a later ready", async () => {
   const orchestrator = new ReadyReconcileDeterministicOrchestrator();
   seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
 
   await orchestrator.handleMachineMessage("machine-1", {
     type: "ready",
-    capabilities: [DAEMON_CAPABILITY_MODEL_SEEN_BOUNDARY],
+    capabilities: [READY_TEST_CAPABILITY],
     runtimes: ["codex"],
     daemonVersion: "1.0.0",
     runningAgents: [],
   } as MachineToServerMessage);
-  assert.equal(orchestrator.hasMachineCapability("machine-1", DAEMON_CAPABILITY_MODEL_SEEN_BOUNDARY), true);
+  assert.equal(orchestrator.hasMachineCapability("machine-1", READY_TEST_CAPABILITY), true);
 
   await orchestrator.handleMachineMessage("machine-1", {
     type: "ready",
@@ -10222,7 +11409,7 @@ test("ready reconciliation replaces stale model-seen boundary capability on late
     runningAgents: [],
   } as MachineToServerMessage);
 
-  assert.equal(orchestrator.hasMachineCapability("machine-1", DAEMON_CAPABILITY_MODEL_SEEN_BOUNDARY), false);
+  assert.equal(orchestrator.hasMachineCapability("machine-1", READY_TEST_CAPABILITY), false);
   orchestrator.shutdown();
 });
 
@@ -10650,79 +11837,6 @@ test("ready reconcile after machine disconnect durably records online recovery",
     timestamp: 15_000,
     serverSeq: 15_000,
   });
-  orchestrator.shutdown();
-});
-
-// LEGACY daemon path (no `agent:status-sequenced`): activity still restores
-// state after a reconnect (#1819). Delete with legacyActivityStateInference.ts.
-test("daemon activity after reconnect updates agents that ready reconcile kept wakeable", async () => {
-  const persistedLogs = new Map<string, Array<{ timestamp: number; entry: TrajectoryEntry }>>();
-  const clock = new FakeClock();
-  clock.advance(10_000);
-  const orchestrator = new ReadyReconcileActivityLogDeterministicOrchestrator(persistedLogs, clock);
-  seedActiveAgent(orchestrator, "agent-1", "machine-1");
-  seedActiveAgent(orchestrator, "agent-2", "machine-1");
-  const disconnectedWs = makeFakeWs();
-  seedMachineConnection(orchestrator, "machine-1", disconnectedWs);
-
-  await orchestrator.handleMachineDisconnect("machine-1", disconnectedWs as never, { cause: "socket_close" });
-  await advanceClockAndWaitForCondition(
-    clock,
-    2000,
-    () => orchestrator.emittedActivityPayloads.some((payload) => payload.activity === "offline"),
-  );
-
-  clock.advance(3_000);
-  seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
-  await orchestrator.handleMachineMessage("machine-1", {
-    type: "ready",
-    capabilities: [],
-    runtimes: ["codex"],
-    daemonVersion: "1.0.0",
-    runningAgents: [],
-  } as MachineToServerMessage);
-  await flushMicrotasks();
-
-  assert.equal((orchestrator as any).agentStateCache.get("agent-1").status, "active");
-  assert.equal((orchestrator as any).agentStateCache.get("agent-1").runtimeState, "not_running");
-  assert.equal((orchestrator as any).agentStateCache.get("agent-2").status, "active");
-  assert.equal((orchestrator as any).agentStateCache.get("agent-2").runtimeState, "not_running");
-  assert.deepEqual(await orchestrator.getActivity("agent-1"), { activity: "online", activityDetail: "" });
-  assert.deepEqual(await orchestrator.getActivity("agent-2"), { activity: "online", activityDetail: "" });
-
-  clock.advance(5_000);
-  await orchestrator.handleMachineMessage("machine-1", {
-    type: "agent:activity",
-    agentId: "agent-1",
-    activity: "thinking",
-    detail: "Continuing work",
-    entries: [{ kind: "thinking", text: "Continuing work" }],
-  } as MachineToServerMessage);
-  await orchestrator.handleMachineMessage("machine-1", {
-    type: "agent:activity",
-    agentId: "agent-2",
-    activity: "working",
-    detail: "Running tool",
-    entries: [{ kind: "tool_start", toolName: "shell", toolInput: "pnpm test" }],
-  } as MachineToServerMessage);
-  await flushMicrotasks();
-
-  assert.equal((orchestrator as any).agentStateCache.get("agent-1").status, "active");
-  assert.equal((orchestrator as any).agentStateCache.get("agent-1").runtimeState, "thinking");
-  assert.equal((orchestrator as any).agentStateCache.get("agent-2").status, "active");
-  assert.equal((orchestrator as any).agentStateCache.get("agent-2").runtimeState, "working");
-  assert.deepEqual(await orchestrator.getActivity("agent-1"), { activity: "thinking", activityDetail: "Continuing work" });
-  assert.deepEqual(await orchestrator.getActivity("agent-2"), { activity: "working", activityDetail: "Running tool" });
-  assert.deepEqual(await orchestrator.listRecentActivityLog("agent-1"), [
-    { timestamp: 12_000, entry: { kind: "status", activity: "offline", activityKind: "offline", detail: "Machine disconnected", detailKind: "machine_disconnected" } },
-    { timestamp: 15_000, entry: { kind: "status", activity: "online", activityKind: "online", detail: "", detailKind: "none" } },
-    { timestamp: 20_000, entry: { kind: "thinking", text: "Continuing work" } },
-  ]);
-  assert.deepEqual(await orchestrator.listRecentActivityLog("agent-2"), [
-    { timestamp: 12_000, entry: { kind: "status", activity: "offline", activityKind: "offline", detail: "Machine disconnected", detailKind: "machine_disconnected" } },
-    { timestamp: 15_000, entry: { kind: "status", activity: "online", activityKind: "online", detail: "", detailKind: "none" } },
-    { timestamp: 20_000, entry: { kind: "tool_start", toolName: "shell", toolInput: "pnpm test" } },
-  ]);
   orchestrator.shutdown();
 });
 
@@ -11411,6 +12525,60 @@ test("agent:model-seen reports move the read position only for the launch the gu
   orchestrator.shutdown();
 });
 
+test("agent:turn:ended settles only the current launch's snapshot, once, on completed, within what the start showed", async () => {
+  class TurnEndedOrchestrator extends ReadyReconcileDeterministicOrchestrator {
+    readonly settled: Array<Array<{ channelId: string; throughSeq: number }>> = [];
+    protected override async settleUnowedReadBacklog(_agentId: string, targets: Array<{ channelId: string; throughSeq: number }>) {
+      this.settled.push(targets);
+      return { conversations: targets.length, messages: 0, keptConversations: 0 };
+    }
+  }
+  const orchestrator = new TurnEndedOrchestrator();
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+  (orchestrator as any).updateCache("agent-1", { expectedLaunchId: "L-2", launchGuardMode: "guarded" });
+  const snapshot = new Map([["#busy", [{ channelId: "c-busy", latestSeq: 30 }]], ["#quiet", [{ channelId: "c-quiet", latestSeq: 9 }]]]);
+  // The snapshot is on L-1 but the guard expects L-2: only the launch check can refuse this frame.
+  (orchestrator as any).turnEndUnreadSnapshots.record("agent-1", "L-1", snapshot);
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:turn:ended", agentId: "agent-1", launchId: "L-1", outcome: "completed", shownUnreadTargets: ["#busy"],
+  });
+  assert.deepEqual(orchestrator.settled, [], "a frame from a launch the guard no longer expects is dropped");
+  assert.equal((orchestrator as any).turnEndUnreadSnapshots.take("agent-1", { launchId: "L-1", outcome: "interrupted", shownUnreadTargets: [] }).kind, "not_completed", "and did not consume the snapshot");
+
+  (orchestrator as any).turnEndUnreadSnapshots.record("agent-1", "L-2", snapshot);
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:turn:ended", agentId: "agent-1", launchId: "L-1", outcome: "completed", shownUnreadTargets: ["#busy"],
+  });
+  assert.deepEqual(orchestrator.settled, [], "a frame from an older launch leaves the current snapshot");
+
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:turn:ended", agentId: "agent-1", launchId: "L-2", outcome: "completed", shownUnreadTargets: ["#busy", "#not-in-snapshot"],
+  });
+  assert.deepEqual(orchestrator.settled, [[{ channelId: "c-busy", throughSeq: 30 }]], "only shown targets the snapshot holds, up to its seq");
+
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:turn:ended", agentId: "agent-1", launchId: "L-2", outcome: "completed", shownUnreadTargets: ["#quiet"],
+  });
+  assert.equal(orchestrator.settled.length, 1, "the first turn end consumed it");
+
+  (orchestrator as any).turnEndUnreadSnapshots.record("agent-1", "L-2", snapshot);
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:turn:ended", agentId: "agent-1", launchId: "L-2", outcome: "interrupted", shownUnreadTargets: ["#busy"],
+  });
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:turn:ended", agentId: "agent-1", launchId: "L-2", outcome: "completed", shownUnreadTargets: ["#busy"],
+  });
+  assert.equal(orchestrator.settled.length, 1, "an interrupted first turn settles nothing and discards the snapshot");
+
+  (orchestrator as any).turnEndUnreadSnapshots.record("agent-1", "L-2", snapshot);
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:turn:ended", agentId: "agent-1", launchId: "L-2", outcome: "bogus", shownUnreadTargets: ["#busy"],
+  } as unknown as MachineToServerMessage);
+  assert.equal(orchestrator.settled.length, 1, "a malformed frame is dropped");
+  orchestrator.shutdown();
+});
+
 test("ready reconciliation does not eager-start active agents that are missing from daemon ready", async () => {
   const { sink, tracer, traceId } = makeDeterministicTracer();
   const orchestrator = new ReadyReconcileDeterministicOrchestrator(undefined, undefined, tracer);
@@ -11467,7 +12635,7 @@ test("ready reconciliation wakes a missing active agent when a message arrived d
   const startMessage = orchestrator.sentToMachine[0];
   assert.equal(startMessage?.type, "agent:start");
   assert.deepEqual(startMessage.wakeMessage, message);
-  assert.equal((orchestrator as any).agentInboxes.get("agent-1")?.inbox.length ?? 0, 0);
+  assert.equal(localInboxesForTest(orchestrator).snapshot("agent-1")?.messages.length ?? 0, 0);
   assert.equal((orchestrator as any).agentStateCache.get("agent-1").runtimeState, "starting");
   orchestrator.shutdown();
 });
@@ -11533,7 +12701,7 @@ test("ready reconciliation does not wake a manually stopped agent with pending i
   } as MachineToServerMessage);
 
   assert.equal(orchestrator.sentToMachine.length, 0);
-  assert.deepEqual((orchestrator as any).agentInboxes.get("agent-1")?.inbox ?? [], [message]);
+  assert.deepEqual(localInboxesForTest(orchestrator).snapshot("agent-1")?.messages ?? [], [message]);
   assert.equal((orchestrator as any).agentStateCache.get("agent-1").status, "stopped");
   orchestrator.shutdown();
 });
@@ -11807,9 +12975,13 @@ class PersistTrackingDeterministicOrchestrator extends DeterministicAgentOrchest
     this.persistCalls.push({ source: "explicit", status, sessionId });
   }
 
-  protected override async persistAgentStatusFromSignal(_agentId: string, status: DeterministicAgentStatus, sessionId?: string) {
+  protected override async persistAgentStatusFromSignal(
+    _agentId: string,
+    status: DeterministicAgentStatus,
+    { sessionId }: { machineId: string; sessionId?: string },
+  ): Promise<AgentSignalStatusWriteOutcome> {
     this.persistCalls.push({ source: "signal", status, sessionId });
-    return true;
+    return "applied";
   }
 }
 
@@ -11823,9 +12995,13 @@ class NoSessionBroadcastReloadOrchestrator extends PersistTrackingDeterministicO
 }
 
 class SignalWriteRejectedDeterministicOrchestrator extends PersistTrackingDeterministicOrchestrator {
-  protected override async persistAgentStatusFromSignal(_agentId: string, status: DeterministicAgentStatus, sessionId?: string) {
+  protected override async persistAgentStatusFromSignal(
+    _agentId: string,
+    status: DeterministicAgentStatus,
+    { sessionId }: { machineId: string; sessionId?: string },
+  ): Promise<AgentSignalStatusWriteOutcome> {
     this.persistCalls.push({ source: "signal", status, sessionId });
-    return false;
+    return "rejected";
   }
 }
 
@@ -12153,6 +13329,144 @@ test("agent:session does not broadcast when signal DB guard rejects the write", 
   orchestrator.shutdown();
 });
 
+/**
+ * Reconciler step 14, PR 1. Another replica moved the agent to `machine-new`;
+ * this replica's cache still places it on `machine-old`, whose socket it
+ * holds. The stand-in for the SQL Machine fence (pinned against a real DB in
+ * agentService.status.test.ts and agentSignalMachineFence.test.ts) answers by
+ * the row's machine, not the cache's.
+ */
+class MachineFencedSignalDeterministicOrchestrator extends PersistTrackingDeterministicOrchestrator {
+  readonly rowMachineId = new Map<string, string>();
+  readonly signalMachineIds: string[] = [];
+
+  protected override async persistAgentStatusFromSignal(
+    agentId: string,
+    status: DeterministicAgentStatus,
+    { machineId, sessionId }: { machineId: string; sessionId?: string },
+  ): Promise<AgentSignalStatusWriteOutcome> {
+    this.persistCalls.push({ source: "signal", status, sessionId });
+    this.signalMachineIds.push(machineId);
+    return this.rowMachineId.get(agentId) === machineId ? "applied" : "machine_fenced";
+  }
+}
+
+function seedStaleCacheAfterMove(tracer?: Tracer) {
+  const orchestrator = new MachineFencedSignalDeterministicOrchestrator(undefined, undefined, tracer);
+  const captured: Array<{ room: string; event: string; payload: unknown }> = [];
+  (orchestrator as unknown as { io: ReturnType<typeof makeFakeServerIO> }).io = makeFakeServerIO(captured);
+  seedActiveAgent(orchestrator, "agent-1", "machine-old");
+  seedMachineConnection(orchestrator, "machine-old", makeFakeWs());
+  orchestrator.rowMachineId.set("agent-1", "machine-new");
+  return { orchestrator, captured };
+}
+
+test("step 14: agent:status from the Computer the agent left is fenced: no status, no follow-ups, cache evicted", async () => {
+  const { sink, tracer, traceId } = makeDeterministicTracer();
+  const { orchestrator, captured } = seedStaleCacheAfterMove(tracer);
+  let crashLoopExits = 0;
+  (orchestrator as any).observeWakeCrashLoopExit = async () => { crashLoopExits += 1; };
+
+  await orchestrator.handleMachineMessage("machine-old", {
+    type: "agent:status",
+    agentId: "agent-1",
+    status: "inactive",
+  } as MachineToServerMessage);
+
+  assert.deepEqual(orchestrator.persistCalls, [{ source: "signal", status: "inactive", sessionId: undefined }]);
+  assert.deepEqual(orchestrator.signalMachineIds, ["machine-old"], "the write carries the frame's Computer");
+  assert.equal((orchestrator as any).agentStateCache.has("agent-1"), false, "the stale cache entry is evicted");
+  assert.equal(crashLoopExits, 0, "the old process's exit is not the agent's crash");
+  assert.deepEqual(captured, []);
+  const names = eventsForSpan(sink, traceId, "server.agent.status.ingest").map((event) => event.name);
+  assert.equal(names.includes("agent.status.signal.machine_fenced"), true);
+  assert.equal(names.includes("agent.status.persisted"), false);
+  const fenced = traceEventRowsForSpanName(sink, traceId, "server.agent.status.ingest")
+    .find((row) => row.event_name === "agent.status.signal.machine_fenced");
+  assert.equal(fenced?.outcome, "dropped");
+  assert.equal(fenced?.reason, "agent_not_on_signal_machine");
+  const statusSpan = sink.getTrace(traceId).find((span) => span.name === "server.agent.status.ingest");
+  assert.equal(statusSpan?.attrs?.outcome, "dropped");
+  assert.equal(statusSpan?.attrs?.reason, "machine_fenced");
+  orchestrator.shutdown();
+});
+
+test("step 14: agent:session from the Computer the agent left is fenced: no session broadcast, no starting resolve", async () => {
+  const { sink, tracer } = makeDeterministicTracer();
+  const { orchestrator, captured } = seedStaleCacheAfterMove(tracer);
+  (orchestrator as any).agentActivity.set("agent-1", {
+    activity: "working",
+    detail: "Starting…",
+    detailKind: "starting",
+    updatedAt: 0,
+  });
+  let limitsNotified = 0;
+  (orchestrator as any).notifyModelLimitsChanged = async () => { limitsNotified += 1; };
+
+  await orchestrator.handleMachineMessage("machine-old", {
+    type: "agent:session",
+    agentId: "agent-1",
+    sessionId: "session-late-old",
+  } as MachineToServerMessage);
+
+  assert.deepEqual(orchestrator.persistCalls, [{ source: "signal", status: "active", sessionId: "session-late-old" }]);
+  assert.deepEqual(orchestrator.signalMachineIds, ["machine-old"]);
+  assert.deepEqual(captured, [], "no agent:session broadcast");
+  assert.equal(limitsNotified, 0);
+  assert.equal((orchestrator as any).agentActivity.get("agent-1")?.activity, "working", "a fenced session does not resolve Starting… to online");
+  assert.equal((orchestrator as any).agentStateCache.has("agent-1"), false);
+  assert.equal(allEventNames(sink).includes("agent.status.signal.machine_fenced"), true);
+  orchestrator.shutdown();
+});
+
+test("step 14: ready reconcile on the Computer the agent left is fenced: no online broadcast", async () => {
+  const { sink, tracer } = makeDeterministicTracer();
+  const { orchestrator } = seedStaleCacheAfterMove(tracer);
+  (orchestrator as any).agentStateCache.get("agent-1").status = "inactive";
+
+  await (orchestrator as any).applyReadyReconcileAction(
+    "machine-old",
+    { id: "agent-1", status: "inactive", machineId: "machine-old", serverId: "server-1" },
+    "mark-active-online",
+  );
+
+  assert.deepEqual(orchestrator.signalMachineIds, ["machine-old"]);
+  assert.equal((orchestrator as any).agentActivity.get("agent-1"), undefined, "no ready_online activity");
+  assert.equal((orchestrator as any).agentStateCache.has("agent-1"), false);
+  assert.equal(allEventNames(sink).includes("agent.status.signal.machine_fenced"), true);
+  orchestrator.shutdown();
+});
+
+test("step 14: status and session signals from the agent's own Computer still apply", async () => {
+  const { sink, tracer } = makeDeterministicTracer();
+  const { orchestrator, captured } = seedStaleCacheAfterMove(tracer);
+  orchestrator.rowMachineId.set("agent-1", "machine-old");
+  (orchestrator as any).agentStateCache.get("agent-1").status = "inactive";
+
+  await orchestrator.handleMachineMessage("machine-old", {
+    type: "agent:status",
+    agentId: "agent-1",
+    status: "active",
+  } as MachineToServerMessage);
+  await orchestrator.handleMachineMessage("machine-old", {
+    type: "agent:session",
+    agentId: "agent-1",
+    sessionId: "session-own",
+  } as MachineToServerMessage);
+
+  assert.deepEqual(orchestrator.persistCalls, [
+    { source: "signal", status: "active", sessionId: undefined },
+    { source: "signal", status: "active", sessionId: "session-own" },
+  ]);
+  assert.equal((orchestrator as any).agentStateCache.get("agent-1")?.status, "active");
+  assert.equal((orchestrator as any).agentStateCache.get("agent-1")?.sessionId, "session-own");
+  assert.deepEqual(captured.filter((entry) => entry.event === "agent:session").map((entry) => entry.payload), [
+    { agentId: "agent-1", sessionId: "session-own" },
+  ]);
+  assert.equal(allEventNames(sink).includes("agent.status.signal.machine_fenced"), false);
+  orchestrator.shutdown();
+});
+
 test("unchanged agent:status skips signal persistence", async () => {
   const orchestrator = new PersistTrackingDeterministicOrchestrator();
   seedActiveAgent(orchestrator, "agent-1", "machine-1");
@@ -12260,9 +13574,9 @@ test("explicit startAgent projection persist still routes through the unguarded 
   (orchestrator as any).persistAgentStatus = async (_agentId: string, _status: DeterministicAgentStatus, _sessionId?: string) => {
     explicitCalls += 1;
   };
-  (orchestrator as any).persistAgentStatusFromSignal = async (_agentId: string, _status: DeterministicAgentStatus, _sessionId?: string) => {
+  (orchestrator as any).persistAgentStatusFromSignal = async (_agentId: string, _status: DeterministicAgentStatus, _write: unknown) => {
     signalCalls += 1;
-    return true;
+    return "applied";
   };
   seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
 
@@ -12291,6 +13605,28 @@ test("Kimi explicit reasoning rejects legacy daemon capability before fresh or r
         ? "fresh start must reject before dispatch"
         : "persisted resume must reject before dispatch",
     );
+    orchestrator.shutdown();
+  }
+});
+
+test("a Built-in agent with no provider is refused in plain words before dispatch", async () => {
+  for (const sessionId of [null, "persisted-session"] as const) {
+    const orchestrator = new ProviderlessBuiltInStartOrchestrator(sessionId);
+    await assert.rejects(
+      () => orchestrator.startAgent("agent-1"),
+      (error: unknown) => {
+        // Before: a bare TypeError from the launch projection ("Cannot read properties of undefined").
+        assert.ok(error instanceof BuiltInProviderMissingStartError);
+        assert.equal(error.code, "builtin_provider_missing");
+        assert.equal(error.message, "This agent has no model provider. Open its settings, choose a provider and save, then start it again.");
+        assert.doesNotMatch(error.message, /runtimeConfig\./, "no internal field path in the person's words");
+        return true;
+      },
+    );
+    assert.equal(orchestrator.startMessages.length, 0, "the refusal comes before any dispatch");
+    const failed = orchestrator.getRecentLifecycleEvents("agent-1").filter((event) => event.action === "start" && event.outcome === "failed");
+    // Not the daemon's `runtime_config_invalid` spawn-failure reason, which means something else.
+    assert.deepEqual(failed.map((event) => event.detail), ["builtin_provider_missing"]);
     orchestrator.shutdown();
   }
 });
@@ -12455,6 +13791,129 @@ test("heartbeat tick pings at 30s and times out only after the 60s threshold is 
   orchestrator.shutdown();
 });
 
+// --- Task #354: WebSocket protocol keepalive on machine connections ---
+
+function makePingWs(readyState = 1, throwOnPing = false) {
+  const base = makeFakeWs(readyState);
+  return Object.assign(base, {
+    pings: 0,
+    ping() {
+      if (throwOnPing) throw new Error("WebSocket is not open");
+      (this as { pings: number }).pings += 1;
+    },
+  });
+}
+
+function withMachineWsPingEnv<T>(value: string | undefined, fn: () => T): T {
+  const previous = process.env.SLOCK_MACHINE_WS_PING_INTERVAL_MS;
+  if (value === undefined) delete process.env.SLOCK_MACHINE_WS_PING_INTERVAL_MS;
+  else process.env.SLOCK_MACHINE_WS_PING_INTERVAL_MS = value;
+  try {
+    return fn();
+  } finally {
+    if (previous === undefined) delete process.env.SLOCK_MACHINE_WS_PING_INTERVAL_MS;
+    else process.env.SLOCK_MACHINE_WS_PING_INTERVAL_MS = previous;
+  }
+}
+
+test("#354 machine connections get a protocol ping every 5s, separate from the 30s app heartbeat", async () => {
+  const clock = new FakeClock();
+  const store = new InMemoryReplicaStateStore();
+  const orchestrator = withMachineWsPingEnv(undefined, () => new HeartbeatDeterministicAgentOrchestrator(store, clock));
+  const ws = makePingWs(1);
+  const conn = seedMachineConnection(orchestrator, "machine-1", ws);
+  store.machineReplicas.add("machine-1");
+  startHeartbeat(orchestrator, "machine-1", conn);
+
+  clock.advance(4_999);
+  assert.equal(ws.pings, 0, "no ping before the first interval");
+  clock.advance(1);
+  assert.equal(ws.pings, 1, "first ping at 5s: shorter than the ~12-20s middlebox idle cut");
+  clock.advance(25_000);
+  assert.equal(ws.pings, 6);
+  // The application heartbeat is unchanged: one `ping` message at 30s, sent
+  // through ws.send, not through the protocol ping.
+  assert.equal(ws.sent.length, 1);
+  assert.equal(ws.terminated, 0);
+
+  orchestrator.shutdown();
+});
+
+test("#354 clearing a machine connection stops its protocol ping timer", async () => {
+  const clock = new FakeClock();
+  const store = new InMemoryReplicaStateStore();
+  const orchestrator = withMachineWsPingEnv(undefined, () => new HeartbeatDeterministicAgentOrchestrator(store, clock));
+  const ws = makePingWs(1);
+  const conn = seedMachineConnection(orchestrator, "machine-1", ws);
+  store.machineReplicas.add("machine-1");
+  startHeartbeat(orchestrator, "machine-1", conn);
+
+  clock.advance(10_000);
+  assert.equal(ws.pings, 2);
+  await (orchestrator as unknown as {
+    clearMachineConnection(machineId: string, unregisterReplica: boolean): Promise<void>;
+  }).clearMachineConnection("machine-1", false);
+  assert.equal((conn as { wsPingTimer?: unknown }).wsPingTimer, null, "timer handle is released");
+  clock.advance(60_000);
+  assert.equal(ws.pings, 2, "no ping after the connection is cleared");
+
+  orchestrator.shutdown();
+});
+
+test("#354 SLOCK_MACHINE_WS_PING_INTERVAL_MS=0 disables the protocol ping", async () => {
+  const clock = new FakeClock();
+  const store = new InMemoryReplicaStateStore();
+  const orchestrator = withMachineWsPingEnv("0", () => new HeartbeatDeterministicAgentOrchestrator(store, clock));
+  const ws = makePingWs(1);
+  const conn = seedMachineConnection(orchestrator, "machine-1", ws);
+  store.machineReplicas.add("machine-1");
+  startHeartbeat(orchestrator, "machine-1", conn);
+
+  clock.advance(60_000);
+  assert.equal(ws.pings, 0);
+  assert.equal((conn as { wsPingTimer?: unknown }).wsPingTimer, null);
+  assert.equal(ws.sent.length, 2, "the 30s app heartbeat still runs");
+
+  orchestrator.shutdown();
+});
+
+test("#354 a configured interval is honoured", async () => {
+  const clock = new FakeClock();
+  const store = new InMemoryReplicaStateStore();
+  const orchestrator = withMachineWsPingEnv("2000", () => new HeartbeatDeterministicAgentOrchestrator(store, clock));
+  const ws = makePingWs(1);
+  const conn = seedMachineConnection(orchestrator, "machine-1", ws);
+  store.machineReplicas.add("machine-1");
+  startHeartbeat(orchestrator, "machine-1", conn);
+
+  clock.advance(10_000);
+  assert.equal(ws.pings, 5);
+
+  orchestrator.shutdown();
+});
+
+test("#354 no ping on a socket that is not OPEN, and a throwing ping never breaks the heartbeat", async () => {
+  const clock = new FakeClock();
+  const store = new InMemoryReplicaStateStore();
+  const orchestrator = withMachineWsPingEnv(undefined, () => new HeartbeatDeterministicAgentOrchestrator(store, clock));
+
+  const closing = makePingWs(2);
+  const closingConn = seedMachineConnection(orchestrator, "machine-closing", closing);
+  startHeartbeat(orchestrator, "machine-closing", closingConn);
+
+  const throwing = makePingWs(1, true);
+  const throwingConn = seedMachineConnection(orchestrator, "machine-throwing", throwing);
+  store.machineReplicas.add("machine-throwing");
+  startHeartbeat(orchestrator, "machine-throwing", throwingConn);
+
+  clock.advance(30_000);
+  assert.equal(closing.pings, 0, "a CLOSING socket is never pinged");
+  assert.equal(throwing.sent.length, 1, "the app heartbeat still sends its 30s ping after protocol pings threw");
+  assert.equal(throwing.terminated, 0);
+
+  orchestrator.shutdown();
+});
+
 test("pong before the timeout threshold resets the server-side heartbeat deadline", async () => {
   const clock = new FakeClock();
   const store = new InMemoryReplicaStateStore();
@@ -12608,8 +14067,15 @@ test("deliverMessage retains a second replica wake message when the wake lock is
   assert.deepEqual(receiptRequired, { status: "dropped", reason: "cross_replica_receipt_unavailable" });
   assert.equal(replicaA.startMessages.length + replicaB.startMessages.length, 1);
   assert.deepEqual(replicaA.startMessages[0]?.wakeMessage, firstMessage);
-  assert.deepEqual((replicaA as any).agentInboxes.get("agent-1")?.inbox ?? [], []);
-  assert.deepEqual((replicaB as any).agentInboxes.get("agent-1")?.inbox ?? [], [secondMessage]);
+  assert.deepEqual(localInboxesForTest(replicaA).snapshot("agent-1")?.messages ?? [], []);
+  assert.deepEqual(localInboxesForTest(replicaB).snapshot("agent-1")?.messages ?? [], [secondMessage]);
+  // Retained AND sent: the Computer buffers it for the starting agent (or hands
+  // it back and the ack retry brings it). Parked only, it waited for the next
+  // receive or reconnect (#wg-ax:#41 6c).
+  for (let i = 0; i < 20 && replicaB.deliverMessages.length === 0; i++) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(replicaB.deliverMessages.map((msg) => msg.seq), [2]);
+  assert.deepEqual(replicaB.deliverMessages[0]?.message, secondMessage);
+  assert.equal(replicaA.deliverMessages.length, 0);
 
   replicaA.shutdown();
   replicaB.shutdown();
@@ -12911,8 +14377,9 @@ test("startup confirmation does not overwrite a real post-start working activity
 
 // --- Local stale-activity sweep semantics ---
 
-test("stale working activity remains unchanged when the 90-second sweep has no replacement observation", () => {
+test("stale activity without a local Computer is evicted without inventing a replacement observation", async () => {
   const orchestrator = new DeterministicAgentOrchestrator(new InMemoryReplicaStateStore());
+  const broadcasts = captureSweepBroadcasts(orchestrator);
   const updatedAt = Date.now() - 91_000;
   (orchestrator as any).agentActivity.set("agent-1", {
     activity: "working",
@@ -12921,22 +14388,21 @@ test("stale working activity remains unchanged when the 90-second sweep has no r
     updatedAt,
   });
 
-  (orchestrator as any).sweepStaleActivities();
+  await (orchestrator as any).sweepStaleActivities();
 
-  assert.deepEqual((orchestrator as any).agentActivity.get("agent-1"), {
-    activity: "working",
-    detail: "stuck",
-    detailKind: "other",
-    updatedAt,
-  });
+  assert.equal((orchestrator as any).agentActivity.has("agent-1"), false);
+  assert.deepEqual(broadcasts, [], "cache eviction is not an online/offline observation");
   orchestrator.shutdown();
 });
 
-test("stale sweep reads observedAtMs instead of the activity write clock", () => {
-  const { sink, tracer } = makeDeterministicTracer();
+test("local stale sweep reads observedAtMs instead of the activity write clock", async () => {
   const clock = new FakeClock();
   clock.advance(120_000);
-  const orchestrator = new DeterministicAgentOrchestrator(new InMemoryReplicaStateStore(), clock, tracer);
+  const orchestrator = new DeterministicAgentOrchestrator(new InMemoryReplicaStateStore(), clock);
+  seedActiveAgent(orchestrator);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+  const probes: string[] = [];
+  (orchestrator as any).issueActivityProbe = async (agentId: string) => { probes.push(agentId); };
   (orchestrator as any).agentActivity.set("agent-1", {
     activity: "working",
     detail: "stuck with fresh mirror write",
@@ -12945,13 +14411,9 @@ test("stale sweep reads observedAtMs instead of the activity write clock", () =>
     updatedAt: clock.now(),
   });
 
-  (orchestrator as any).sweepStaleActivities();
+  await (orchestrator as any).sweepStaleActivities();
 
-  assert.equal(
-    logEventAttrs(sink, "server.agent.synthetic_repair.apply").length,
-    1,
-    "stale observedAtMs must trigger the diagnostic even when the write clock is fresh",
-  );
+  assert.deepEqual(probes, ["agent-1"], "a recent write cannot freshen an old runtime observation");
   assert.deepEqual((orchestrator as any).agentActivity.get("agent-1"), {
     activity: "working",
     detail: "stuck with fresh mirror write",
@@ -12962,14 +14424,16 @@ test("stale sweep reads observedAtMs instead of the activity write clock", () =>
   orchestrator.shutdown();
 });
 
-test("stale sweep preserves busy activity when the machine is live on another replica (#448)", async () => {
+test("stale sweep evicts a non-owner shadow while keeping the remote owner's busy state (#250)", async () => {
   const store = new InMemoryReplicaStateStore();
   store.machineReplicas.add("machine-1");
   const clock = new FakeClock();
   clock.advance(120_000);
   const orchestrator = new DeterministicAgentOrchestrator(store, clock);
   seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  await store.setAgentActivity("agent-1", "working", "Current tool call", "running_command", clock.now());
   const broadcasts = captureSweepBroadcasts(orchestrator);
+  (orchestrator as any).busyPreservedPhase.set("agent-1", "old-phase");
   (orchestrator as any).agentActivity.set("agent-1", {
     activity: "working",
     detail: "Long tool call",
@@ -12977,20 +14441,19 @@ test("stale sweep preserves busy activity when the machine is live on another re
     updatedAt: clock.now() - 91_000,
   });
 
-  (orchestrator as any).sweepStaleActivities();
-  await flushMicrotasks(5);
+  await (orchestrator as any).sweepStaleActivities();
 
   assert.deepEqual(broadcasts, [], "remote-owner preservation must not mint a synthetic user activity fact");
-  assert.deepEqual((orchestrator as any).agentActivity.get("agent-1"), {
-    activity: "working",
-    detail: "Long tool call",
-    detailKind: "running_command",
-    updatedAt: clock.now() - 91_000,
-  });
+  assert.equal((orchestrator as any).agentActivity.has("agent-1"), false);
+  assert.equal((orchestrator as any).busyPreservedPhase.has("agent-1"), false);
+  assert.equal((await store.getAgentActivity("agent-1"))?.detail, "Current tool call", "no shared-state deletion or write");
+  assert.deepEqual(await orchestrator.getActivity("agent-1"), { activity: "working", activityDetail: "Current tool call" });
+  await store.setAgentActivity("agent-1", "online", "", "other", clock.now());
+  assert.deepEqual(await orchestrator.getActivity("agent-1"), { activity: "online", activityDetail: "" });
   orchestrator.shutdown();
 });
 
-test("stale sweep preserves busy activity for a stale self-owned mapping when no observation can replace it (#448, task #499)", async () => {
+test("stale sweep evicts a disconnected shadow even if the cached Redis owner is this replica (#250)", async () => {
   const store = new InMemoryReplicaStateStore();
   store.machineReplicas.add("machine-1");
   store.machineReplicaOwners.set("machine-1", REPLICA_ID);
@@ -13005,16 +14468,134 @@ test("stale sweep preserves busy activity for a stale self-owned mapping when no
     updatedAt: clock.now() - 91_000,
   });
 
-  (orchestrator as any).sweepStaleActivities();
-  await flushMicrotasks(5);
+  await (orchestrator as any).sweepStaleActivities();
 
-  assert.deepEqual((orchestrator as any).agentActivity.get("agent-1"), {
-    activity: "working",
-    detail: "stale self-owned",
-    detailKind: "running_command",
-    updatedAt: clock.now() - 91_000,
-  });
+  assert.equal((orchestrator as any).agentActivity.has("agent-1"), false);
   orchestrator.shutdown();
+});
+
+test("activity cache expiry also removes non-owner idle and error rows but keeps a fresh shadow", async () => {
+  const clock = new FakeClock();
+  clock.advance(120_000);
+  const orchestrator = new DeterministicAgentOrchestrator(new InMemoryReplicaStateStore(), clock);
+  const cache = (orchestrator as any).agentActivity;
+  for (const activity of ["online", "error", "offline"]) {
+    cache.set(activity, { activity, detail: "", detailKind: "other", updatedAt: clock.now() - 91_000 });
+  }
+  const fresh = { activity: "online", detail: "", detailKind: "other", updatedAt: clock.now() - 30_000 };
+  cache.set("fresh", fresh);
+  await (orchestrator as any).sweepStaleActivities();
+  assert.deepEqual([...cache.entries()], [["fresh", fresh]]);
+  orchestrator.shutdown();
+});
+
+test("stale sweep preserves a local long-running turn even when its probe has no replacement fact", async () => {
+  const clock = new FakeClock();
+  clock.advance(120_000);
+  const orchestrator = new DeterministicAgentOrchestrator(new InMemoryReplicaStateStore(), clock);
+  seedActiveAgent(orchestrator);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+  const internal = orchestrator as any;
+  const snapshot = { activity: "working", detail: "Long tool call", detailKind: "running_command", updatedAt: 1 };
+  internal.agentActivity.set("agent-1", snapshot);
+  const probes: string[] = [];
+  internal.issueActivityProbe = async (agentId: string) => {
+    probes.push(agentId);
+    internal.refreshStaleTransientActivity(agentId, clock.now());
+  };
+  const broadcasts = captureSweepBroadcasts(orchestrator);
+  try {
+    await internal.sweepStaleActivities();
+    assert.deepEqual(probes, ["agent-1"]);
+    assert.equal(internal.agentActivity.get("agent-1"), snapshot);
+    assert.deepEqual(broadcasts, [], "probe silence cannot establish that the turn ended");
+  } finally {
+    await orchestrator.shutdown();
+  }
+});
+
+test("stale cache expiry preserves server-authored blocks on a non-owner", async () => {
+  const clock = new FakeClock();
+  clock.advance(120_000);
+  const orchestrator = new DeterministicAgentOrchestrator(new InMemoryReplicaStateStore(), clock);
+  const cache = (orchestrator as any).agentActivity;
+  const blocks = ["wake_crash_loop_blocked", "terminal_failure_paused"].map((detailKind) => [
+    detailKind, { activity: "error", detail: "Blocked", detailKind, updatedAt: 1 },
+  ] as const);
+  for (const [id, entry] of blocks) cache.set(id, entry);
+  try {
+    await (orchestrator as any).sweepStaleActivities();
+    assert.deepEqual([...cache.entries()], blocks);
+  } finally {
+    await orchestrator.shutdown();
+  }
+});
+
+test("cache expiry resolves missing placement in a batch and does not discard a concurrent activity frame", async () => {
+  const clock = new FakeClock();
+  clock.advance(120_000);
+  const orchestrator = new DeterministicAgentOrchestrator(new InMemoryReplicaStateStore(), clock);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+  const internal = orchestrator as any;
+  const old = { activity: "online", detail: "", detailKind: "other", updatedAt: 1 };
+  const fresh = { ...old, updatedAt: clock.now() };
+  for (const id of ["local", "remote", "gone", "updated"]) internal.agentActivity.set(id, old);
+  const lookups: string[][] = [];
+  internal.loadAgentPlacements = async (ids: string[]) => {
+    lookups.push(ids);
+    // A status frame arrives while placement is being read.
+    internal.agentActivity.set("updated", fresh);
+    return [
+      { id: "local", machineId: "machine-1", deletedAt: null },
+      { id: "remote", machineId: "machine-2", deletedAt: null },
+    ];
+  };
+  try {
+    await internal.sweepStaleActivities();
+    assert.deepEqual(lookups, [["local", "remote", "gone", "updated"]]);
+    assert.deepEqual([...internal.agentActivity.entries()], [["local", old], ["updated", fresh]]);
+  } finally {
+    await orchestrator.shutdown();
+  }
+});
+
+test("cache expiry keeps unresolved placements when the lookup fails", async () => {
+  const clock = new FakeClock();
+  clock.advance(120_000);
+  const orchestrator = new DeterministicAgentOrchestrator(new InMemoryReplicaStateStore(), clock);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+  const internal = orchestrator as any;
+  const old = { activity: "online", detail: "", detailKind: "other", updatedAt: 1 };
+  internal.agentActivity.set("uncertain", old);
+  internal.loadAgentPlacements = async () => { throw new Error("placement unavailable"); };
+  try {
+    await internal.sweepStaleActivities();
+    assert.equal(internal.agentActivity.get("uncertain"), old);
+  } finally {
+    await orchestrator.shutdown();
+  }
+});
+
+test("forgetting a deleted agent releases its activity snapshot and pending debounce/probe timers", () => {
+  const orchestrator = new DeterministicAgentOrchestrator(new InMemoryReplicaStateStore());
+  const internal = orchestrator as any;
+  internal.agentActivity.set("deleted", { activity: "working", detail: "old", detailKind: "other", updatedAt: 1 });
+  internal.busyPreservedPhase.set("deleted", "old-phase");
+  const debounce = setTimeout(() => assert.fail("deleted agent's debounce survived"), 60_000);
+  const fallbackTimer = setTimeout(() => assert.fail("deleted agent's probe survived"), 60_000);
+  internal.activityDebounceTimers.set("deleted", debounce);
+  internal.pendingActivityProbes.set("old-probe", { agentId: "deleted", startedAt: 1, fallbackTimer });
+  try {
+    orchestrator.forgetAgentActivity("deleted");
+    assert.equal(internal.agentActivity.has("deleted"), false);
+    assert.equal(internal.busyPreservedPhase.has("deleted"), false);
+    assert.equal(internal.activityDebounceTimers.has("deleted"), false);
+    assert.equal(internal.pendingActivityProbes.has("old-probe"), false);
+  } finally {
+    clearTimeout(debounce);
+    clearTimeout(fallbackTimer);
+    void orchestrator.shutdown();
+  }
 });
 
 test("applyStaleActivitySweepAction keeps stale activity truth without scheduling a broadcast", () => {
@@ -13514,36 +15095,21 @@ test("a newer blocked receive supersedes the previous waiter without getting can
   orchestrator.shutdown();
 });
 
-test("buggy concurrent receive semantics let an older abort clear the newer waiter and strand the message", async () => {
-  const orchestrator = new BuggyConcurrentReceiveOrchestrator();
-  const agentId = "agent-1";
-  const firstAbort = new AbortController();
-  const secondAbort = new AbortController();
-  const message: AgentMessage = {
-    channel_id: "channel-1",
-    channel_name: "general",
-    channel_type: "channel",
-    sender_id: "user-1",
-    sender_name: "tygg",
-    sender_type: "human",
-    content: "hello",
-    timestamp: new Date(0).toISOString(),
-  };
-
-  const first = orchestrator.receiveMessages(agentId, true, 10_000, firstAbort.signal);
-  orchestrator.receiveMessages(agentId, true, 10_000, secondAbort.signal);
-
-  firstAbort.abort();
-  assert.deepEqual(await first, []);
-
-  orchestrator.deliverToLocalInbox(agentId, message);
-
-  const inboxes = (orchestrator as any).agentInboxes as Map<string, { inbox: AgentMessage[]; pendingReceive: unknown }>;
-  const inbox = inboxes.get(agentId);
-  assert.ok(inbox);
-  assert.equal(inbox.pendingReceive, null);
-  assert.deepEqual(inbox.inbox, [message]);
-  orchestrator.shutdown();
+test("shutdown resolves blocked local receives without a machine and releases their abort listeners", async () => {
+  const orchestrator = new DeterministicAgentOrchestrator();
+  const abort = new AbortController();
+  const pending = orchestrator.receiveMessages("agent-1", true, 10_000, abort.signal);
+  try {
+    await waitForCondition(() => localInboxesForTest(orchestrator).snapshot("agent-1")?.receiving === true);
+    assert.equal(localInboxesForTest(orchestrator).snapshot("agent-1")?.receiving, true);
+    await orchestrator.shutdown();
+    assert.deepEqual(await pending, []);
+    assert.equal(localInboxesForTest(orchestrator).has("agent-1"), false);
+    assert.equal(getEventListeners(abort.signal, "abort").length, 0);
+  } finally {
+    abort.abort();
+    await orchestrator.shutdown();
+  }
 });
 
 test("receiveMessages with a pre-aborted signal returns empty without leaving a waiter installed", async () => {
@@ -13557,10 +15123,10 @@ test("receiveMessages with a pre-aborted signal returns empty without leaving a 
     [],
   );
 
-  const inboxes = (orchestrator as any).agentInboxes as Map<string, { inbox: AgentMessage[]; pendingReceive: unknown }>;
-  const inbox = inboxes.get(agentId);
+  const inboxes = localInboxesForTest(orchestrator);
+  const inbox = inboxes.snapshot(agentId);
   assert.ok(inbox);
-  assert.equal(inbox.pendingReceive, null);
+  assert.equal(inbox.receiving, false);
   orchestrator.shutdown();
 });
 
@@ -13615,11 +15181,11 @@ test("deliverToLocalInbox deduplicates both sequenced and seq-less messages", ()
     message_id: "m-no-seq",
   });
 
-  const inbox = (orchestrator as any).agentInboxes.get(agentId);
+  const inbox = localInboxesForTest(orchestrator).snapshot(agentId);
   assert.ok(inbox);
-  assert.equal(inbox.inbox.length, 2);
+  assert.equal(inbox.messages.length, 2);
   assert.deepEqual(
-    inbox.inbox.map((msg: AgentMessage) => ({ seq: msg.seq ?? null, message_id: msg.message_id ?? null })),
+    inbox.messages.map((msg: AgentMessage) => ({ seq: msg.seq ?? null, message_id: msg.message_id ?? null })),
     [
       { seq: 1, message_id: "m1" },
       { seq: null, message_id: "m-no-seq" },
@@ -13690,12 +15256,12 @@ test("deliverToLocalInbox trims to the newest 1000 messages", () => {
     });
   }
 
-  const inbox = (orchestrator as any).agentInboxes.get(agentId);
+  const inbox = localInboxesForTest(orchestrator).snapshot(agentId);
   assert.ok(inbox);
-  assert.equal(inbox.pendingReceive, null);
-  assert.equal(inbox.inbox.length, 1000);
-  assert.equal(inbox.inbox[0]?.seq, 2);
-  assert.equal(inbox.inbox.at(-1)?.seq, 1001);
+  assert.equal(inbox.receiving, false);
+  assert.equal(inbox.messages.length, 1000);
+  assert.equal(inbox.messages[0]?.seq, 2);
+  assert.equal(inbox.messages.at(-1)?.seq, 1001);
   orchestrator.shutdown();
 });
 
@@ -13723,11 +15289,11 @@ test("deliverToLocalInbox resolves a pending waiter with the current snapshot an
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0]?.seq, 1);
 
-  const inbox = (orchestrator as any).agentInboxes.get(agentId);
+  const inbox = localInboxesForTest(orchestrator).snapshot(agentId);
   assert.ok(inbox);
-  assert.equal(inbox.pendingReceive, null);
-  assert.equal(inbox.inbox.length, 1);
-  assert.equal(inbox.inbox[0]?.seq, 1);
+  assert.equal(inbox.receiving, false);
+  assert.equal(inbox.messages.length, 1);
+  assert.equal(inbox.messages[0]?.seq, 1);
   orchestrator.shutdown();
 });
 
@@ -13847,6 +15413,94 @@ test("SLO v1 SLI 4: one tracked delivery, latency measured from the first attemp
   assert.equal(after.acked - before.acked, 1, "the ack settles the record as acked");
   assert.equal(after.within5s - before.within5s, 1, "3 s from first attempt lands in le=5");
   assert.equal(after.within2s - before.within2s, 0, "and not in le=2");
+  orchestrator.shutdown();
+});
+
+async function histogramBucket(
+  histogram: { get(): Promise<{ values: ReadonlyArray<{ labels: Partial<Record<string, string | number>>; value: number; metricName?: string }> }> },
+  match: Record<string, string>,
+  le: number | "+Inf",
+): Promise<number> {
+  const { values } = await histogram.get();
+  return values
+    .filter((v) => v.metricName?.endsWith("_bucket") && v.labels.le === le
+      && Object.entries(match).every(([key, value]) => v.labels[key] === value))
+    .reduce((sum, v) => sum + v.value, 0);
+}
+
+test("push latency: an online delivery records the queue segment and agent push lag at the first send, e2e at the ack", async () => {
+  const clock = new FakeClock();
+  clock.advance(1_000);
+  const orchestrator = new DeterministicAgentOrchestrator(undefined, clock);
+  seedActiveAgent(orchestrator);
+  const ws = makeFakeWs(1);
+  seedMachineConnection(orchestrator, "machine-1", ws);
+  const online = { online_at_first_attempt: "true", delivery_kind: "plain" };
+  const agentLag = { receiver: "agent" };
+  const before = {
+    queueFast: await histogramBucket(agentDeliveryQueueSeconds, online, 0.05),
+    lagWithin1s: await histogramBucket(messagePushLagSeconds, agentLag, 1),
+    lagWithin05s: await histogramBucket(messagePushLagSeconds, agentLag, 0.5),
+    e2eWithin5s: await histogramBucket(agentDeliveryE2eSeconds, online, 5),
+    e2eWithin2s: await histogramBucket(agentDeliveryE2eSeconds, online, 2),
+  };
+
+  // makeAgentMessage's createdAt (timestamp) is the epoch; the clock is at 1 s.
+  await orchestrator.deliverMessage("agent-1", makeAgentMessage("push latency sample", 45));
+  const delivered = JSON.parse(ws.sent[0] ?? "{}") as Extract<ServerToMachineMessage, { type: "agent:deliver" }>;
+  assert.equal(delivered.type, "agent:deliver");
+  assert.equal(await histogramBucket(agentDeliveryQueueSeconds, online, 0.05) - before.queueFast, 1, "sent at once: queue segment ~0");
+  assert.equal(await histogramBucket(messagePushLagSeconds, agentLag, 1) - before.lagWithin1s, 1, "1 s from createdAt to the first send");
+  assert.equal(await histogramBucket(messagePushLagSeconds, agentLag, 0.5) - before.lagWithin05s, 0);
+
+  clock.advance(3_000);
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:deliver:ack",
+    agentId: "agent-1",
+    seq: delivered.seq,
+  });
+  assert.equal(await histogramBucket(agentDeliveryE2eSeconds, online, 5) - before.e2eWithin5s, 1, "4 s from createdAt to the ack lands in le=5");
+  assert.equal(await histogramBucket(agentDeliveryE2eSeconds, online, 2) - before.e2eWithin2s, 0, "and not in le=2");
+  orchestrator.shutdown();
+});
+
+test("push latency: a start dispatch records first agent:start send to daemon ack once, by outcome", async () => {
+  const clock = new FakeClock();
+  clock.advance(1_000);
+  const orchestrator = new StartRoutingMismatchDeterministicOrchestrator(
+    new InMemoryReplicaStateStore(),
+    clock,
+  );
+  const ws = makeFakeWs(1);
+  seedMachineConnection(orchestrator, "machine-1", ws);
+  const acked = { outcome: "acked" };
+  const before = {
+    within5s: await histogramBucket(agentWakeStartSeconds, acked, 5),
+    within2s: await histogramBucket(agentWakeStartSeconds, acked, 2),
+    total: await histogramBucket(agentWakeStartSeconds, acked, "+Inf"),
+  };
+
+  await orchestrator.startAgent("agent-1");
+  await flushMicrotasks();
+  const start = JSON.parse(ws.sent[0] ?? "{}") as Extract<ServerToMachineMessage, { type: "agent:start" }> & { startDispatchId?: string };
+  assert.equal(start.type, "agent:start");
+  assert.ok(start.startDispatchId);
+
+  clock.advance(3_000);
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:start:ack",
+    agentId: "agent-1",
+    launchId: start.launchId,
+    startDispatchId: start.startDispatchId,
+    queueState: "queued",
+    queueDepth: 1,
+    queueAgeMs: 0,
+  } as MachineToServerMessage);
+  await flushMicrotasks();
+
+  assert.equal(await histogramBucket(agentWakeStartSeconds, acked, 5) - before.within5s, 1, "3 s from send to ack lands in le=5");
+  assert.equal(await histogramBucket(agentWakeStartSeconds, acked, 2) - before.within2s, 0, "and not in le=2");
+  assert.equal(await histogramBucket(agentWakeStartSeconds, acked, "+Inf") - before.total, 1, "observed once per dispatch");
   orchestrator.shutdown();
 });
 
@@ -14441,6 +16095,76 @@ test("delivery ack clears inbox but does not author turn-active when runtime liv
     .flatMap((span) => spanEvents(sink, span))
     .find((event) => event.name === "turn_active.skipped");
   assert.equal(skipped?.attrs?.reason, "runtime_liveness_failed_or_unknown");
+  orchestrator.shutdown();
+});
+
+// #proj-runtime:#66: an agent at its weekly limit showed "working: Message
+// received" for days. Its daemon acks each delivery it holds for the limit;
+// the ack wrote "Message received" over the provider-limit error, and the
+// daemon's later frame lost to it (earlier send time, `stale_observed`).
+// While the agent shows an error only model output clears, the ack writes nothing.
+for (const errorClass of ["RateLimitError", "BillingError"] as const) {
+  test(`delivery ack clears inbox but does not write Message received over a ${errorClass} the agent shows`, async () => {
+    const { sink, tracer } = makeDeterministicTracer();
+    const orchestrator = new DeterministicAgentOrchestrator(new InMemoryReplicaStateStore(), undefined, tracer);
+    seedActiveAgent(orchestrator);
+    (orchestrator as any).updateCache("agent-1", {
+      lastRuntimeError: { message: "You've hit your weekly limit", at: new Date(0).toISOString(), launchId: null, actionRequired: false, errorClass },
+    });
+    seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1));
+    orchestrator.deliverToLocalInbox("agent-1", makeAgentMessage("held by the weekly limit", 42));
+    const shown = {
+      activity: "error",
+      detail: "You've hit your weekly limit (limit resets at 2026-11-18T09:00:00.000Z)",
+      detailKind: "runtime_error",
+      observedAtMs: Date.now(),
+      updatedAt: Date.now(),
+    };
+    (orchestrator as any).agentActivity.set("agent-1", { ...shown });
+
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "agent:deliver:ack",
+      agentId: "agent-1",
+      seq: 42,
+    } as MachineToServerMessage);
+
+    assert.deepEqual(await orchestrator.receiveMessages("agent-1", false, 0), [], "the ack still clears the inbox");
+    const snapshot = (orchestrator as any).agentActivity.get("agent-1");
+    assert.equal(snapshot?.activity, "error");
+    assert.equal(snapshot?.detail, shown.detail);
+    assert.equal(snapshot?.detailKind, "runtime_error");
+    const events = sink.getAllSpans().flatMap((span) => spanEvents(sink, span));
+    assert.equal(events.find((event) => event.name === "turn_active.skipped")?.attrs?.reason, "provider_limit_error_holds");
+    assert.equal(events.some((event) => event.name === "turn_active.observed"), false);
+    orchestrator.shutdown();
+  });
+}
+
+test("delivery ack still writes Message received over an error that is not a provider limit (control)", async () => {
+  const { sink, tracer } = makeDeterministicTracer();
+  const orchestrator = new DeterministicAgentOrchestrator(new InMemoryReplicaStateStore(), undefined, tracer);
+  seedActiveAgent(orchestrator);
+  (orchestrator as any).updateCache("agent-1", {
+    lastRuntimeError: { message: "Runtime crashed", at: new Date(0).toISOString(), launchId: null, actionRequired: false },
+  });
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1));
+  orchestrator.deliverToLocalInbox("agent-1", makeAgentMessage("starts a turn", 42));
+  (orchestrator as any).agentActivity.set("agent-1", {
+    activity: "error",
+    detail: "Runtime crashed",
+    detailKind: "runtime_error",
+    observedAtMs: Date.now(),
+    updatedAt: Date.now(),
+  });
+
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:deliver:ack",
+    agentId: "agent-1",
+    seq: 42,
+  } as MachineToServerMessage);
+
+  const events = sink.getAllSpans().flatMap((span) => spanEvents(sink, span));
+  assert.equal(events.some((event) => event.name === "turn_active.skipped"), false, "the gate admits the turn-active write");
   orchestrator.shutdown();
 });
 
@@ -15078,6 +16802,8 @@ test("task #1295: a reconnect re-sends immediately even while the old connection
   const freshWs = makeFakeWs(1);
   await f.orchestrator.registerMachine("machine-1", "server-1", freshWs as never);
   await flushMicrotasks(10);
+  assert.equal(freshWs.sent.length, 0, "#150: nothing before the ready is accepted");
+  await acceptMachineReady(f.orchestrator, "machine-1");
   const replays = freshWs.sent
     .map((raw) => JSON.parse(raw) as Extract<ServerToMachineMessage, { type: "agent:deliver" }>)
     .filter((m) => m.type === "agent:deliver" && m.deliveryId === f.first.deliveryId);
@@ -15093,6 +16819,8 @@ test("task #1295: a reconnect after more than 120 s offline re-sends the backlog
   const freshWs = makeFakeWs(1);
   await f.orchestrator.registerMachine("machine-1", "server-1", freshWs as never);
   await flushMicrotasks(10);
+  assert.equal(freshWs.sent.length, 0, "#150: nothing before the ready is accepted");
+  await acceptMachineReady(f.orchestrator, "machine-1");
   const replays = freshWs.sent
     .map((raw) => JSON.parse(raw) as Extract<ServerToMachineMessage, { type: "agent:deliver" }>)
     .filter((m) => m.type === "agent:deliver" && m.deliveryId === f.first.deliveryId);
@@ -15187,13 +16915,16 @@ test("machine reconnect replays an unacknowledged queued start without a second 
   const freshWs = makeFakeWs(1);
   await orchestrator.registerMachine("machine-1", "server-1", freshWs as never);
   await flushMicrotasks(10);
+  // #150: a below-floor Computer acked starts sent before its ready was refused.
+  assert.equal(freshWs.sent.length, 0, "registration alone replays nothing");
+  await acceptMachineReady(orchestrator, "machine-1");
 
-  assert.equal(freshWs.sent.length, 1, "registration must replay before waiting for daemon ready");
+  assert.equal(freshWs.sent.length, 1, "an accepted ready replays the queued start");
   const replay = JSON.parse(freshWs.sent[0] ?? "{}") as typeof first;
   assert.equal(replay.type, "agent:start");
   assert.equal(replay.startDispatchId, first.startDispatchId);
   assert.equal(replay.launchId, first.launchId);
-  assert.equal(parked.attempts, 2, "register replay must count exactly one real send");
+  assert.equal(parked.attempts, 2, "the replay must count exactly one real send");
   assert.equal((orchestrator as any).startDispatchTraceAttrs(parked).queue_age_ms, 15_000);
 
   await orchestrator.handleMachineMessage("machine-1", {
@@ -15393,7 +17124,8 @@ test("ack timeout retries pending delivery when the machine socket appears after
   const message = makeAgentMessage("retry when stale registry resolves before ready", 48);
 
   await orchestrator.deliverMessage("agent-1", message);
-  await flushMicrotasks(10);
+  // #150: the version-hold check of a machine not connected here also reads its refusal row.
+  await flushMicrotasks(20);
 
   const freshWs = makeFakeWs(1);
   seedMachineConnection(orchestrator, "machine-1", freshWs);
@@ -15427,7 +17159,8 @@ test("ack timeout parks pending delivery while machine is offline and ready reco
   const message = makeAgentMessage("park offline delivery until ready reconcile", 49);
 
   await orchestrator.deliverMessage("agent-1", message);
-  await flushMicrotasks(10);
+  // #150: the version-hold check of a machine not connected here also reads its refusal row.
+  await flushMicrotasks(20);
 
   const pendingAcks = (orchestrator as any).pendingAgentDeliveryAcks as Map<string, { attempts: number; parked: boolean; timer: unknown | null }>;
   assert.equal(pendingAcks.size, 1);
@@ -15435,7 +17168,8 @@ test("ack timeout parks pending delivery while machine is offline and ready reco
   assert.equal(pendingBeforeTimeout?.attempts, 1);
 
   clock.advance(5_000);
-  await flushMicrotasks(10);
+  // The retry gate also reads the shared delivery hold for a machine not connected here.
+  await flushMicrotasks(20);
 
   const [parkedPending] = pendingAcks.values();
   assert.equal(pendingAcks.size, 1);
@@ -15487,11 +17221,13 @@ test("parked pending delivery still drops on stop before ready reconcile", async
   const message = makeAgentMessage("parked delivery must not cross stop boundary", 50);
 
   await orchestrator.deliverMessage("agent-1", message);
-  await flushMicrotasks(10);
+  // #150: the version-hold check of a machine not connected here also reads its refusal row.
+  await flushMicrotasks(20);
 
   const pendingAcks = (orchestrator as any).pendingAgentDeliveryAcks as Map<string, { attempts: number; parked: boolean }>;
   clock.advance(5_000);
-  await flushMicrotasks(10);
+  // The retry gate also reads the shared delivery hold for a machine not connected here.
+  await flushMicrotasks(20);
   assert.equal(pendingAcks.size, 1);
   assert.equal([...pendingAcks.values()][0]?.parked, true);
 
@@ -15934,25 +17670,6 @@ test("acknowledgeDeliveredMessagesForChannelUpToSeq drains target batch without 
   orchestrator.shutdown();
 });
 
-test("partitionTargetScopedMessagesUpToSeq keeps other channels and newer target messages", () => {
-  const targetOld = { channel_id: "target", seq: 1 } as AgentMessage;
-  const targetLatest = { channel_id: "target", seq: 2 } as AgentMessage;
-  const targetFuture = { channel_id: "target", seq: 3 } as AgentMessage;
-  const side = { channel_id: "side", seq: 2 } as AgentMessage;
-
-  assert.deepEqual(
-    partitionTargetScopedMessagesUpToSeq({
-      inbox: [targetOld, targetLatest, targetFuture, side],
-      channelId: "target",
-      maxSeq: 2,
-    }),
-    {
-      removed: [targetOld, targetLatest],
-      retained: [targetFuture, side],
-    },
-  );
-});
-
 // --- deliverMessage sendToMachine error path ---
 
 test("best-effort send primitive swallows injected send failures", async () => {
@@ -16243,12 +17960,12 @@ test("deliverMessage does not recreate a local inbox after the agent is manually
 
   await orchestrator.stopAgent("agent-1");
   assert.equal((orchestrator as any).agentStateCache.get("agent-1").status, "stopped");
-  assert.equal((orchestrator as any).agentInboxes.has("agent-1"), false);
+  assert.equal(localInboxesForTest(orchestrator).has("agent-1"), false);
 
   orchestrator.routeGate.resolve(false);
   await deliverPromise;
 
-  assert.equal((orchestrator as any).agentInboxes.has("agent-1"), false);
+  assert.equal(localInboxesForTest(orchestrator).has("agent-1"), false);
   orchestrator.shutdown();
 });
 
@@ -16263,12 +17980,12 @@ test("routed inbox delivery does not recreate a local inbox after the agent is m
 
   await orchestrator.stopAgent("agent-1");
   assert.equal((orchestrator as any).agentStateCache.get("agent-1").status, "stopped");
-  assert.equal((orchestrator as any).agentInboxes.has("agent-1"), false);
+  assert.equal(localInboxesForTest(orchestrator).has("agent-1"), false);
 
   orchestrator.routeGate.resolve(false);
   await deliverPromise;
 
-  assert.equal((orchestrator as any).agentInboxes.has("agent-1"), false);
+  assert.equal(localInboxesForTest(orchestrator).has("agent-1"), false);
   orchestrator.shutdown();
 });
 
@@ -16309,6 +18026,35 @@ class TargetVisibilityGateOrchestrator extends DeterministicAgentOrchestrator {
   }
 }
 
+test("a message held for an in-flight start is sent with the Focus tag decided at send time", async () => {
+  const store = new InMemoryReplicaStateStore();
+  const replicaA = new WakeLockDeterministicAgentOrchestrator(store);
+  class RestampingReplica extends WakeLockDeterministicAgentOrchestrator {
+    readonly stamped: number[] = [];
+    protected override async stampFocusForAgent(_agentId: string, _serverId: string | null | undefined, _machineId: string | null | undefined, messages: readonly AgentMessage[]): Promise<AgentMessage[]> {
+      this.stamped.push(...messages.map((m) => m.seq ?? 0));
+      return messages.map((m) => ({ ...m, focused: true as const }));
+    }
+  }
+  const replicaB = new RestampingReplica(store);
+  seedActiveAgent(replicaA);
+  seedActiveAgent(replicaB);
+  (replicaA as any).agentStateCache.get("agent-1").status = "inactive";
+  (replicaB as any).agentStateCache.get("agent-1").status = "inactive";
+  // Enqueued earlier untagged; its conversation is focused now (e.g. a machine-ready pending-inbox wake).
+  const stale = makeAgentMessage("held with a stale tag", 2);
+
+  await replicaA.deliverMessage("agent-1", makeAgentMessage("first wake message", 1));
+  await (replicaB as any).applyWakeAction({ agentId: "agent-1", machineId: "machine-1", previousStatus: "inactive", resetMode: null }, stale, "attempt-wake");
+
+  for (let i = 0; i < 20 && replicaB.deliverMessages.length === 0; i++) await new Promise((r) => setImmediate(r));
+  assert.ok(replicaB.stamped.includes(2), "the tag is decided again before the send");
+  assert.equal(replicaB.deliverMessages[0]?.message.focused, true);
+
+  replicaA.shutdown();
+  replicaB.shutdown();
+});
+
 test("deliverMessage drops the message when the agent lacks inbox:receive scope", async () => {
   const orchestrator = new ScopeRevokedDeliverMessageOrchestrator();
   seedActiveAgent(orchestrator);
@@ -16318,7 +18064,7 @@ test("deliverMessage drops the message when the agent lacks inbox:receive scope"
 
   assert.deepEqual(result, { status: "dropped", reason: "passive_scope_revoked" });
   assert.deepEqual(orchestrator.hasPassiveDeliveryScopeCalls, ["agent-1"]);
-  assert.equal((orchestrator as any).agentInboxes.has("agent-1"), false);
+  assert.equal(localInboxesForTest(orchestrator).has("agent-1"), false);
   orchestrator.shutdown();
 });
 
@@ -16359,7 +18105,7 @@ test("deliverMessage drops ordinary unreadable targets even with admin authority
 
   assert.deepEqual(result, { status: "dropped", reason: "target_access_changed" });
   assert.deepEqual(orchestrator.accessChecks, [{ agentId: "agent-1", channelId: "private-channel" }]);
-  assert.equal((orchestrator as any).agentInboxes.has("agent-1"), false);
+  assert.equal(localInboxesForTest(orchestrator).has("agent-1"), false);
   assert.equal(orchestrator.sentToMachine.length, 0);
   orchestrator.shutdown();
 });
@@ -16373,9 +18119,11 @@ test("intrinsic delivery bypasses target visibility guard", async () => {
   message.channel_type = "private";
 
   await orchestrator.deliverMessage("agent-1", message, { intrinsic: true });
+  // The send runs after the version-floor read for a machine not connected here.
+  await flushMicrotasks();
 
   assert.deepEqual(orchestrator.accessChecks, []);
-  assert.equal((orchestrator as any).agentInboxes.get("agent-1")?.inbox.length, 1);
+  assert.equal(localInboxesForTest(orchestrator).snapshot("agent-1")?.messages.length, 1);
   assert.equal(orchestrator.sentToMachine.length, 1);
   orchestrator.shutdown();
 });
@@ -16392,7 +18140,7 @@ test("routed inbox delivery drops unreadable targets before local fallback", asy
 
   assert.equal(handled, true);
   assert.deepEqual(orchestrator.accessChecks, [{ agentId: "agent-1", channelId: "private-channel" }]);
-  assert.equal((orchestrator as any).agentInboxes.has("agent-1"), false);
+  assert.equal(localInboxesForTest(orchestrator).has("agent-1"), false);
   orchestrator.shutdown();
 });
 
@@ -16411,9 +18159,9 @@ test("deliverMessage swallows fire-and-forget send errors and still delivers to 
   try {
     const result = await orchestrator.deliverMessage("agent-1", message);
     assert.deepEqual(result, { status: "queued", reason: "replayable_inbox" });
-    const inbox = (orchestrator as any).agentInboxes.get("agent-1");
+    const inbox = localInboxesForTest(orchestrator).snapshot("agent-1");
     assert.ok(inbox);
-    assert.deepEqual(inbox.inbox, [message]);
+    assert.deepEqual(inbox.messages, [message]);
   } finally {
     __resetFailpointsForTests();
     orchestrator.shutdown();
@@ -16737,12 +18485,10 @@ test("ingest dedup bounds retained daemon process generations per agent", async 
 test("ingest dedup re-baselines clientSeq after a server-controlled start generation", async () => {
   const orchestrator = new StartRoutingMismatchDeterministicOrchestrator();
   const ws = makeFakeWs();
-  seedMachineConnection(orchestrator, "machine-1", ws, "0.30.0");
+  seedMachineConnection(orchestrator, "machine-1", ws);
   seedActiveAgent(orchestrator);
 
-  // Previous runtime generation: launch identity may be absent or reused on
-  // legacy daemons, so the server-owned generation boundary is the only reliable
-  // re-baseline signal.
+  // Previous runtime generation, at a high clientSeq.
   await orchestrator.handleMachineMessage("machine-1", {
     type: "agent:activity",
     agentId: "agent-1",
@@ -16756,13 +18502,14 @@ test("ingest dedup re-baselines clientSeq after a server-controlled start genera
   await orchestrator.startAgent("agent-1");
   const startMessage = ws.sent.map((raw) => JSON.parse(raw)).find((msg) => msg.type === "agent:start");
   assert.ok(startMessage, "expected the server-controlled start to reach the daemon");
-  assert.equal(startMessage.launchId, undefined, "pre-launch-guard daemon should use the legacy/no-launch path");
+  assert.ok(startMessage.launchId, "every start carries a launchId");
 
   await orchestrator.handleMachineMessage("machine-1", {
     type: "agent:activity",
     agentId: "agent-1",
     activity: "thinking",
     detail: "post-start-reset-seq",
+    launchId: startMessage.launchId,
     clientSeq: 1,
   } as MachineToServerMessage);
   assert.equal((orchestrator as any).agentActivity.get("agent-1").activity, "thinking");
@@ -16773,6 +18520,7 @@ test("ingest dedup re-baselines clientSeq after a server-controlled start genera
     agentId: "agent-1",
     activity: "online",
     detail: "same-generation-duplicate",
+    launchId: startMessage.launchId,
     clientSeq: 1,
   } as MachineToServerMessage);
   assert.equal((orchestrator as any).agentActivity.get("agent-1").detail, "post-start-reset-seq",
@@ -16783,7 +18531,7 @@ test("ingest dedup re-baselines clientSeq after a server-controlled start genera
 
 test("ingest dedup re-baselines no-launch clientSeq after an internal restart boundary", async () => {
   const orchestrator = new StopApplyDeterministicOrchestrator();
-  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(), "0.30.0");
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
   seedActiveAgent(orchestrator);
 
   // Legacy/no-launch runtime generation climbs to a high watermark.
@@ -17346,8 +19094,10 @@ class QueuedUpgradePolicyOrchestrator extends DeterministicAgentOrchestrator {
     return [this.claim];
   }
 
-  protected override async loadComputerBroadcastMachine(): Promise<{ os: string | null }> {
-    return { os: "linux x64" };
+  installKind: DaemonInstallKind | null = null;
+
+  protected override async loadComputerBroadcastMachine(): Promise<{ os: string | null; installKind: DaemonInstallKind | null }> {
+    return { os: "linux x64", installKind: this.installKind };
   }
 
   override async getMachineComputerVersionFact(): Promise<ComputerSourceFact> {
@@ -17464,6 +19214,32 @@ test("queued upgrade re-dispatch terminally refuses a changed source with zero r
   orchestrator.shutdown();
 });
 
+test("queued upgrade re-dispatch passes the install kind and refuses a Desktop-managed Computer with zero relay", async () => {
+  const admitted = queuedUpgradePolicyDecision();
+  const orchestrator = new QueuedUpgradePolicyOrchestrator(
+    queuedUpgradeClaim(admitted),
+    { version: "1.0.4", observedAt: "2026-07-24T04:59:30.000Z", provenance: "owner_connection" },
+    queuedUpgradePolicyDecision({
+      eligibility: "no_broadcast",
+      reasonCode: "managed_by_desktop",
+      policyRevision: null,
+      targetVersion: null,
+      targetRole: null,
+      migrationClass: null,
+      handsRelease: undefined,
+    }),
+  );
+  orchestrator.installKind = "electron";
+  await orchestrator.runQueuedDispatch();
+  assert.deepEqual(orchestrator.evaluations.map((input) => input.installKind), ["electron"]);
+  assert.deepEqual(orchestrator.relays, []);
+  assert.deepEqual(orchestrator.markedSent, []);
+  assert.deepEqual(orchestrator.terminalizations.map((result) => result.reason), [
+    "computer_broadcast_revalidation_managed_by_desktop",
+  ]);
+  orchestrator.shutdown();
+});
+
 test("queued upgrade re-dispatch terminally refuses a withdrawn policy with zero relay", async () => {
   const admitted = queuedUpgradePolicyDecision();
   const orchestrator = new QueuedUpgradePolicyOrchestrator(
@@ -17516,15 +19292,14 @@ test("queued upgrade re-dispatch relays only when the full tuple remains eligibl
   orchestrator.shutdown();
 });
 
-// Dispatch revalidation through the REAL broadcast gate (flag store, not an
-// injected decision): one flag, remote_computer_upgrade_v2, gates every
-// Server-initiated upgrade send, including a queued operation's re-dispatch.
-class RealGateQueuedUpgradeOrchestrator extends QueuedUpgradePolicyOrchestrator {
+// Dispatch revalidation through the REAL broadcast policy (flag store for the
+// platform holds, not an injected decision).
+class RealPolicyQueuedUpgradeOrchestrator extends QueuedUpgradePolicyOrchestrator {
   protected override async evaluateComputerBroadcastPolicy(
     input: EvaluateComputerBroadcastPolicyInput,
   ): Promise<ComputerBroadcastPolicyDecision> {
     this.evaluations.push(input);
-    // Hands main answers with exactly the admitted release; only the gate varies.
+    // Hands main answers with exactly the admitted release.
     return evaluateBroadcastPolicy(input, {
       fetchFn: async () => Response.json({
         app: { slug: "raft-computer-cli", platform: "node" }, channel: "main",
@@ -17536,32 +19311,10 @@ class RealGateQueuedUpgradeOrchestrator extends QueuedUpgradePolicyOrchestrator 
   }
 }
 
-async function allowRemoteUpgradeV2ForServer(serverId: string) {
-  const db = getDb();
-  await db.insert(featureFlags).values({
-    key: REMOTE_COMPUTER_UPGRADE_V2_FEATURE_FLAG_KEY,
-    description: "test remote computer upgrade v2",
-    enabled: true,
-    killSwitch: false,
-    randomizationUnit: "server",
-    defaultEnabled: false,
-    salt: "queued-upgrade-v2-gate-test",
-  });
-  await db.insert(featureFlagRules).values({
-    id: randomUUID(),
-    flagKey: REMOTE_COMPUTER_UPGRADE_V2_FEATURE_FLAG_KEY,
-    stage: "server",
-    priority: 0,
-    decision: "allow",
-    values: [serverId],
-  });
-}
-
-test("queued upgrade re-dispatch relays when only remote_computer_upgrade_v2 is allowed for the server", async ({ db }) => {
-  void db; // opens the flag store the real gate reads
+test("queued upgrade re-dispatch relays through the real policy with no upgrade flag set", async ({ db }) => {
+  void db; // fresh flag store the real policy reads: no platform is held
   const claim = queuedUpgradeClaim(queuedUpgradePolicyDecision());
-  await allowRemoteUpgradeV2ForServer(claim.serverId);
-  const orchestrator = new RealGateQueuedUpgradeOrchestrator(
+  const orchestrator = new RealPolicyQueuedUpgradeOrchestrator(
     claim,
     { version: "1.0.4", observedAt: "2026-07-24T04:59:30.000Z", provenance: "owner_connection" },
     queuedUpgradePolicyDecision(),
@@ -17575,24 +19328,6 @@ test("queued upgrade re-dispatch relays when only remote_computer_upgrade_v2 is 
     operationId: claim.operationId,
   }]);
   assert.deepEqual(orchestrator.markedSent, [claim.operationId]);
-  orchestrator.shutdown();
-});
-
-test("queued upgrade re-dispatch refuses with broadcast_disabled when remote_computer_upgrade_v2 is off", async ({ db }) => {
-  void db; // fresh flag store with no flags: the default state is dark
-  const claim = queuedUpgradeClaim(queuedUpgradePolicyDecision());
-  const orchestrator = new RealGateQueuedUpgradeOrchestrator(
-    claim,
-    { version: "1.0.4", observedAt: "2026-07-24T04:59:30.000Z", provenance: "owner_connection" },
-    queuedUpgradePolicyDecision(),
-  );
-  await orchestrator.runQueuedDispatch();
-  assert.deepEqual(orchestrator.relays, []);
-  assert.deepEqual(orchestrator.markedSent, []);
-  assert.deepEqual(orchestrator.terminalizations, [{
-    operationId: claim.operationId,
-    reason: "computer_broadcast_revalidation_broadcast_disabled",
-  }]);
   orchestrator.shutdown();
 });
 
@@ -18877,7 +20612,7 @@ test("gamma-2 runtime_error shadow pair: observed error set, synthetic online re
   orchestrator.shutdown();
 });
 
-test("gamma-2.1 slock_action_status contrast pair: explicit transition = control authority, history append = plain synthetic (task #460, Kai v3 \u00a7B)", () => {
+test("gamma-2.1 slock_action_status contrast pair: explicit transition = control authority, history append = plain synthetic (task #460, Kai v3 \u00a7B)", async () => {
   // Leiysky's gamma-2 blocker: the control-command family must not be filed
   // under no_authority. Both action AND reason are asserted on both sides
   // (the bare-site assert was how the contradiction passed silently).
@@ -18893,16 +20628,20 @@ test("gamma-2.1 slock_action_status contrast pair: explicit transition = control
     updatedAt: clock.now() - 1_000,
   });
 
+  // The agent's Computer is on this replica: a history append elsewhere only
+  // stores its row and files no verdict.
+  (orchestrator as any).hasMachineLocally = (id: string) => id === "machine-1";
+
   // Explicit status transition (SMR-006 statusEntry family): authorized
   // control command, its own axis's authoritative writer.
-  (orchestrator as any).broadcastRaftAction("agent-1", {
+  await (orchestrator as any).broadcastRaftAction("agent-1", {
     title: "Send draft held",
     text: "target: #general",
     activity: "working",
     activityDetail: "Send draft held",
   });
   // History append (CLI action record): claims no new value.
-  (orchestrator as any).broadcastRaftAction("agent-1", {
+  await (orchestrator as any).broadcastRaftAction("agent-1", {
     title: "Message sent",
     text: "target: #general",
   });
@@ -19339,6 +21078,8 @@ test("getActivity preserves crash detail after stale stopped cache is refreshed 
     assert.deepEqual(await orchestrator.getActivity("agent-1"), {
       activity: "offline",
       activityDetail: "Crashed(SIGKILL)",
+      // #wg-rbac:#57: a runtime error detail keeps its kind, so readers project it per viewer.
+      activityDetailKind: "runtime_error",
     });
   } finally {
     orchestrator.shutdown();
@@ -19851,6 +21592,19 @@ test("agent:wake:request from the owning machine dispatches one agent:start and 
   }
 });
 
+test("#116 an app-inbox wake keeps its own start cause", async () => {
+  const sink = new MemoryTraceSink();
+  const orchestrator = new ServerWakeDeterministicOrchestrator(new InMemoryReplicaStateStore(), new BasicTracer({ sink }));
+  seedMachineConnection(orchestrator, "machine-1", {});
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  try {
+    await orchestrator.handleMachineMessage("machine-1", wakeRequest());
+    assert.equal(sink.getAllSpans().find((span) => span.name === "server.agent.start_dispatch")?.attrs?.start_cause, "app_inbox_wake");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
 test("agent:wake:request with a daemon traceparent keeps the wake and its start dispatch on the daemon trace", async () => {
   const sink = new MemoryTraceSink();
   const tracer = new BasicTracer({ sink });
@@ -19977,6 +21731,65 @@ test("agent:wake:request for a manually stopped agent is refused with manual_sto
       outcome: "refused",
       reason: "manual_stop",
     }]);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+// #116: a Linux single-file Computer asks for the start of an agent that failed
+// while the Cursor SDK was being installed, once the install settled.
+const runtimeInstalledWake = (overrides: Partial<Extract<MachineToServerMessage, { type: "agent:wake:request" }>> = {}) => wakeRequest({
+  wakeRequestId: "c".repeat(32),
+  reason: "runtime_installed",
+  appId: "computer.runtime_installed",
+  sourceRef: { kind: "runtime", id: "cursor", revision: "1.4.1" },
+  pendingAppItems: 0,
+  ...overrides,
+});
+
+test("#116 agent:wake:request runtime_installed dispatches an ordinary start; its runtime reference is not checked as an app", async () => {
+  const sink = new MemoryTraceSink();
+  const orchestrator = new ServerWakeDeterministicOrchestrator(new InMemoryReplicaStateStore(), new BasicTracer({ sink }));
+  seedMachineConnection(orchestrator, "machine-1", {});
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  try {
+    await orchestrator.handleMachineMessage("machine-1", runtimeInstalledWake());
+    assert.equal(orchestrator.startMessages.length, 1);
+    assert.deepEqual(orchestrator.outcomes.map((o) => o.outcome), ["dispatched"]);
+    const wakeSpan = sink.getAllSpans().find((span) => span.name === "server.agent.wake_request");
+    assert.equal(wakeSpan?.attrs?.wake_reason, "runtime_installed");
+    assert.equal(wakeSpan?.attrs?.app_ref_invalid, undefined, "a runtime, not an app: no app-ref verdict");
+    assert.equal(wakeSpan?.attrs?.app_id, undefined);
+    // Its own start cause in Raft's records, not an app-inbox wake.
+    const dispatch = sink.getAllSpans().find((span) => span.name === "server.agent.start_dispatch");
+    assert.equal(dispatch?.attrs?.start_cause, "runtime_installed_wake");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("#116 agent:wake:request runtime_installed for a manually stopped agent is refused with manual_stop, as an app-inbox wake is", async () => {
+  const orchestrator = new ServerWakeDeterministicOrchestrator();
+  seedMachineConnection(orchestrator, "machine-1", {});
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  (orchestrator as any).updateCache("agent-1", { status: "stopped", runtimeState: "not_running" });
+  try {
+    await orchestrator.handleMachineMessage("machine-1", runtimeInstalledWake());
+    assert.equal(orchestrator.startMessages.length, 0);
+    assert.deepEqual(orchestrator.outcomes.map((o) => [o.outcome, o.reason]), [["refused", "manual_stop"]]);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("#116 agent:wake:request runtime_installed from a machine that does not own the agent is refused (auth still runs)", async () => {
+  const orchestrator = new ServerWakeDeterministicOrchestrator();
+  seedMachineConnection(orchestrator, "machine-2", {});
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  try {
+    await orchestrator.handleMachineMessage("machine-2", runtimeInstalledWake());
+    assert.equal(orchestrator.startMessages.length, 0);
+    assert.deepEqual(orchestrator.outcomes.map((o) => [o.outcome, o.reason]), [["refused", "machine_mismatch"]]);
   } finally {
     orchestrator.shutdown();
   }
@@ -20164,6 +21977,125 @@ test("agent:delivery:rejected while another replica holds the wake lock keeps th
   }
 });
 
+async function settleRetries(): Promise<void> {
+  for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
+// #wg-ax:#43 — a delivery retracked behind a start in flight used to wait for
+// its 15 s ack timeout; the start's ack now re-sends it, since the daemon
+// buffers deliveries for a queued start.
+test("a start ack re-sends the deliveries retracked behind that start instead of leaving them to the ack timeout", async () => {
+  const orchestrator = new ServerWakeDeterministicOrchestrator();
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  (orchestrator as any).trackPendingAgentDeliveryAck("machine-1", pendingDeliver(11, "delivery-11"), { scheduleTimeout: false });
+  (orchestrator as any).trackPendingAgentDeliveryAck("machine-1", pendingDeliver(12, "delivery-12"), { scheduleTimeout: false });
+  try {
+    await orchestrator.handleMachineMessage("machine-1", deliveryRejected(11, "delivery-11"));
+    (orchestrator as any).releaseWakeLock("agent-1");
+    await orchestrator.handleMachineMessage("machine-1", deliveryRejected(12, "delivery-12"));
+    assert.equal(orchestrator.startMessages.length, 1);
+    assert.equal(orchestrator.deliverMessages.length, 0, "nothing re-sent before the start is acknowledged");
+
+    const start = orchestrator.startMessages[0]!;
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "agent:start:ack",
+      agentId: "agent-1",
+      launchId: start.launchId,
+      startDispatchId: start.startDispatchId,
+      queueState: "queued",
+    } as MachineToServerMessage);
+    await settleRetries();
+    assert.deepEqual(orchestrator.deliverMessages.map((m) => m.deliveryId), ["delivery-12"]);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a start ack for a start another replica dispatched re-sends the delivery retracked behind its wake lock", async () => {
+  const store = new InMemoryReplicaStateStore();
+  const holder = new WakeLockDeterministicAgentOrchestrator(store);
+  const orchestrator = new ServerWakeDeterministicOrchestrator(store);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  (orchestrator as any).trackPendingAgentDeliveryAck("machine-1", pendingDeliver(9, "delivery-9"), { scheduleTimeout: false });
+  try {
+    assert.deepEqual(await holder.startAgent("agent-1"), { outcome: "dispatched" });
+    await orchestrator.handleMachineMessage("machine-1", deliveryRejected(9, "delivery-9"));
+    assert.deepEqual(pendingDeliveryKeys(orchestrator), ["delivery:delivery-9"]);
+
+    const start = holder.startMessages[0]!;
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "agent:start:ack",
+      agentId: "agent-1",
+      launchId: start.launchId,
+      startDispatchId: start.startDispatchId,
+      queueState: "queued",
+    } as MachineToServerMessage);
+    await settleRetries();
+    assert.deepEqual(orchestrator.deliverMessages.map((m) => m.deliveryId), ["delivery-9"]);
+  } finally {
+    holder.shutdown();
+    orchestrator.shutdown();
+  }
+});
+
+test("a start ack re-sends a retracked delivery even while this replica's cache still shows the old process as not running", async () => {
+  const store = new InMemoryReplicaStateStore();
+  const holder = new WakeLockDeterministicAgentOrchestrator(store);
+  const orchestrator = new ServerWakeDeterministicOrchestrator(store);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  (orchestrator as any).updateCache("agent-1", { status: "inactive", runtimeState: "not_running" });
+  (orchestrator as any).trackPendingAgentDeliveryAck("machine-1", pendingDeliver(9, "delivery-9"), { scheduleTimeout: false });
+  try {
+    assert.deepEqual(await holder.startAgent("agent-1"), { outcome: "dispatched" });
+    await orchestrator.handleMachineMessage("machine-1", deliveryRejected(9, "delivery-9"));
+    assert.deepEqual(pendingDeliveryKeys(orchestrator), ["delivery:delivery-9"]);
+    const start = holder.startMessages[0]!;
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "agent:start:ack",
+      agentId: "agent-1",
+      launchId: start.launchId,
+      startDispatchId: start.startDispatchId,
+      queueState: "queued",
+    } as MachineToServerMessage);
+    await settleRetries();
+    assert.deepEqual(orchestrator.deliverMessages.map((m) => m.deliveryId), ["delivery-9"]);
+  } finally {
+    holder.shutdown();
+    orchestrator.shutdown();
+  }
+});
+
+test("a start ack does not re-send a retracked delivery once the agent was stopped", async () => {
+  const store = new InMemoryReplicaStateStore();
+  const holder = new WakeLockDeterministicAgentOrchestrator(store);
+  const orchestrator = new ServerWakeDeterministicOrchestrator(store);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  (orchestrator as any).trackPendingAgentDeliveryAck("machine-1", pendingDeliver(9, "delivery-9"), { scheduleTimeout: false });
+  try {
+    assert.deepEqual(await holder.startAgent("agent-1"), { outcome: "dispatched" });
+    await orchestrator.handleMachineMessage("machine-1", deliveryRejected(9, "delivery-9"));
+    (orchestrator as any).updateCache("agent-1", { status: "stopped", runtimeState: "not_running" });
+    const start = holder.startMessages[0]!;
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "agent:start:ack",
+      agentId: "agent-1",
+      launchId: start.launchId,
+      startDispatchId: start.startDispatchId,
+      queueState: "queued",
+    } as MachineToServerMessage);
+    await settleRetries();
+    assert.deepEqual(orchestrator.deliverMessages, []);
+    assert.deepEqual(pendingDeliveryKeys(orchestrator), [], "dropped, not left pending");
+  } finally {
+    holder.shutdown();
+    orchestrator.shutdown();
+  }
+});
+
 test("agent:delivery:rejected with no matching pending delivery is ignored", async () => {
   const orchestrator = new ServerWakeDeterministicOrchestrator();
   seedMachineConnection(orchestrator, "machine-1", {});
@@ -20297,6 +22229,266 @@ test("agent:activity delivery_unconsumed is accepted, its carrier reaches the so
   }
 });
 
+// task #25 — the daemon's stuck-tool state rides every frame while the agent
+// is stuck. The server keeps exactly the latest frame's value and mirrors it
+// for the web's stuck status line. Nobody is sent a DM about it
+// (agentOrchestrator.runtimeActionRequired.test.ts pins that).
+
+const toolStuckCarrier = {
+  toolName: "bash",
+  toolDetailKind: "running_command",
+  startedAtMs: 1_000,
+  quietSinceMs: 1_000,
+  thresholdMs: 600_000,
+  queuedMessages: 2,
+};
+
+function runningCommandFrame(clientSeq: number, extra: Record<string, unknown> = {}): MachineToServerMessage {
+  const detail = typeof extra.detail === "string" ? extra.detail : "Stuck: running command, no output for 10+ min";
+  return {
+    type: "agent:activity",
+    agentId: "agent-1",
+    activity: "working",
+    detail,
+    detailKind: "running_command",
+    // Like the daemon: a fact frame carries its status entry, a heartbeat none.
+    ...(extra.isHeartbeat ? {} : { entries: [{ kind: "status", activity: "working", activityKind: "working", detail, detailKind: "running_command" }] }),
+    launchId: "launch-1",
+    clientSeq,
+    isHeartbeat: false,
+    ...extra,
+  } as unknown as MachineToServerMessage;
+}
+
+test("task #25: toolStuck is the latest daemon frame's value on the socket, the read-back and the mirror", async () => {
+  const store = new InMemoryReplicaStateStore();
+  const orchestrator = new DeliveryProjectionDeterministicOrchestrator(store);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1));
+  seedActiveAgent(orchestrator, "agent-1", "machine-1", "claude");
+  try {
+    await orchestrator.handleMachineMessage("machine-1", runningCommandFrame(1, { toolStuck: { ...toolStuckCarrier, command: "pnpm dev" } }));
+    await flushMicrotasks();
+    const payload = orchestrator.emitted.filter((e) => e.event === "agent:activity").at(-1)!.payload as Record<string, unknown>;
+    assert.deepEqual(payload.toolStuck, toolStuckCarrier, "the socket payload carries the normalized state (no command)");
+    assert.deepEqual((await orchestrator.getActivity("agent-1") as Record<string, unknown>).toolStuck, toolStuckCarrier);
+    assert.deepEqual((await store.getAgentActivity("agent-1"))?.carriers?.toolStuck, toolStuckCarrier, "mirrored for other replicas");
+
+    // Heartbeats of the same episode keep the state.
+    await orchestrator.handleMachineMessage("machine-1", runningCommandFrame(2, { isHeartbeat: true, toolStuck: { ...toolStuckCarrier, queuedMessages: 3 } }));
+    await flushMicrotasks();
+    assert.equal(((await orchestrator.getActivity("agent-1") as Record<string, unknown>).toolStuck as { queuedMessages: number }).queuedMessages, 3);
+
+    // The first frame without it (the command printed something) clears it everywhere.
+    await orchestrator.handleMachineMessage("machine-1", runningCommandFrame(3, { detail: "Running command…" }));
+    await flushMicrotasks();
+    assert.equal((await orchestrator.getActivity("agent-1") as Record<string, unknown>).toolStuck, undefined);
+    assert.equal((await store.getAgentActivity("agent-1"))?.carriers?.toolStuck, undefined);
+    assert.equal((orchestrator.emitted.filter((e) => e.event === "agent:activity").at(-1)!.payload as Record<string, unknown>).toolStuck, undefined);
+
+    // A malformed state is dropped, not passed through.
+    await orchestrator.handleMachineMessage("machine-1", runningCommandFrame(5, { toolStuck: { ...toolStuckCarrier, toolDetailKind: "nope" } }));
+    await flushMicrotasks();
+    assert.equal((await orchestrator.getActivity("agent-1") as Record<string, unknown>).toolStuck, undefined);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+// Reconciler step 4b (#proj-raft-computer:#48): an agent held for an invalid
+// credential another agent saw rejected shows the held notice as its idle
+// status; the frame carries the reason typed (`credentialHold`). The server
+// passes it to the socket payload, the read-back and the mirror unchanged, and
+// the latest daemon frame decides: a frame without it (an older daemon, or the
+// release's "Process idle") clears it.
+const HELD_NOTICE_DETAIL = "Codex is not logged in on this computer. (Reported by another agent on the same sign-in.)";
+
+function idleFrame(clientSeq: number, extra: Record<string, unknown> = {}): MachineToServerMessage {
+  const detail = typeof extra.detail === "string" ? extra.detail : HELD_NOTICE_DETAIL;
+  return {
+    type: "agent:activity",
+    agentId: "agent-1",
+    activity: "online",
+    detail,
+    detailKind: "idle",
+    entries: [{ kind: "status", activity: "online", activityKind: "online", detail, detailKind: "idle" }],
+    launchId: "launch-1",
+    clientSeq,
+    isHeartbeat: false,
+    ...extra,
+  } as unknown as MachineToServerMessage;
+}
+
+test("4b: credentialHold is the latest idle daemon frame's value on the socket, the read-back and the mirror", async () => {
+  const store = new InMemoryReplicaStateStore();
+  const orchestrator = new DeliveryProjectionDeterministicOrchestrator(store);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1));
+  seedActiveAgent(orchestrator, "agent-1", "machine-1", "codex");
+  const lastPayload = () => orchestrator.emitted.filter((e) => e.event === "agent:activity").at(-1)!.payload as Record<string, unknown>;
+  try {
+    // An older daemon's held notice: no carrier, the plain idle status.
+    await orchestrator.handleMachineMessage("machine-1", idleFrame(1));
+    await flushMicrotasks();
+    assert.equal(lastPayload().credentialHold, undefined, "old daemon: nothing typed on the socket");
+    assert.equal((await orchestrator.getActivity("agent-1") as Record<string, unknown>).credentialHold, undefined);
+
+    await orchestrator.handleMachineMessage("machine-1", idleFrame(2, { credentialHold: { reason: "user_reauth", sharedSignIn: true } }));
+    await flushMicrotasks();
+    assert.deepEqual(lastPayload().credentialHold, { reason: "user_reauth" }, "the socket payload carries the normalized reason");
+    assert.equal(lastPayload().detail, HELD_NOTICE_DETAIL);
+    assert.deepEqual(await orchestrator.getActivity("agent-1"), {
+      activity: "online",
+      activityDetail: HELD_NOTICE_DETAIL,
+      activityDetailKind: "idle",
+      credentialHold: { reason: "user_reauth" },
+    }, "the read-back keeps it with the detail kind");
+    assert.deepEqual((await store.getAgentActivity("agent-1"))?.carriers, { credentialHold: { reason: "user_reauth" } }, "mirrored for other replicas");
+
+    // A later reason on the same sign-in replaces it.
+    await orchestrator.handleMachineMessage("machine-1", idleFrame(3, { credentialHold: { reason: "billing" } }));
+    await flushMicrotasks();
+    assert.deepEqual((await orchestrator.getActivity("agent-1") as Record<string, unknown>).credentialHold, { reason: "billing" });
+
+    // The release's idle frame has none: cleared everywhere.
+    await orchestrator.handleMachineMessage("machine-1", idleFrame(4, { detail: "Process idle" }));
+    await flushMicrotasks();
+    assert.equal(lastPayload().credentialHold, undefined);
+    assert.deepEqual(await orchestrator.getActivity("agent-1"), { activity: "online", activityDetail: "Process idle" }, "the plain shape again");
+    assert.equal((await store.getAgentActivity("agent-1"))?.carriers, undefined);
+
+    // Only an idle frame carries it; an unknown reason is dropped, not passed through.
+    await orchestrator.handleMachineMessage("machine-1", runningCommandFrame(5, { credentialHold: { reason: "user_model_access" } }));
+    await flushMicrotasks();
+    assert.equal(lastPayload().credentialHold, undefined, "not on a working frame");
+    await orchestrator.handleMachineMessage("machine-1", idleFrame(6, { credentialHold: { reason: "quota" } }));
+    await flushMicrotasks();
+    assert.equal((await orchestrator.getActivity("agent-1") as Record<string, unknown>).credentialHold, undefined);
+    assert.equal(lastPayload().credentialHold, undefined);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+// Delivery hold: a daemon advertising DAEMON_CAPABILITY_DELIVERY_HOLD_V1
+// states it on every frame. The server keeps it across a working frame that
+// carries it, clears it with the first frame without it, and exposes it on
+// the socket, the read-back and the mirror. An older daemon's frames never set it.
+test("deliveryHold: a capable daemon's working frame keeps the hold; a legacy daemon falls back to credentialHold", async () => {
+  const store = new InMemoryReplicaStateStore();
+  const orchestrator = new DeliveryProjectionDeterministicOrchestrator(store);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1), "1.0.0", [DAEMON_CAPABILITY_DELIVERY_HOLD_V1]);
+  seedActiveAgent(orchestrator, "agent-1", "machine-1", "codex");
+  const lastPayload = () => orchestrator.emitted.filter((e) => e.event === "agent:activity").at(-1)!.payload as Record<string, unknown>;
+  const read = async () => (await orchestrator.getActivity("agent-1") as Record<string, unknown>).deliveryHold;
+  const hold = { reason: "credential_invalid", detail: "user_reauth", since: 1_000 };
+  try {
+    await orchestrator.handleMachineMessage("machine-1", idleFrame(1, { credentialHold: { reason: "user_reauth" }, deliveryHold: { ...hold, account: "not-echoed" } }));
+    await flushMicrotasks();
+    assert.deepEqual(lastPayload().deliveryHold, hold, "the socket payload carries the parsed hold");
+    assert.deepEqual(await read(), hold);
+
+    await orchestrator.handleMachineMessage("machine-1", runningCommandFrame(2, { deliveryHold: hold }));
+    await flushMicrotasks();
+    assert.equal(lastPayload().activity, "working");
+    assert.deepEqual(lastPayload().deliveryHold, hold, "a working frame does not erase it");
+    assert.equal(lastPayload().credentialHold, undefined, "the idle-only carrier is gone, as before");
+    assert.deepEqual(await read(), hold, "read-back while working");
+    assert.deepEqual((await store.getAgentActivity("agent-1"))?.carriers?.deliveryHold, hold, "mirrored for other replicas");
+
+    await orchestrator.handleMachineMessage("machine-1", runningCommandFrame(3, { detail: "Running command…" }));
+    await flushMicrotasks();
+    assert.equal(lastPayload().deliveryHold, undefined, "released: the first frame without it clears it");
+    assert.equal(await read(), undefined);
+    assert.equal((await store.getAgentActivity("agent-1"))?.carriers?.deliveryHold, undefined);
+  } finally {
+    orchestrator.shutdown();
+  }
+
+  const legacyStore = new InMemoryReplicaStateStore();
+  const legacy = new DeliveryProjectionDeterministicOrchestrator(legacyStore);
+  seedMachineConnection(legacy, "machine-1", makeFakeWs(1));
+  seedActiveAgent(legacy, "agent-1", "machine-1", "codex");
+  try {
+    await legacy.handleMachineMessage("machine-1", idleFrame(1, { credentialHold: { reason: "user_reauth" }, deliveryHold: hold }));
+    await flushMicrotasks();
+    const activity = await legacy.getActivity("agent-1") as Record<string, unknown>;
+    assert.equal(activity.deliveryHold, undefined, "not read from a daemon that does not advertise it");
+    assert.deepEqual(activity.credentialHold, { reason: "user_reauth" }, "the old carrier works as before");
+  } finally {
+    legacy.shutdown();
+  }
+});
+
+test("serviceTier: daemon frames propagate live serviceTier through socket, read-back and mirror, drop invalid values, and clear on offline", async () => {
+  const store = new InMemoryReplicaStateStore();
+  const orchestrator = new DeliveryProjectionDeterministicOrchestrator(store);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1), "1.0.0", [DAEMON_CAPABILITY_DELIVERY_HOLD_V1]);
+  seedActiveAgent(orchestrator, "agent-1", "machine-1", "codex");
+  const lastPayload = () => orchestrator.emitted.filter((e) => e.event === "agent:activity").at(-1)!.payload as Record<string, unknown>;
+  const read = async () => (await orchestrator.getActivity("agent-1") as Record<string, unknown>).serviceTier;
+  try {
+    await orchestrator.handleMachineMessage("machine-1", runningCommandFrame(1, { serviceTier: "default" }));
+    await flushMicrotasks();
+    assert.equal(lastPayload().serviceTier, "default", "socket payload carries live serviceTier");
+    assert.equal(await read(), "default", "getActivity exposes live serviceTier");
+    assert.equal((await store.getAgentActivity("agent-1"))?.carriers?.serviceTier, "default", "mirrored for other replicas");
+
+    await orchestrator.handleMachineMessage("machine-1", idleFrame(2, { serviceTier: "priority" }));
+    await flushMicrotasks();
+    assert.equal(lastPayload().serviceTier, "priority");
+    assert.equal(await read(), "priority");
+
+    await orchestrator.handleMachineMessage("machine-1", runningCommandFrame(3, { serviceTier: "INVALID TIER!" }));
+    await flushMicrotasks();
+    assert.equal(lastPayload().serviceTier, undefined, "invalid serviceTier is dropped");
+    assert.equal(await read(), undefined);
+    assert.equal((await store.getAgentActivity("agent-1"))?.carriers?.serviceTier, undefined);
+
+    await orchestrator.handleMachineMessage("machine-1", runningCommandFrame(4, { serviceTier: "default" }));
+    await flushMicrotasks();
+    assert.equal(await read(), "default");
+
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "agent:activity",
+      agentId: "agent-1",
+      activityKind: "offline",
+      detail: "",
+      detailKind: "stopped",
+      launchId: "launch-1",
+      clientSeq: 5,
+      producerFactId: "f-5",
+      observedAtMs: 5_000,
+      isHeartbeat: false,
+      serviceTier: "default",
+    });
+    await flushMicrotasks();
+    assert.equal(lastPayload().activity, "offline");
+    assert.equal(lastPayload().serviceTier, undefined, "offline frame always clears serviceTier");
+    assert.equal(await read(), undefined);
+    assert.equal((await store.getAgentActivity("agent-1"))?.carriers?.serviceTier, undefined);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("task #25 step 2: a daemon's interrupt-turn result is forwarded to the replica waiting for it", async () => {
+  const forwarded: unknown[] = [];
+  class RelayCaptureOrchestrator extends DeliveryProjectionDeterministicOrchestrator {
+    protected override getMachineResponseRelay() {
+      return { forward: async (_machineId: string, message: unknown) => void forwarded.push(message) } as never;
+    }
+  }
+  const orchestrator = new RelayCaptureOrchestrator();
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1));
+  try {
+    const result = { type: "agent:interrupt-turn:result", agentId: "agent-1", requestId: "request-1", outcome: "interrupted", toolName: "bash" };
+    await orchestrator.handleMachineMessage("machine-1", result as MachineToServerMessage);
+    await flushMicrotasks();
+    assert.deepEqual(forwarded, [result]);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
 // task #1119 — wake crash-loop breaker. An agent that dies right after every
 // automatic start (runner killed, process killed) must not be woken forever:
 // after three consecutive early exits the server refuses automatic wakes for
@@ -20306,9 +22498,15 @@ class WakeCrashLoopDeterministicOrchestrator extends DeterministicAgentOrchestra
   readonly startMessages: Array<Extract<ServerToMachineMessage, { type: "agent:start" }>> = [];
   readonly outcomes: Array<Extract<ServerToMachineMessage, { type: "agent:wake:outcome" }>> = [];
   readonly emitted: Array<{ room: string; event: string; payload: unknown }> = [];
-  constructor(readonly fakeClock: FakeClock = new FakeClock()) {
-    super(new InMemoryReplicaStateStore(), fakeClock);
+  constructor(readonly fakeClock: FakeClock = new FakeClock(), store: ReplicaStateStore = new InMemoryReplicaStateStore(), random?: () => number) {
+    super(store, fakeClock, undefined, random);
     (this as unknown as { io: ReturnType<typeof makeFakeServerIO> }).io = makeFakeServerIO(this.emitted);
+  }
+  readonly pausedNotices: Array<{ agentId: string; earlyExits: number }> = [];
+  // No database here: record the owner notice instead of posting it.
+  protected override async postAutomaticWakePausedNotice(agentId: string, input: { earlyExits: number }) {
+    this.pausedNotices.push({ agentId, earlyExits: input.earlyExits });
+    return "posted" as const;
   }
   protected override async loadAgentForStart(agentId: string) {
     const cached = (this as any).agentStateCache.get(agentId);
@@ -20436,6 +22634,53 @@ test("task #1119: three early exits pause automatic wakes with one typed wake_cr
     await flushMicrotasks();
     assert.equal(orchestrator.startMessages.length, 5, "episode 2 starts fresh at count 1");
     assert.equal(orchestrator.activityEmits("wake_crash_loop_blocked").length, 1);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+class WakePausedNoticeOrchestrator extends WakeCrashLoopDeterministicOrchestrator {
+  readonly pausedNotices: Array<{ agentId: string; earlyExits: number }> = [];
+  protected override async postAutomaticWakePausedNotice(agentId: string, input: { earlyExits: number }): Promise<"posted"> {
+    this.pausedNotices.push({ agentId, ...input });
+    return "posted";
+  }
+}
+
+test("task #45: the owner is told once per breaker trip; a duplicate exit while paused is not a new trip, a reset then a trip is", async () => {
+  const orchestrator = new WakePausedNoticeOrchestrator();
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1));
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  try {
+    await crashLoopTurn(orchestrator, 1);
+    await crashLoopTurn(orchestrator, 2);
+    assert.deepEqual(orchestrator.pausedNotices, [], "no notice before the breaker trips");
+    await crashLoopTurn(orchestrator, 3);
+    assert.deepEqual(orchestrator.pausedNotices, [{ agentId: "agent-1", earlyExits: 3 }], "the trip tells the owner");
+
+    // Another early exit reported while paused (the daemon repeats the last
+    // launch's exit) and a refused automatic wake: no second notice.
+    const lastLaunchId = orchestrator.startMessages.at(-1)!.launchId;
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "agent:status", agentId: "agent-1", status: "inactive", launchId: lastLaunchId, exit: { code: 1, signal: null },
+    } as MachineToServerMessage);
+    await orchestrator.handleMachineMessage("machine-1", crashLoopWake(4));
+    await flushMicrotasks();
+    assert.equal(orchestrator.outcomes.at(-1)!.reason, "wake_crash_loop_blocked");
+    assert.equal(orchestrator.pausedNotices.length, 1, "still one notice while paused");
+
+    // A human start resets the breaker; three more early exits trip it again.
+    const human = await orchestrator.startAgent("agent-1");
+    assert.equal(human.outcome, "dispatched");
+    const humanLaunchId = orchestrator.startMessages.at(-1)!.launchId;
+    await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "active", launchId: humanLaunchId } as MachineToServerMessage);
+    orchestrator.fakeClock.advance(10_000);
+    await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "inactive", launchId: humanLaunchId, exit: { code: 1, signal: null } } as MachineToServerMessage);
+    await flushMicrotasks();
+    assert.equal(orchestrator.pausedNotices.length, 1);
+    await crashLoopTurn(orchestrator, 5);
+    await crashLoopTurn(orchestrator, 6);
+    assert.deepEqual(orchestrator.pausedNotices, [{ agentId: "agent-1", earlyExits: 3 }, { agentId: "agent-1", earlyExits: 3 }], "a new trip tells the owner again");
   } finally {
     orchestrator.shutdown();
   }
@@ -21110,6 +23355,744 @@ test("five failed starts in a row pause automatic wakes with the last failure co
   }
 });
 
+// Start timeouts (OpenCode free models queued for hours, 2026-10): the daemon
+// reports `active` at spawn, then a typed `runtime_start_timeout` 2 minutes
+// later. Only `agent:runtime:ready` (the runtime's first output) is progress.
+const START_TIMEOUT_MODEL = "opencode/mimo-v2.6-flash-free";
+
+class StartTimeoutDeterministicOrchestrator extends WakeCrashLoopDeterministicOrchestrator {
+  readonly notices: Array<{ agentId: string; runtime: string; model: string | null; failedStarts: number; retryInMs: number | null }> = [];
+  readonly events: Array<{ name: string; attrs: Record<string, unknown> }> = [];
+  constructor(fakeClock?: FakeClock, store?: ReplicaStateStore, random?: () => number) {
+    super(fakeClock, store, random);
+    const recordEvent = (this as any).recordEvent.bind(this);
+    (this as any).recordEvent = (name: string, attrs: Record<string, unknown> = {}) => {
+      this.events.push({ name, attrs });
+      return recordEvent(name, attrs);
+    };
+  }
+  protected override async postStartTimeoutPausedNotice(
+    agentId: string,
+    input: { runtime: string; model: string | null; failedStarts: number; retryInMs: number | null },
+  ): Promise<boolean> {
+    this.notices.push({ agentId, ...input });
+    return true;
+  }
+  readonly failureNotices: Array<{ agentId: string; runtime: string; reason: string }> = [];
+  readonly actionRequiredNotices: Array<{ agentId: string; requiredAction: string }> = [];
+  protected override async postRuntimeActionRequiredNotice(agentId: string, requiredAction: RuntimeErrorRequiredAction): Promise<boolean> {
+    this.actionRequiredNotices.push({ agentId, requiredAction });
+    return true;
+  }
+  protected override async postStartFailurePausedNotice(agentId: string, input: { runtime: string; reason: string }): Promise<boolean> {
+    this.failureNotices.push({ agentId, ...input });
+    return true;
+  }
+  readonly cappedNotices: Array<{ agentId: string; runtime: string; reason: string; retryEveryMs: number }> = [];
+  /** Whether the capped notice gets posted (false: no owner to tell). */
+  cappedNoticePosts = true;
+  protected override async postPauseRetryCappedNotice(agentId: string, input: { runtime: string; reason: string; retryEveryMs: number }): Promise<boolean> {
+    if (!this.cappedNoticePosts) return false;
+    this.cappedNotices.push({ agentId, ...input });
+    return true;
+  }
+  lastSpawnFailure() {
+    return (this.emitted.filter((e) => e.event === "agent:activity").at(-1)?.payload as Record<string, unknown>).spawnFailure;
+  }
+  protected override async persistMachineCapabilities(): Promise<void> {
+    // No DB in deterministic tests.
+  }
+  protected override async loadAgentsForReadyReconcile(machineId: string) {
+    return machineId === "machine-1" ? [{ ...(await this.loadAgentForStart("agent-1")), lastRuntimeError: null }] as never : [];
+  }
+}
+
+/** The machine's daemon (re)connects to this replica. */
+async function sendMachineReady(orchestrator: WakeCrashLoopDeterministicOrchestrator): Promise<void> {
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "ready",
+    capabilities: [DAEMON_CAPABILITY_STARTUP_READINESS],
+    runtimes: ["codex"],
+    daemonVersion: "1.0.53",
+    computerVersion: "1.0.53",
+    runningAgents: [],
+  } as MachineToServerMessage);
+  await flushMicrotasks();
+}
+
+function startTimeoutOrchestrator() {
+  const orchestrator = new StartTimeoutDeterministicOrchestrator();
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1), "1.0.53", [DAEMON_CAPABILITY_STARTUP_READINESS]);
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  return orchestrator;
+}
+
+/** wake → start dispatched → daemon reports the process `active`. Returns the launch. */
+async function wakeToSpawn(orchestrator: WakeCrashLoopDeterministicOrchestrator, n: number): Promise<string> {
+  const before = orchestrator.startMessages.length;
+  await orchestrator.handleMachineMessage("machine-1", crashLoopWake(n));
+  await flushMicrotasks();
+  assert.equal(orchestrator.startMessages.length, before + 1, `turn ${n}: wake must dispatch a start`);
+  const launchId = orchestrator.startMessages.at(-1)!.launchId!;
+  await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "active", launchId } as MachineToServerMessage);
+  await flushMicrotasks();
+  return launchId;
+}
+
+async function reportStartTimeout(orchestrator: WakeCrashLoopDeterministicOrchestrator, launchId: string): Promise<void> {
+  await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "inactive", launchId } as MachineToServerMessage);
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:activity",
+    agentId: "agent-1",
+    detail: "OpenCode did not finish starting within 2 minutes.",
+    detailKind: "runtime_unavailable",
+    launchId,
+    observedAtMs: 1_000,
+    isHeartbeat: false,
+    spawnFailure: { reason: "runtime_start_timeout", model: START_TIMEOUT_MODEL },
+  } as MachineToServerMessage);
+  await flushMicrotasks();
+}
+
+async function reportRuntimeReady(orchestrator: WakeCrashLoopDeterministicOrchestrator, launchId: string): Promise<void> {
+  await orchestrator.handleMachineMessage("machine-1", { type: "agent:runtime:ready", agentId: "agent-1", launchId } as MachineToServerMessage);
+  await flushMicrotasks();
+}
+
+async function startTimeoutTurn(orchestrator: WakeCrashLoopDeterministicOrchestrator, n: number): Promise<string> {
+  const launchId = await wakeToSpawn(orchestrator, n);
+  await reportStartTimeout(orchestrator, launchId);
+  return launchId;
+}
+
+/** The breaker's own next-try time, which the shown pause must carry (reconciler step 12 follow-up). */
+async function serverPauseRetryAtMs(orchestrator: WakeCrashLoopDeterministicOrchestrator): Promise<number> {
+  const retryAtMs = await (orchestrator as any).wakeCrashLoopBreaker.pauseRetryAtMs("agent-1") as number | null;
+  assert.equal(typeof retryAtMs, "number", "a self-retrying pause has a next try");
+  return retryAtMs!;
+}
+
+async function pauseOnStartTimeouts(orchestrator: StartTimeoutDeterministicOrchestrator): Promise<void> {
+  for (let n = 1; n <= START_FAILURE_THRESHOLD; n++) await startTimeoutTurn(orchestrator, n);
+}
+
+test("start timeouts after a spawn-time active pause automatic wakes after five in a row, with a trace reason and one owner notice", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    await pauseOnStartTimeouts(orchestrator);
+    await orchestrator.handleMachineMessage("machine-1", crashLoopWake(99));
+    await flushMicrotasks();
+    assert.equal(orchestrator.startMessages.length, START_FAILURE_THRESHOLD, "no sixth automatic start: the spawn-time active did not clear the streak");
+    assert.deepEqual(orchestrator.lastSpawnFailure(), { reason: "runtime_start_timeout", model: START_TIMEOUT_MODEL, autoRestartPaused: true, pauseRetryAtMs: await serverPauseRetryAtMs(orchestrator) });
+    const pauseEvents = orchestrator.events.filter((e) => e.name === "wake.start_failure" && e.attrs.outcome === "blocked");
+    assert.equal(pauseEvents.length, 1);
+    assert.equal(pauseEvents[0].attrs.pause_reason, "runtime_start_timeout");
+    assert.equal(pauseEvents[0].attrs.runtime, "codex");
+    assert.equal(pauseEvents[0].attrs.model, START_TIMEOUT_MODEL);
+    assert.equal(pauseEvents[0].attrs.pause_retry_in_ms, PAUSE_RETRY_BASE_MS);
+    assert.deepEqual(orchestrator.notices, [{
+      agentId: "agent-1",
+      runtime: "codex",
+      model: START_TIMEOUT_MODEL,
+      failedStarts: START_FAILURE_THRESHOLD,
+      retryInMs: PAUSE_RETRY_BASE_MS,
+    }]);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("startup readiness clears the start-timeout streak; a ready run that sends nothing is never a failure", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    for (let n = 1; n < START_FAILURE_THRESHOLD; n++) await startTimeoutTurn(orchestrator, n);
+    // A healthy but quiet run: the runtime produces output, the agent sends no
+    // message, and the process goes idle (no exit evidence).
+    const quiet = await wakeToSpawn(orchestrator, 10);
+    await reportRuntimeReady(orchestrator, quiet);
+    await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "inactive", launchId: quiet } as MachineToServerMessage);
+    await flushMicrotasks();
+    for (let n = 11; n < 11 + START_FAILURE_THRESHOLD - 1; n++) await startTimeoutTurn(orchestrator, n);
+    await orchestrator.handleMachineMessage("machine-1", crashLoopWake(98));
+    await flushMicrotasks();
+    assert.equal(
+      orchestrator.startMessages.length,
+      2 * (START_FAILURE_THRESHOLD - 1) + 2,
+      "four timeouts after readiness are not five in a row: the wake still starts",
+    );
+    assert.equal(orchestrator.events.filter((e) => e.name === "wake.start_failure" && e.attrs.outcome === "blocked").length, 0);
+    assert.equal(orchestrator.notices.length, 0);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a start-timeout pause tries once after its cooldown; the try reaching readiness lifts the pause", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    await pauseOnStartTimeouts(orchestrator);
+    await advanceClockAndWaitForCondition(orchestrator.fakeClock, PAUSE_RETRY_BASE_MS - 60_000, () => false);
+    assert.equal(orchestrator.startMessages.length, START_FAILURE_THRESHOLD, "nothing before the cooldown ends");
+    await advanceClockAndWaitForCondition(orchestrator.fakeClock, 61_000, () => orchestrator.startMessages.length === START_FAILURE_THRESHOLD + 1);
+    assert.equal(orchestrator.startMessages.length, START_FAILURE_THRESHOLD + 1, "the cooldown's one try");
+    const tryLaunch = orchestrator.startMessages.at(-1)!.launchId!;
+    await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "active", launchId: tryLaunch } as MachineToServerMessage);
+    await reportRuntimeReady(orchestrator, tryLaunch);
+    assert.ok(orchestrator.events.some((e) => e.name === "wake.block_lifted" && e.attrs.cause === "pause_retry_succeeded"));
+    // Lifted: the run goes idle and the next message wakes the agent normally.
+    await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "inactive", launchId: tryLaunch } as MachineToServerMessage);
+    await orchestrator.handleMachineMessage("machine-1", crashLoopWake(50));
+    await flushMicrotasks();
+    assert.equal(orchestrator.startMessages.length, START_FAILURE_THRESHOLD + 2);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a failed try re-pauses with a doubled cooldown, then tries again after it", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    await pauseOnStartTimeouts(orchestrator);
+    await advanceClockAndWaitForCondition(orchestrator.fakeClock, PAUSE_RETRY_BASE_MS + 1_000, () => orchestrator.startMessages.length === START_FAILURE_THRESHOLD + 1);
+    assert.equal(orchestrator.startMessages.length, START_FAILURE_THRESHOLD + 1);
+    const tryLaunch = orchestrator.startMessages.at(-1)!.launchId!;
+    await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "active", launchId: tryLaunch } as MachineToServerMessage);
+    await reportStartTimeout(orchestrator, tryLaunch);
+    assert.deepEqual(orchestrator.lastSpawnFailure(), { reason: "runtime_start_timeout", model: START_TIMEOUT_MODEL, autoRestartPaused: true, pauseRetryAtMs: await serverPauseRetryAtMs(orchestrator) }, "still paused, with the doubled try's time");
+    await orchestrator.handleMachineMessage("machine-1", crashLoopWake(60));
+    await flushMicrotasks();
+    assert.equal(orchestrator.startMessages.length, START_FAILURE_THRESHOLD + 1, "messages after a failed try do not start it");
+    await advanceClockAndWaitForCondition(orchestrator.fakeClock, PAUSE_RETRY_BASE_MS + 1_000, () => false);
+    assert.equal(orchestrator.startMessages.length, START_FAILURE_THRESHOLD + 1, "the base cooldown is not enough any more");
+    await advanceClockAndWaitForCondition(orchestrator.fakeClock, PAUSE_RETRY_BASE_MS, () => orchestrator.startMessages.length === START_FAILURE_THRESHOLD + 2);
+    assert.equal(orchestrator.startMessages.length, START_FAILURE_THRESHOLD + 2, "the second try, a doubled cooldown after the first");
+    assert.equal(orchestrator.notices.length, 1, "the owner was told once, at the pause");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a replica that restarts re-arms a paused agent's retry when its machine reconnects; another replica re-arming later fires no second try", async () => {
+  const store = new InMemoryReplicaStateStore();
+  const clock = new FakeClock();
+  const before = new StartTimeoutDeterministicOrchestrator(clock, store);
+  seedMachineConnection(before, "machine-1", makeFakeWs(1), "1.0.53", [DAEMON_CAPABILITY_STARTUP_READINESS]);
+  seedActiveAgent(before, "agent-1", "machine-1");
+  await pauseOnStartTimeouts(before);
+  // The deploy: this replica and its in-memory timer are gone.
+  await before.shutdown();
+
+  const after = new StartTimeoutDeterministicOrchestrator(clock, store);
+  const peer = new StartTimeoutDeterministicOrchestrator(clock, store);
+  try {
+    seedMachineConnection(after, "machine-1", makeFakeWs(2), "1.0.53", [DAEMON_CAPABILITY_STARTUP_READINESS]);
+    seedActiveAgent(after, "agent-1", "machine-1");
+    seedMachineConnection(peer, "machine-1", makeFakeWs(3), "1.0.53", [DAEMON_CAPABILITY_STARTUP_READINESS]);
+    seedActiveAgent(peer, "agent-1", "machine-1");
+    // The cooldown runs out while nobody holds a timer.
+    clock.advance(PAUSE_RETRY_BASE_MS + 60_000);
+    assert.equal(after.startMessages.length + peer.startMessages.length, 0, "no timer survived the restart");
+
+    await sendMachineReady(after);
+    assert.ok(after.events.some((e) => e.name === "wake.pause_retry.rearmed" && e.attrs.due === true));
+    await advanceClockAndWaitForCondition(clock, 1_000, () => after.startMessages.length === 1);
+    assert.equal(after.startMessages.length, 1, "a past retry time fires promptly");
+    // The try times out too.
+    const tryLaunch = after.startMessages[0].launchId!;
+    await after.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "active", launchId: tryLaunch } as MachineToServerMessage);
+    await reportStartTimeout(after, tryLaunch);
+
+    // Another replica re-arms from the same record later (the machine moved):
+    // the try's start moved the retry time forward in the record, so nothing fires now.
+    await sendMachineReady(peer);
+    await advanceClockAndWaitForCondition(clock, 60_000, () => false);
+    assert.equal(after.startMessages.length + peer.startMessages.length, 1, "one try per cooldown across replicas");
+  } finally {
+    after.shutdown();
+    peer.shutdown();
+  }
+});
+
+test("re-arming on ready replaces a stale retry timer with the record's current retry time", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    await pauseOnStartTimeouts(orchestrator);
+    // A timer this replica still holds from an older, longer cooldown.
+    (orchestrator as any).schedulePauseRetry("agent-1", orchestrator.fakeClock.now() + 8 * 60 * 60_000);
+    await sendMachineReady(orchestrator);
+    await advanceClockAndWaitForCondition(orchestrator.fakeClock, PAUSE_RETRY_BASE_MS + 1_000, () => orchestrator.startMessages.length === START_FAILURE_THRESHOLD + 1);
+    assert.equal(orchestrator.startMessages.length, START_FAILURE_THRESHOLD + 1, "the try comes at the record's 30 minutes, not the stale 8 hours");
+    assert.equal((orchestrator as any).pauseRetryTimers.size, 1, "at most one timer per agent");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+// An error banner stayed up after the agent was healthy again (a daemon
+// reconnect clears nothing), until the agent's next real turn. The agent's
+// next successful start, its launch's `agent:runtime:ready`, now ends an error
+// an earlier launch left; a provider-limit or billing error still waits for
+// model output.
+function seedEarlierLaunchRuntimeError(
+  orchestrator: AgentOrchestrator,
+  options: { errorClass?: "RateLimitError" | "BillingError"; launchId?: string } = {},
+): AgentRuntimeErrorState {
+  const { errorClass } = options;
+  const error: AgentRuntimeErrorState = {
+    message: errorClass ? "You've hit your weekly limit · resets Nov 6, 9am" : "Codex exited unexpectedly",
+    at: new Date(0).toISOString(),
+    launchId: options.launchId ?? "launch-earlier",
+    actionRequired: false,
+    ...(errorClass
+      ? {
+          errorClass,
+          errorReason: errorClass === "RateLimitError" ? "rate_limited" as const : "billing_exhausted" as const,
+          fingerprint: "0123456789abcdef",
+          reasonProvenance: "runtime_error_event" as const,
+        }
+      : {}),
+  };
+  (orchestrator as any).updateCache("agent-1", { lastRuntimeError: error });
+  (orchestrator as any).agentActivity.set("agent-1", { activity: "error", detail: error.message, updatedAt: 0 });
+  return error;
+}
+
+function runtimeErrorStateEvents(orchestrator: StartTimeoutDeterministicOrchestrator, name: "cleared" | "preserved") {
+  return orchestrator.events.filter((e) => e.name === `runtime_error_state.${name}`);
+}
+
+test("the agent's runtime ready for the current launch clears an earlier launch's runtime error", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    const launchId = await wakeToSpawn(orchestrator, 1);
+    seedEarlierLaunchRuntimeError(orchestrator);
+    const emittedBefore = orchestrator.emitted.length;
+
+    await reportRuntimeReady(orchestrator, launchId);
+
+    assert.equal((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError, null);
+    assert.equal((orchestrator as any).agentActivity.get("agent-1")?.activity, "online", "the error activity goes back to online");
+    assert.deepEqual(runtimeErrorStateEvents(orchestrator, "cleared").map((e) => e.attrs.reason), ["runtime_ready"]);
+    assert.ok(
+      orchestrator.emitted.slice(emittedBefore).some((e) => e.event === "agent:updated" && (e.payload as { agentId?: string }).agentId === "agent-1"),
+      "open agent pages re-read the cleared record",
+    );
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+for (const errorClass of ["RateLimitError", "BillingError"] as const) {
+  test(`a ${errorClass} survives the agent's runtime ready: a start is not model output`, async () => {
+    const orchestrator = startTimeoutOrchestrator();
+    try {
+      const launchId = await wakeToSpawn(orchestrator, 1);
+      const error = seedEarlierLaunchRuntimeError(orchestrator, { errorClass });
+
+      await reportRuntimeReady(orchestrator, launchId);
+
+      assert.deepEqual((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError, error);
+      assert.equal((orchestrator as any).agentActivity.get("agent-1")?.activity, "error");
+      assert.equal(runtimeErrorStateEvents(orchestrator, "cleared").length, 0);
+      assert.deepEqual(
+        runtimeErrorStateEvents(orchestrator, "preserved").map((e) => e.attrs.reason),
+        [errorClass === "BillingError" ? "billing_runtime_ready" : "provider_limit_runtime_ready"],
+      );
+    } finally {
+      orchestrator.shutdown();
+    }
+  });
+}
+
+test("a runtime ready for an old launch does not clear the runtime error; the current launch's does", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    const oldLaunch = await wakeToSpawn(orchestrator, 1);
+    await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "inactive", launchId: oldLaunch } as MachineToServerMessage);
+    await flushMicrotasks();
+    const currentLaunch = await wakeToSpawn(orchestrator, 2);
+    assert.notEqual(currentLaunch, oldLaunch);
+    const error = seedEarlierLaunchRuntimeError(orchestrator);
+
+    // The old launch's readiness arrives late (e.g. replayed after a reconnect).
+    await reportRuntimeReady(orchestrator, oldLaunch);
+    assert.deepEqual((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError, error);
+    assert.equal((orchestrator as any).agentActivity.get("agent-1")?.activity, "error");
+    assert.deepEqual(runtimeErrorStateEvents(orchestrator, "preserved").map((e) => e.attrs.reason), ["runtime_ready_not_current_launch"]);
+
+    await reportRuntimeReady(orchestrator, currentLaunch);
+    assert.equal((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError, null);
+    assert.deepEqual(runtimeErrorStateEvents(orchestrator, "cleared").map((e) => e.attrs.reason), ["runtime_ready"]);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a runtime error the current launch reported is newer than its start: that launch's runtime ready keeps it", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    const launchId = await wakeToSpawn(orchestrator, 1);
+    const error = seedEarlierLaunchRuntimeError(orchestrator, { launchId });
+
+    await reportRuntimeReady(orchestrator, launchId);
+
+    assert.deepEqual((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError, error);
+    assert.deepEqual(runtimeErrorStateEvents(orchestrator, "preserved").map((e) => e.attrs.reason), ["runtime_ready_same_launch"]);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+// A failed start (`runtime_unavailable` with its typed carrier) is stored as
+// the agent's runtime error: the start's own error text (the carrier's
+// `message`, managers only through projectRuntimeErrorState) or, from an older
+// daemon, the frame's fixed copy. The carrier every viewer receives never
+// carries the text, and the shown activity stays the failed start's.
+async function reportTypedStartFailure(
+  orchestrator: WakeCrashLoopDeterministicOrchestrator,
+  launchId: string,
+  spawnFailure: SpawnFailureActivityDiagnostic,
+  detail = "Runtime failed to start. Check the Computer logs for details and retry.",
+  options: { inactive?: boolean } = {},
+): Promise<void> {
+  if (options.inactive !== false) {
+    await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "inactive", launchId } as MachineToServerMessage);
+  }
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:activity",
+    agentId: "agent-1",
+    detail,
+    detailKind: "runtime_unavailable",
+    launchId,
+    observedAtMs: 1_000,
+    isHeartbeat: false,
+    spawnFailure,
+  } as MachineToServerMessage);
+  await flushMicrotasks();
+}
+
+test("a failed start is stored as the agent's runtime error with its scrubbed message; the carrier and the activity carry no text", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    const launchId = await wakeToSpawn(orchestrator, 1);
+    const emittedBefore = orchestrator.emitted.length;
+    await reportTypedStartFailure(orchestrator, launchId, {
+      reason: "runtime_login_required",
+      message: "Kimi Code is not signed in: no token in /home/alice/.kimi-code/credentials (alice@example.com)",
+    }, "The runtime needs you to log in on this computer before it can start.");
+
+    const stored: AgentRuntimeErrorState = (orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError;
+    assert.equal(stored.message, "Kimi Code is not signed in: no token in [REDACTED_PATH] ([REDACTED_EMAIL])");
+    assert.equal(stored.spawnFailureReason, "runtime_login_required");
+    assert.equal(stored.launchId, launchId);
+    assert.equal(stored.errorClass, undefined, "no runtime error class: the reason is the start failure's");
+    const carrier = (orchestrator as StartTimeoutDeterministicOrchestrator).lastSpawnFailure() as Record<string, unknown>;
+    assert.equal(carrier.reason, "runtime_login_required");
+    assert.equal("message" in carrier, false, "the carrier every viewer receives has no error text");
+    assert.doesNotMatch(JSON.stringify(orchestrator.emitted.slice(emittedBefore)), /not signed in|alice/);
+    const activity = await orchestrator.getActivity("agent-1");
+    assert.equal(activity.activityDetailKind, "runtime_unavailable", "the failed start stays the shown activity");
+    assert.equal(activity.activity, "offline");
+    assert.ok(
+      orchestrator.emitted.slice(emittedBefore).some((e) => e.event === "agent:updated" && (e.payload as { agentId?: string }).agentId === "agent-1"),
+      "open agent pages re-read the stored record",
+    );
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a failed start from an older daemon (no message) still stores its reason, with the frame's copy as the text", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    const launchId = await wakeToSpawn(orchestrator, 1);
+    await reportTypedStartFailure(orchestrator, launchId, { reason: "runtime_spawn_failed" });
+    const stored: AgentRuntimeErrorState = (orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError;
+    assert.equal(stored.spawnFailureReason, "runtime_spawn_failed");
+    assert.equal(stored.message, "Runtime failed to start. Check the Computer logs for details and retry.");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a stored failed start is cleared by the next successful start, also of the same launch (a daemon-local restart)", async () => {
+  for (const sameLaunch of [false, true]) {
+    const orchestrator = startTimeoutOrchestrator();
+    try {
+      const failed = await wakeToSpawn(orchestrator, 1);
+      // Same launch: the launch is still the current one (no `inactive`), as
+      // when the daemon's own restart of it comes up after the failure.
+      await reportTypedStartFailure(orchestrator, failed, { reason: "runtime_spawn_failed", message: "bootstrap exploded" }, undefined, { inactive: !sameLaunch });
+      const stored: AgentRuntimeErrorState = (orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError;
+      assert.equal(stored?.spawnFailureReason, "runtime_spawn_failed");
+
+      const next = sameLaunch ? failed : await wakeToSpawn(orchestrator, 2);
+      // The harness's start reloads the agent without its stored error (no DB): put it back.
+      (orchestrator as any).updateCache("agent-1", { lastRuntimeError: stored });
+      await reportRuntimeReady(orchestrator, next);
+
+      assert.equal((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError, null, `same launch: ${sameLaunch}`);
+      assert.deepEqual(runtimeErrorStateEvents(orchestrator, "cleared").map((e) => e.attrs.reason), ["runtime_ready"]);
+    } finally {
+      orchestrator.shutdown();
+    }
+  }
+});
+
+test("a stored failed start is cleared when the agent's runtime or model changes", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    const launchId = await wakeToSpawn(orchestrator, 1);
+    await reportTypedStartFailure(orchestrator, launchId, { reason: "runtime_not_found", message: "spawn kimi ENOENT" });
+    assert.equal((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError?.spawnFailureReason, "runtime_not_found");
+
+    await orchestrator.liftWakeBlockForConfigChange("agent-1", { runtimeValuesChanged: true, runtimeOrModelChanged: true });
+
+    assert.equal((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError, null);
+    assert.deepEqual(runtimeErrorStateEvents(orchestrator, "cleared").map((e) => e.attrs.reason), ["runtime_or_model_changed"]);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+for (const errorClass of ["RateLimitError", "BillingError", undefined] as const) {
+  test(`a failed start leaves a stored runtime error (${errorClass ?? "untyped"}) in place`, async () => {
+    const orchestrator = startTimeoutOrchestrator();
+    try {
+      const launchId = await wakeToSpawn(orchestrator, 1);
+      const kept = seedEarlierLaunchRuntimeError(orchestrator, { errorClass });
+      const emittedBefore = orchestrator.emitted.length;
+      await reportTypedStartFailure(orchestrator, launchId, { reason: "runtime_spawn_failed", message: "bootstrap exploded" });
+      assert.deepEqual((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError, kept);
+      assert.deepEqual(runtimeErrorStateEvents(orchestrator, "preserved").map((e) => e.attrs.reason), ["runtime_error_over_start_failure"]);
+      assert.equal(orchestrator.emitted.slice(emittedBefore).some((e) => e.event === "agent:updated"), false);
+    } finally {
+      orchestrator.shutdown();
+    }
+  });
+}
+
+test("a runtime error the database holds (this cache missed it) stays over a failed start; the cache learns it", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    const launchId = await wakeToSpawn(orchestrator, 1);
+    const inStore: AgentRuntimeErrorState = {
+      message: "You've hit your weekly limit", at: new Date(0).toISOString(), actionRequired: false,
+      errorClass: "RateLimitError", errorReason: "rate_limited", fingerprint: "0123456789abcdef", reasonProvenance: "runtime_error_event",
+    };
+    (orchestrator as any).persistAgentLastRuntimeError = async () => inStore;
+    const emittedBefore = orchestrator.emitted.length;
+    await reportTypedStartFailure(orchestrator, launchId, { reason: "runtime_spawn_failed", message: "bootstrap exploded" });
+    assert.deepEqual((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError, inStore);
+    assert.deepEqual(runtimeErrorStateEvents(orchestrator, "preserved").map((e) => e.attrs.reason), ["runtime_error_over_start_failure_in_store"]);
+    assert.equal(orchestrator.emitted.slice(emittedBefore).some((e) => e.event === "agent:updated"), false);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a repeated failed start (the daemon re-shows it on each rejected delivery) announces the stored record once", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    const launchId = await wakeToSpawn(orchestrator, 1);
+    const emittedBefore = orchestrator.emitted.length;
+    const mirrored: unknown[] = [];
+    const mirror = (orchestrator as any).mirrorAgentRuntimeError.bind(orchestrator);
+    (orchestrator as any).mirrorAgentRuntimeError = async (agentId: string, error: unknown) => { mirrored.push(error); return mirror(agentId, error); };
+    for (let repeat = 0; repeat < 3; repeat += 1) {
+      await reportTypedStartFailure(orchestrator, launchId, { reason: "runtime_spawn_failed", message: "bootstrap exploded" }, undefined, { inactive: repeat === 0 });
+    }
+    const updates = orchestrator.emitted.slice(emittedBefore).filter((e) => e.event === "agent:updated" && (e.payload as { agentId?: string }).agentId === "agent-1");
+    assert.equal(updates.length, 1, "one agent:updated, not one per repeat");
+    assert.equal(mirrored.length, 1, "one Redis write");
+    assert.equal(orchestrator.events.filter((e) => e.name === "runtime_error_state.unchanged").length, 2);
+    // A different failure is news again.
+    await reportTypedStartFailure(orchestrator, launchId, { reason: "runtime_not_found", message: "spawn codex ENOENT" }, undefined, { inactive: false });
+    assert.equal(orchestrator.emitted.slice(emittedBefore).filter((e) => e.event === "agent:updated").length, 2);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a later runtime error still replaces a stored failed start", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    const next = await wakeToSpawn(orchestrator, 1);
+    await reportTypedStartFailure(orchestrator, next, { reason: "runtime_spawn_failed", message: "bootstrap exploded" });
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "agent:activity",
+      agentId: "agent-1",
+      activity: "error",
+      detail: "Codex exited unexpectedly",
+      detailKind: "runtime_error",
+      launchId: next,
+      observedAtMs: 2_000,
+      isHeartbeat: false,
+    } as MachineToServerMessage);
+    await flushMicrotasks();
+    const stored: AgentRuntimeErrorState = (orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError;
+    assert.equal(stored.message, "Codex exited unexpectedly");
+    assert.equal(stored.spawnFailureReason, undefined);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a machine reconnect alone does not clear a runtime error", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    await wakeToSpawn(orchestrator, 1);
+    const error = seedEarlierLaunchRuntimeError(orchestrator);
+
+    // The daemon reconnects with the agent still running and healthy.
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "ready",
+      capabilities: [DAEMON_CAPABILITY_STARTUP_READINESS],
+      runtimes: ["codex"],
+      daemonVersion: "1.0.53",
+      computerVersion: "1.0.53",
+      runningAgents: ["agent-1"],
+    } as MachineToServerMessage);
+    await flushMicrotasks();
+
+    assert.deepEqual((orchestrator as any).agentStateCache.get("agent-1").lastRuntimeError, error);
+    assert.equal(runtimeErrorStateEvents(orchestrator, "cleared").length, 0);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("the orchestrator's injected random source sets the try's jitter", async () => {
+  const orchestrator = new StartTimeoutDeterministicOrchestrator(undefined, undefined, () => 0);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1), "1.0.53", [DAEMON_CAPABILITY_STARTUP_READINESS]);
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  try {
+    await pauseOnStartTimeouts(orchestrator);
+    const paused = orchestrator.events.find((e) => e.name === "wake.start_failure" && e.attrs.outcome === "blocked");
+    assert.equal(paused?.attrs.pause_retry_in_ms, 0.9 * PAUSE_RETRY_BASE_MS, "earliest end of the ±10% jitter");
+    await advanceClockAndWaitForCondition(orchestrator.fakeClock, 0.9 * PAUSE_RETRY_BASE_MS + 1_000, () => orchestrator.startMessages.length === START_FAILURE_THRESHOLD + 1);
+    assert.equal(orchestrator.startMessages.length, START_FAILURE_THRESHOLD + 1, "the try fires at 27 minutes");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a pause's try that fails for a reason that does not retry by itself ends the self-retry: new reason, one notice, no more tries", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    await pauseOnStartTimeouts(orchestrator);
+    await advanceClockAndWaitForCondition(orchestrator.fakeClock, PAUSE_RETRY_BASE_MS + 1_000, () => orchestrator.startMessages.length === START_FAILURE_THRESHOLD + 1);
+    const tryLaunch = orchestrator.startMessages.at(-1)!.launchId!;
+    await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "active", launchId: tryLaunch } as MachineToServerMessage);
+    await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "inactive", launchId: tryLaunch } as MachineToServerMessage);
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "agent:activity",
+      agentId: "agent-1",
+      detail: "The runtime needs you to log in on this computer before it can start.",
+      detailKind: "runtime_unavailable",
+      launchId: tryLaunch,
+      observedAtMs: 2_000,
+      isHeartbeat: false,
+      spawnFailure: { reason: "runtime_login_required" },
+    } as MachineToServerMessage);
+    await flushMicrotasks();
+
+    assert.deepEqual(orchestrator.lastSpawnFailure(), { reason: "runtime_login_required", autoRestartPaused: true }, "the shown reason is the new one");
+    const ended = orchestrator.events.filter((e) => e.name === "wake.pause_retry.ended");
+    assert.equal(ended.length, 1);
+    assert.equal(ended[0].attrs.previous_reason, "runtime_start_timeout");
+    assert.equal(ended[0].attrs.reason, "runtime_login_required");
+    assert.equal((orchestrator as any).pauseRetryTimers.size, 0, "no retry timer left");
+    assert.deepEqual(orchestrator.failureNotices, [{ agentId: "agent-1", runtime: "codex", reason: "runtime_login_required" }]);
+    assert.ok(orchestrator.getRecentLifecycleEvents("agent-1").some((e) => e.detail === "pause_retry_ended"));
+    assert.equal(orchestrator.notices.length, 1, "the start-timeout notice was the only other one");
+
+    await advanceClockAndWaitForCondition(orchestrator.fakeClock, 10 * 60 * 60_000, () => false);
+    await orchestrator.handleMachineMessage("machine-1", crashLoopWake(70));
+    await flushMicrotasks();
+    assert.equal(orchestrator.startMessages.length, START_FAILURE_THRESHOLD + 1, "waits for a person: no tries, no wakes");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+/** Pause on start timeouts, let the cooldown run out, and return the try's launch, reported active. */
+async function pauseAndTry(orchestrator: StartTimeoutDeterministicOrchestrator): Promise<string> {
+  await pauseOnStartTimeouts(orchestrator);
+  await advanceClockAndWaitForCondition(orchestrator.fakeClock, PAUSE_RETRY_BASE_MS + 1_000, () => orchestrator.startMessages.length === START_FAILURE_THRESHOLD + 1);
+  const tryLaunch = orchestrator.startMessages.at(-1)!.launchId!;
+  await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "active", launchId: tryLaunch } as MachineToServerMessage);
+  return tryLaunch;
+}
+
+test("a transient failure of a pause's try keeps the self-retry: the doubled try comes, the shown pause stays the start timeout, nobody is told", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    const tryLaunch = await pauseAndTry(orchestrator);
+    await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "inactive", launchId: tryLaunch } as MachineToServerMessage);
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "agent:activity",
+      agentId: "agent-1",
+      detail: "Runner credential mint failed. Ensure the server is deployed and the daemon binary is compatible.",
+      detailKind: "runtime_unavailable",
+      launchId: tryLaunch,
+      observedAtMs: 2_000,
+      isHeartbeat: false,
+      spawnFailure: { reason: "runner_credential_mint_failed" },
+    } as MachineToServerMessage);
+    await flushMicrotasks();
+
+    assert.deepEqual(orchestrator.lastSpawnFailure(), { reason: "runtime_start_timeout", autoRestartPaused: true, pauseRetryAtMs: await serverPauseRetryAtMs(orchestrator) }, "the pause it stays in, not 'fix it, then restart'");
+    assert.equal(orchestrator.events.filter((e) => e.name === "wake.pause_retry.ended").length, 0);
+    assert.deepEqual(orchestrator.failureNotices, []);
+    assert.equal(orchestrator.notices.length, 1, "only the original pause notice");
+    await advanceClockAndWaitForCondition(orchestrator.fakeClock, 2 * PAUSE_RETRY_BASE_MS + 1_000, () => orchestrator.startMessages.length === START_FAILURE_THRESHOLD + 2);
+    assert.equal(orchestrator.startMessages.length, START_FAILURE_THRESHOLD + 2, "the doubled try still comes");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a runtime error that needs the owner during a pause's try ends the self-retry: new reason, one notice, no timer", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    const tryLaunch = await pauseAndTry(orchestrator);
+    // The frame a daemon's startup request error sends (Codex / Grok, a login
+    // failing at initialize before any output): a runtime_error activity of
+    // the try's launch with a typed carrier that needs the owner, then
+    // `inactive`; no typed start failure. Older daemons sent no carrier.
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "agent:activity",
+      agentId: "agent-1",
+      launchId: tryLaunch,
+      activity: "error",
+      detail: "Codex is not logged in on this machine.",
+      detailKind: "runtime_error",
+      isHeartbeat: false,
+      runtimeError: {
+        errorClass: "AuthError",
+        errorReason: "auth_failed",
+        fingerprint: "0123456789abcdef",
+        reasonProvenance: "runtime_error_event",
+        requiredAction: "user_reauth",
+      },
+    } as unknown as MachineToServerMessage);
+    await flushMicrotasks();
+
+    const ended = orchestrator.events.filter((e) => e.name === "wake.pause_retry.ended");
+    assert.equal(ended.length, 1);
+    assert.equal(ended[0].attrs.previous_reason, "runtime_start_timeout");
+    assert.equal(ended[0].attrs.reason, "user_reauth");
+    assert.equal((orchestrator as any).pauseRetryTimers.size, 0, "no retry timer left");
+    assert.deepEqual(orchestrator.actionRequiredNotices, [{ agentId: "agent-1", requiredAction: "user_reauth" }]);
+    assert.ok(orchestrator.getRecentLifecycleEvents("agent-1").some((e) => e.detail === "pause_retry_ended"));
+    await advanceClockAndWaitForCondition(orchestrator.fakeClock, 10 * 60 * 60_000, () => false);
+    assert.equal(orchestrator.startMessages.length, START_FAILURE_THRESHOLD + 1, "no more tries");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
 test("task #1221: the block survives a machine reconnect; a message arriving while blocked is refused as a wake, not consumed", async () => {
   const orchestrator = new WakeCrashLoopDeterministicOrchestrator();
   seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1));
@@ -21123,7 +24106,7 @@ test("task #1221: the block survives a machine reconnect; a message arriving whi
 
     // The Computer drops and reconnects; the block is server state, not connection state.
     await orchestrator.registerMachine("machine-1", "server-1", makeFakeWs(2) as never);
-    await flushMicrotasks();
+    await acceptMachineReady(orchestrator, "machine-1");
     await orchestrator.handleMachineMessage("machine-1", crashLoopWake(2));
     await flushMicrotasks();
     assert.equal(orchestrator.startMessages.length, 1, "still blocked after reconnect");
@@ -21139,7 +24122,7 @@ test("task #1221: the block survives a machine reconnect; a message arriving whi
 
 
 
-test("task #1221: an owed catch-up clears only when the start that carried it reports active", async () => {
+test("task #1221: an owed catch-up clears only when the start that carried it reaches runtime ready", async () => {
   const orchestrator = new WakeCrashLoopDeterministicOrchestrator();
   seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1));
   seedActiveAgent(orchestrator, "agent-1", "machine-1");
@@ -21148,13 +24131,17 @@ test("task #1221: an owed catch-up clears only when the start that carried it re
     await breaker.recordStart("agent-1", "launch-a", 1_000);
     await breaker.recordStartFailure("agent-1", { launchId: "launch-a", reason: "model_not_configured", nowMs: 1_500 });
     await breaker.recordStart("agent-1", "launch-b", 2_000, { human: true });
-    // launch-b did not carry it (e.g. the catch-up query failed): active does not clear.
-    await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "active", launchId: "launch-b" } as MachineToServerMessage);
+    // launch-b did not carry it (e.g. the catch-up query failed): its readiness does not clear.
+    await orchestrator.handleMachineMessage("machine-1", { type: "agent:runtime:ready", agentId: "agent-1", launchId: "launch-b" } as MachineToServerMessage);
     await flushMicrotasks();
     assert.equal(await breaker.isCatchupOwed("agent-1"), true);
     await breaker.recordStart("agent-1", "launch-c", 3_000, { human: true });
     await breaker.markCatchupCarried("agent-1", "launch-c");
+    // `active` alone (the process exists) is not progress.
     await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "active", launchId: "launch-c" } as MachineToServerMessage);
+    await flushMicrotasks();
+    assert.equal(await breaker.isCatchupOwed("agent-1"), true, "active is not progress");
+    await orchestrator.handleMachineMessage("machine-1", { type: "agent:runtime:ready", agentId: "agent-1", launchId: "launch-c" } as MachineToServerMessage);
     await flushMicrotasks();
     assert.equal(await breaker.isCatchupOwed("agent-1"), false, "the carrying start came up: delivered");
   } finally {
@@ -21168,6 +24155,12 @@ test("machine disk reports are kept per connection and notify clients only when 
   (orchestrator as unknown as { io: ReturnType<typeof makeFakeServerIO> }).io = makeFakeServerIO(emitted);
   seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1));
   const updates = () => emitted.filter((entry) => entry.event === "machine:updated");
+  const samples: Array<{ name: string; attrs: Record<string, unknown> }> = [];
+  const recordEvent = (orchestrator as any).recordEvent.bind(orchestrator);
+  (orchestrator as any).recordEvent = (name: string, attrs: Record<string, unknown> = {}) => {
+    if (name.startsWith("server.machine.") && name.endsWith("_sample")) samples.push({ name, attrs });
+    return recordEvent(name, attrs);
+  };
 
   await orchestrator.handleMachineMessage("machine-1", { type: "machine:disk_status", availableBytes: 50, totalBytes: 100 });
   assert.deepEqual(await orchestrator.getMachineDiskStatus("machine-1"), { availableBytes: 50, totalBytes: 100 });
@@ -21183,6 +24176,127 @@ test("machine disk reports are kept per connection and notify clients only when 
   await orchestrator.handleMachineMessage("machine-1", { type: "machine:disk_status", availableBytes: 30, totalBytes: 100 });
   assert.equal(updates().length, 2, "clearing the warning notifies again");
   assert.equal(await orchestrator.getMachineDiskStatus("machine-unknown"), null);
+  // Every accepted report is logged for the per-machine history; the impossible one is not.
+  assert.deepEqual(
+    samples.map(({ name, attrs }) => [name, attrs.machine_id, attrs.disk_available_bytes, attrs.disk_total_bytes]),
+    [50, 5, 4, 30].map((available) => ["server.machine.disk_sample", "machine-1", available, 100]),
+  );
+  orchestrator.shutdown();
+});
+
+test("machine memory reports are kept per connection, ignore impossible values and push nothing to clients", async () => {
+  const orchestrator = new DeterministicAgentOrchestrator();
+  const emitted: Array<{ room: string; event: string; payload: unknown }> = [];
+  (orchestrator as unknown as { io: ReturnType<typeof makeFakeServerIO> }).io = makeFakeServerIO(emitted);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1));
+  const samples: Array<{ name: string; attrs: Record<string, unknown> }> = [];
+  const recordEvent = (orchestrator as any).recordEvent.bind(orchestrator);
+  (orchestrator as any).recordEvent = (name: string, attrs: Record<string, unknown> = {}) => {
+    if (name.startsWith("server.machine.") && name.endsWith("_sample")) samples.push({ name, attrs });
+    return recordEvent(name, attrs);
+  };
+
+  assert.equal(await orchestrator.getMachineMemoryStatus("machine-1"), null, "nothing until the Computer reports");
+  await orchestrator.handleMachineMessage("machine-1", { type: "machine:memory_status", availableBytes: 12, totalBytes: 16 });
+  assert.deepEqual(await orchestrator.getMachineMemoryStatus("machine-1"), { availableBytes: 12, totalBytes: 16 });
+  await orchestrator.handleMachineMessage("machine-1", { type: "machine:memory_status", availableBytes: 20, totalBytes: 16 });
+  assert.deepEqual(await orchestrator.getMachineMemoryStatus("machine-1"), { availableBytes: 12, totalBytes: 16 }, "an impossible report is ignored");
+  await orchestrator.handleMachineMessage("machine-1", { type: "machine:memory_status", availableBytes: 3, totalBytes: 16 });
+  assert.deepEqual(await orchestrator.getMachineMemoryStatus("machine-1"), { availableBytes: 3, totalBytes: 16 });
+  assert.equal(emitted.filter((entry) => entry.event === "machine:updated").length, 0);
+  assert.equal(await orchestrator.getMachineMemoryStatus("machine-unknown"), null);
+  // Every accepted report is logged for the per-machine history; the impossible one is not.
+  assert.deepEqual(
+    samples.map(({ name, attrs }) => [name, attrs.machine_id, attrs.memory_available_bytes, attrs.memory_total_bytes]),
+    [12, 3].map((available) => ["server.machine.memory_sample", "machine-1", available, 16]),
+  );
+  orchestrator.shutdown();
+});
+
+test("task #34: a Computer's installer repair hint is kept per connection, ignores unknown reasons, and notifies clients when it changes", async () => {
+  const orchestrator = new DeterministicAgentOrchestrator();
+  const emitted: Array<{ room: string; event: string; payload: unknown }> = [];
+  (orchestrator as unknown as { io: ReturnType<typeof makeFakeServerIO> }).io = makeFakeServerIO(emitted);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1));
+  const updates = () => emitted.filter((entry) => entry.event === "machine:updated").length;
+
+  assert.equal(await orchestrator.getMachineInstallerRepairHint("machine-1"), null, "never reported: no hint");
+  await orchestrator.handleMachineMessage("machine-1", { type: "machine:installer_repair_hint", hint: { reason: "unrecovered_operation" } });
+  assert.deepEqual(await orchestrator.getMachineInstallerRepairHint("machine-1"), { reason: "unrecovered_operation" });
+  await orchestrator.handleMachineMessage("machine-1", { type: "machine:installer_repair_hint", hint: { reason: "unrecovered_operation" } });
+  assert.equal(updates(), 1, "an unchanged report is not news");
+  // A reason this server does not know (a newer Computer) is not shown.
+  await orchestrator.handleMachineMessage("machine-1", { type: "machine:installer_repair_hint", hint: { reason: "from_the_future" } } as unknown as MachineToServerMessage);
+  assert.equal(await orchestrator.getMachineInstallerRepairHint("machine-1"), null);
+  await orchestrator.handleMachineMessage("machine-1", { type: "machine:installer_repair_hint", hint: null });
+  assert.equal(await orchestrator.getMachineInstallerRepairHint("machine-1"), null);
+  assert.equal(updates(), 2);
+  assert.equal(await orchestrator.getMachineInstallerRepairHint("machine-unknown"), null);
+  orchestrator.shutdown();
+});
+
+test("task #34: a ready without the installer repair hint clears one reported earlier, in memory and in the replica meta", async () => {
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+  const meta = (orchestrator as unknown as { replicaStateStore: { machineMeta: Map<string, { installerRepairHint?: string | null }> } }).replicaStateStore.machineMeta;
+
+  await orchestrator.handleMachineMessage("machine-1", { type: "machine:installer_repair_hint", hint: { reason: "unrecovered_operation" } });
+  await flushMicrotasks();
+  assert.equal(meta.get("machine-1")?.installerRepairHint, JSON.stringify({ reason: "unrecovered_operation" }));
+
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "ready",
+    capabilities: [],
+    runtimes: [],
+    daemonVersion: "1.0.0",
+    computerVersion: "1.0.62",
+    runningAgents: [],
+  } as MachineToServerMessage);
+  await flushMicrotasks();
+  assert.equal(await orchestrator.getMachineInstallerRepairHint("machine-1"), null);
+  assert.ok(meta.get("machine-1") && "installerRepairHint" in meta.get("machine-1")!, "the ready wrote the field");
+  assert.equal(meta.get("machine-1")?.installerRepairHint, null);
+  orchestrator.shutdown();
+});
+
+test("ready.upgradeScope: a refusal is stored in memory and in the replica meta; the next ready replaces it, and one without it clears it", async () => {
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+  const meta = (orchestrator as unknown as { replicaStateStore: { machineMeta: Map<string, { upgradeScope?: string | null }> } }).replicaStateStore.machineMeta;
+  const ready = (extra: Record<string, unknown>) => orchestrator.handleMachineMessage("machine-1", {
+    type: "ready",
+    capabilities: [],
+    runtimes: [],
+    daemonVersion: "1.0.0",
+    computerVersion: "1.0.62",
+    runningAgents: [],
+    ...extra,
+  } as MachineToServerMessage);
+  const REFUSAL = { ok: false, reason: "Failed to start transient scope unit: Access denied" } as const;
+
+  assert.equal(await orchestrator.getMachineUpgradeScope("machine-1"), null, "never reported: unknown");
+  await ready({ upgradeScope: REFUSAL });
+  await flushMicrotasks();
+  assert.deepEqual(await orchestrator.getMachineUpgradeScope("machine-1"), REFUSAL);
+  assert.equal(meta.get("machine-1")?.upgradeScope, JSON.stringify(REFUSAL));
+
+  // Anything but an explicit refusal is unknown.
+  await ready({ upgradeScope: { ok: true } });
+  await flushMicrotasks();
+  assert.equal(await orchestrator.getMachineUpgradeScope("machine-1"), null);
+
+  await ready({ upgradeScope: { ok: false, reason: `line one\n${"x".repeat(400)}` } });
+  await flushMicrotasks();
+  const bounded = await orchestrator.getMachineUpgradeScope("machine-1");
+  assert.ok(bounded && bounded.reason.length <= 200 && !bounded.reason.includes("\n"), "the reason is one bounded line");
+
+  // After an upgrade (or a probe that could not run) the ready carries nothing: cleared.
+  await ready({});
+  await flushMicrotasks();
+  assert.equal(await orchestrator.getMachineUpgradeScope("machine-1"), null);
+  assert.ok(meta.get("machine-1") && "upgradeScope" in meta.get("machine-1")!, "the ready wrote the field");
+  assert.equal(meta.get("machine-1")?.upgradeScope, null);
+  assert.equal(await orchestrator.getMachineUpgradeScope("machine-unknown"), null);
   orchestrator.shutdown();
 });
 
@@ -21557,10 +24671,11 @@ class RepeatedReadyWakeOrchestrator extends ReadyReconcileDeterministicOrchestra
 }
 
 function seedInboxWake(orchestrator: AgentOrchestrator, agentId: string, seq: number) {
-  (orchestrator as any).agentInboxes.set(agentId, { inbox: [makeAgentMessage(`wake ${seq}`, seq)], pendingReceive: null });
+  localInboxesForTest(orchestrator).clear(agentId);
+  orchestrator.deliverToLocalInbox(agentId, makeAgentMessage(`wake ${seq}`, seq));
 }
 function inboxLength(orchestrator: AgentOrchestrator, agentId: string): number {
-  return (orchestrator as any).agentInboxes.get(agentId)?.inbox.length ?? 0;
+  return localInboxesForTest(orchestrator).snapshot(agentId)?.messages.length ?? 0;
 }
 
 test("task #1268: pending then complete ready wakes a pending-inbox agent exactly once (the started wake drains the inbox entry)", async () => {
@@ -21740,8 +24855,8 @@ test("task #1268 (archer): a complete ready whose inventory write has not conver
   other.shutdown();
 });
 
-test("ready persists a known deviceClass and stores null for an unknown or missing one", async () => {
-  const persisted: Array<string | null | undefined> = [];
+test("ready persists validated host facts and stores null for unknown or missing ones", async () => {
+  const persisted: unknown[] = [];
   const orchestrator = new (class extends ReadyReconcileDeterministicOrchestrator {
     protected override async persistMachineCapabilities(
       _machineId: string,
@@ -21749,24 +24864,35 @@ test("ready persists a known deviceClass and stores null for an unknown or missi
       _hostname?: string,
       _os?: string,
       _daemonVersion?: string | null,
-      deviceClass?: string | null,
+      host?: unknown,
     ) {
-      persisted.push(deviceClass);
+      persisted.push(host);
     }
   })();
   seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
 
-  for (const deviceClass of ["mini", "toaster", undefined]) {
+  const reports = [
+    { deviceClass: "vm", hostProvider: "hetzner", osRelease: " Ubuntu 26.04 ", osId: "ubuntu", osIdLike: ["debian"], installKind: "sea", nodeOnPath: true },
+    { deviceClass: "container", hostProvider: "tencent", osRelease: "x".repeat(65), osId: "Ubuntu", osIdLike: ["ok", "Bad Id", 7, "a", "b", "c"], installKind: "electron", nodeOnPath: false },
+    { deviceClass: "toaster", hostProvider: "__proto__", osRelease: "Bad\u0007Name", osId: "x".repeat(33), osIdLike: "debian", installKind: "unknown", nodeOnPath: "yes" },
+    {},
+  ];
+  for (const facts of reports) {
     await orchestrator.handleMachineMessage("machine-1", {
       type: "ready",
       runtimes: ["codex"],
       daemonVersion: "1.0.0",
       runningAgents: [],
-      ...(deviceClass ? { deviceClass } : {}),
+      ...facts,
     } as MachineToServerMessage);
   }
 
-  assert.deepEqual(persisted, ["mini", null, null]);
+  assert.deepEqual(persisted, [
+    { deviceClass: "vm", hostProvider: "hetzner", osRelease: "Ubuntu 26.04", osId: "ubuntu", osIdLike: ["debian"], installKind: "sea", nodeOnPath: true },
+    { deviceClass: "container", hostProvider: null, osRelease: null, osId: null, osIdLike: ["ok", "a", "b", "c"], installKind: "electron", nodeOnPath: false },
+    { deviceClass: null, hostProvider: null, osRelease: null, osId: null, osIdLike: null, installKind: null, nodeOnPath: null },
+    { deviceClass: null, hostProvider: null, osRelease: null, osId: null, osIdLike: null, installKind: null, nodeOnPath: null },
+  ]);
   orchestrator.shutdown();
 });
 
@@ -21938,4 +25064,3853 @@ test("a batch of only subagent events does not refold the parent's turns", async
   ]), "server-1");
   assert.equal(orchestrator.refoldWindows.length, refolds + 1);
   orchestrator.shutdown();
+});
+
+class VersionFloorOrchestrator extends LaunchGuardDeterministicAgentOrchestrator {
+  readonly delivered: string[] = [];
+  readonly events: Array<[string, Record<string, unknown>]> = [];
+  floorEnv: { minVersion: string; enforceAt: string | null } | null = { minVersion: "1.0.60", enforceAt: "2026-01-01T00:00:00.000Z" };
+  enforcement = true;
+
+  constructor() {
+    super();
+    this.computerVersionFloor = new ComputerVersionFloor(() => this.floorEnv, async () => this.enforcement);
+    const recordEvent = (this as any).recordEvent.bind(this);
+    (this as any).recordEvent = (name: string, attrs: Record<string, unknown> = {}) => {
+      this.events.push([name, attrs]);
+      return recordEvent(name, attrs);
+    };
+  }
+
+  protected override async sendToMachine(machineId: string, msg: ServerToMachineMessage): Promise<boolean> {
+    if (msg.type === "agent:deliver") this.delivered.push(msg.agentId);
+    return super.sendToMachine(machineId, msg);
+  }
+
+  async connectAt(version: string | null) {
+    const conn = (this as any).machineConnections.get("machine-1");
+    conn.computerVersion = version;
+    await (this as any).refreshMachineVersionGate("machine-1", conn, "ready");
+    return conn;
+  }
+
+  deliver(seq: number) {
+    return (this as any).sendAgentDeliveryWithAckRetry("machine-1", {
+      type: "agent:deliver",
+      agentId: "agent-1",
+      seq,
+      deliveryId: `delivery-${seq}`,
+      message: { message_id: `m-${seq}`, channel_id: "channel-1", seq, content: "hi" },
+    }, "test delivery");
+  }
+
+  heldDeliveries() {
+    return [...(this as any).pendingAgentDeliveryAcks.values()].filter((pending: any) => pending.parkedReason === "computer_version_held").length;
+  }
+}
+
+test("version floor: past a raised floor's deadline an older Computer gets no agent start or delivery; its rollout flag lifts it", async () => {
+  const orchestrator = new VersionFloorOrchestrator();
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1));
+  const conn = await orchestrator.connectAt("1.0.55");
+  assert.deepEqual(conn.versionGate, { reason: "computer_version_unsupported", minVersion: "1.0.60", enforcedAt: "2026-01-01T00:00:00.000Z", enforced: true });
+  assert.equal(orchestrator.events.filter(([name]) => name === "server.computer.version_gate.enforced").length, 1);
+
+  assert.deepEqual(await orchestrator.startAgent("agent-1", { control: "human_start" }), { outcome: "skipped", reason: "computer_version_unsupported" });
+  assert.equal(orchestrator.startMessages.length, 0, "not even a manual start runs");
+  assert.equal(await orchestrator.deliver(1), false);
+  assert.deepEqual(orchestrator.delivered, [], "the delivery is held, not sent");
+  assert.equal(orchestrator.heldDeliveries(), 1, "and kept for after the upgrade");
+  const parked = orchestrator.events.filter(([name]) => name === "server.agent.delivery.parked");
+  assert.equal(parked.length, 1, "the park is visible in traces (#proj-o11y:#19)");
+  assert.equal(parked[0]?.[1].reason, "computer_version_held");
+  assert.equal(parked[0]?.[1].seq, 1);
+
+  orchestrator.enforcement = false;
+  (orchestrator as any).computerVersionFloor = new ComputerVersionFloor(() => orchestrator.floorEnv, async () => orchestrator.enforcement);
+  await (orchestrator as any).sweepComputerVersionGates();
+  assert.equal(conn.versionGate.enforced, false, "a hint again");
+  const lifted = orchestrator.events.find(([name]) => name === "server.computer.version_gate.lifted");
+  assert.equal(lifted?.[1].lifted_by, "policy");
+  assert.equal(lifted?.[1].held_agents, 1);
+  assert.equal((await orchestrator.startAgent("agent-1")).outcome, "dispatched");
+
+  // The flag never lifts the built-in floor.
+  assert.equal((await orchestrator.connectAt("1.0.40")).versionGate.enforced, true);
+  assert.equal(await orchestrator.isMachineAgentWorkHeld("machine-1"), true);
+  orchestrator.shutdown();
+});
+
+test("version floor: no version is held as unknown; at the floor or before a raised floor's deadline nothing is held; without env or flag the built-in 1.0.53 floor holds", async () => {
+  const orchestrator = new VersionFloorOrchestrator();
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1));
+  assert.equal((await orchestrator.connectAt(null)).versionGate.reason, "computer_version_unknown");
+  assert.equal(await orchestrator.isMachineAgentWorkHeld("machine-1"), true);
+
+  assert.equal((await orchestrator.connectAt("1.0.60")).versionGate, null);
+  assert.equal(await orchestrator.isMachineAgentWorkHeld("machine-1"), false);
+
+  orchestrator.floorEnv = { minVersion: "1.0.60", enforceAt: "2999-01-01T00:00:00.000Z" };
+  assert.equal((await orchestrator.connectAt("1.0.55")).versionGate.enforced, false, "before the deadline: hint only");
+  assert.equal(await orchestrator.deliver(2), true);
+  assert.deepEqual(orchestrator.delivered, ["agent-1"]);
+
+  orchestrator.floorEnv = null;
+  orchestrator.enforcement = false;
+  assert.deepEqual((await orchestrator.connectAt("1.0.52")).versionGate, { reason: "computer_version_unsupported", minVersion: "1.0.53", enforcedAt: null, enforced: true });
+  assert.equal(await orchestrator.isMachineAgentWorkHeld("machine-1"), true);
+  assert.equal((await orchestrator.connectAt("1.0.53")).versionGate, null);
+  assert.equal(await orchestrator.isMachineAgentWorkHeld("machine-1"), false);
+  orchestrator.shutdown();
+});
+
+// ─── task #17: runtime login events reach only the person who started the login ───
+function fakeIo() {
+  const emitted: Array<{ room: string; event: string; payload: unknown }> = [];
+  return {
+    emitted,
+    io: { to: (room: string) => legacyAudienceOnly(room, { emit: (event: string, payload: unknown) => { emitted.push({ room, event, payload }); return true; } }) },
+  };
+}
+
+test("task #17: a Computer's login events and result go to the person who started it, and only for its own login", async () => {
+  const { __clearRuntimeAuthLocalStoreForTests, runtimeAuthService } = await import("./runtimeAuthService");
+  __clearRuntimeAuthLocalStoreForTests();
+  const orchestrator = new RuntimeAccountUsageBoundaryDeterministicOrchestrator();
+  orchestrator.seedRuntimeUsageConnection("auth-computer", "computer");
+  orchestrator.attachedByMachine.set("auth-computer", "user-attacher");
+  orchestrator.seedRuntimeUsageConnection("other-computer", "computer");
+  orchestrator.attachedByMachine.set("other-computer", "user-other");
+  const { io, emitted } = fakeIo();
+  orchestrator.setIO(io as never);
+  try {
+    const started = await runtimeAuthService.startLogin({ serverId: "server-1", machineId: "auth-computer", runtime: "claude", userId: "user-starter" });
+    assert.ok(started.kind === "started");
+    const { loginId } = started.session;
+
+    // Another Computer cannot speak for this login.
+    await orchestrator.handleMachineMessage("other-computer", {
+      type: "machine:runtime_auth:login:event", loginId, event: { kind: "auth_url", url: "https://claude.ai/oauth/x" },
+    } as MachineToServerMessage);
+    assert.equal(emitted.length, 0, "nothing relayed for another Computer's message");
+
+    await orchestrator.handleMachineMessage("auth-computer", {
+      type: "machine:runtime_auth:login:event", loginId, event: { kind: "auth_url", url: "https://claude.ai/oauth/x" },
+    } as MachineToServerMessage);
+    assert.deepEqual(emitted.map((entry) => [entry.room, entry.event]), [["user:user-starter", "runtime_auth:login:event"]]);
+
+    // #oar-raft:#52: a sign-in asks the Computer for fresh usage at once.
+    const usageRefreshes: Array<[string, string, string]> = [];
+    (orchestrator as unknown as { requestRuntimeAccountUsageRefresh: (machineId: string, provider: string, reason: string) => Promise<boolean> })
+      .requestRuntimeAccountUsageRefresh = async (machineId, provider, reason) => {
+        usageRefreshes.push([machineId, provider, reason]);
+        return true;
+      };
+    await orchestrator.handleMachineMessage("auth-computer", {
+      type: "machine:runtime_auth:login:result", loginId, result: { kind: "logged_in" },
+    } as MachineToServerMessage);
+    assert.deepEqual(usageRefreshes, [["auth-computer", "claude", "stale_or_missing"]]);
+    assert.deepEqual(emitted.at(-1)?.room, "user:user-starter");
+    assert.equal(emitted.at(-1)?.event, "runtime_auth:login:result");
+    assert.equal(await runtimeAuthService.getSession(loginId), null, "the result ends the login");
+    const next = await runtimeAuthService.startLogin({ serverId: "server-1", machineId: "auth-computer", runtime: "claude", userId: "user-starter" });
+    assert.equal(next.kind, "started", "the runtime is free again");
+
+    // #triage:#678: Antigravity is manual-only — a sign-in must not fire `stale_or_missing`
+    // even when the Computer advertises Antigravity usage capability.
+    const authConn = (orchestrator as unknown as { machineConnections: Map<string, { capabilities: Set<string> }> }).machineConnections.get("auth-computer")!;
+    authConn.capabilities = new Set([DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY]);
+    const agyStarted = await runtimeAuthService.startLogin({ serverId: "server-1", machineId: "auth-computer", runtime: "antigravity", userId: "user-starter" });
+    assert.ok(agyStarted.kind === "started");
+    await orchestrator.handleMachineMessage("auth-computer", {
+      type: "machine:runtime_auth:login:result", loginId: agyStarted.session.loginId, result: { kind: "logged_in" },
+    } as MachineToServerMessage);
+    assert.deepEqual(usageRefreshes, [["auth-computer", "claude", "stale_or_missing"]], "antigravity login skips automatic stale_or_missing usage refresh");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+// #proj-raft-computer:#46 stop-gap: a successful web sign-in lifts the
+// sign-in pause of the agents on that Computer's shared login for that
+// runtime, exactly as a runtime config change lifts a pause, and nothing else.
+test("#proj-raft-computer:#46: a successful sign-in lifts only the sign-in pause of agents on that Computer's shared login for that runtime", async () => {
+  const { __clearRuntimeAuthLocalStoreForTests, runtimeAuthService } = await import("./runtimeAuthService");
+  __clearRuntimeAuthLocalStoreForTests();
+  const agentsByMachine: Record<string, Array<{ id: string; runtime: string; model: string; envVars: Record<string, string> | null; runtimeConfig: null; reasoningEffort: null }>> = {
+    "auth-computer": [
+      { id: "shared-codex", runtime: "codex", model: "gpt-5.5", envVars: null, runtimeConfig: null, reasoningEffort: null },
+      { id: "own-codex-home", runtime: "codex", model: "gpt-5.5", envVars: { CODEX_HOME: "/srv/codex-agent" }, runtimeConfig: null, reasoningEffort: null },
+      { id: "shared-claude", runtime: "claude", model: "sonnet", envVars: null, runtimeConfig: null, reasoningEffort: null },
+      { id: "model-access", runtime: "codex", model: "gpt-5.5", envVars: null, runtimeConfig: null, reasoningEffort: null },
+    ],
+    "other-computer": [
+      { id: "other-machine-codex", runtime: "codex", model: "gpt-5.5", envVars: null, runtimeConfig: null, reasoningEffort: null },
+    ],
+  };
+  class SignInOrchestrator extends RuntimeAccountUsageBoundaryDeterministicOrchestrator {
+    readonly sentToMachine: ServerToMachineMessage[] = [];
+    protected override async loadAgentsForReadyReconcile(machineId: string) {
+      return (agentsByMachine[machineId] ?? []) as never;
+    }
+    protected override async sendToMachine(_machineId: string, msg: ServerToMachineMessage): Promise<boolean> {
+      this.sentToMachine.push(msg);
+      return true;
+    }
+    override sendToLocalMachine(_machineId: string, msg: ServerToMachineMessage): boolean {
+      this.sentToMachine.push(msg);
+      return true;
+    }
+  }
+  const orchestrator = new SignInOrchestrator();
+  orchestrator.seedRuntimeUsageConnection("auth-computer", "computer");
+  orchestrator.attachedByMachine.set("auth-computer", "user-attacher");
+  orchestrator.setIO(fakeIo().io as never);
+  const breaker = (orchestrator as unknown as { wakeCrashLoopBreaker: WakeCrashLoopBreaker }).wakeCrashLoopBreaker;
+  const blocks: Record<string, "user_reauth" | "user_model_access"> = {
+    "shared-codex": "user_reauth", "own-codex-home": "user_reauth", "shared-claude": "user_reauth", "model-access": "user_model_access", "other-machine-codex": "user_reauth",
+  };
+  for (const [agentId, reason] of Object.entries(blocks)) {
+    await breaker.recordStart(agentId, `launch-${agentId}`, 1_000);
+    await breaker.recordActionRequired(agentId, { launchId: `launch-${agentId}`, reason, fingerprint: "f", nowMs: 1_500 });
+  }
+  const held = async () => Object.fromEntries(await Promise.all(Object.keys(blocks).map(async (agentId) => [agentId, await breaker.automaticWakeHold(agentId, 2_000).then((hold) => (hold?.kind === "blocked" ? hold.reason : hold?.kind ?? null))])));
+  const signIn = async (result: unknown) => {
+    const started = await runtimeAuthService.startLogin({ serverId: "server-1", machineId: "auth-computer", runtime: "codex", userId: "user-starter" });
+    assert.ok(started.kind === "started");
+    await orchestrator.handleMachineMessage("auth-computer", { type: "machine:runtime_auth:login:result", loginId: started.session.loginId, result } as MachineToServerMessage);
+  };
+  try {
+    await signIn({ kind: "failed", reason: "interaction_failed" });
+    await signIn({ kind: "cancelled" });
+    assert.deepEqual(await held(), blocks, "a sign-in that did not succeed lifts nothing");
+
+    await signIn({ kind: "logged_in" });
+    assert.deepEqual(await held(), { ...blocks, "shared-codex": null });
+    assert.deepEqual(orchestrator.sentToMachine.map((msg) => msg.type), [], "nothing is started: the next wake starts the agent");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("task #17: a status report is kept only from an attached Computer, and the server room gets a content-free hint", async () => {
+  const { __clearRuntimeAuthLocalStoreForTests, runtimeAuthService } = await import("./runtimeAuthService");
+  __clearRuntimeAuthLocalStoreForTests();
+  const orchestrator = new RuntimeAccountUsageBoundaryDeterministicOrchestrator();
+  orchestrator.seedRuntimeUsageConnection("unattached", "computer");
+  orchestrator.seedRuntimeUsageConnection("attached", "computer");
+  orchestrator.attachedByMachine.set("attached", "user-1");
+  const { io, emitted } = fakeIo();
+  orchestrator.setIO(io as never);
+  const report = { collectedAt: "2026-10-20T00:00:00.000Z", runtimes: { claude: { kind: "logged_in", account: { maskedLabel: "a***@example.com" } }, qoder: { kind: "logged_out" } } };
+  // A newer Computer's runtime this server does not know is dropped, not the whole report.
+  const fromNewerComputer = { ...report, runtimes: { ...report.runtimes, someFutureRuntime: { kind: "logged_in" } } };
+  try {
+    await orchestrator.handleMachineMessage("unattached", { type: "machine:runtime_auth:status", report } as MachineToServerMessage);
+    assert.equal(await runtimeAuthService.getStatus("unattached"), null);
+    await orchestrator.handleMachineMessage("attached", { type: "machine:runtime_auth:status", report: fromNewerComputer } as MachineToServerMessage);
+    assert.deepEqual(await runtimeAuthService.getStatus("attached"), report);
+    assert.deepEqual(emitted, [{ room: "server:server-1", event: "machine:runtime_auth:updated", payload: { machineId: "attached" } }]);
+    assert.ok(!JSON.stringify(emitted).includes("example.com"), "no account in the broadcast");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("Upgrade on the web: a report's `upgradable` is kept apart, so the stored status stays what an older replica's strict schema reads", async () => {
+  const { __clearRuntimeAuthLocalStoreForTests, runtimeAuthService } = await import("./runtimeAuthService");
+  const { runtimeAuthStatusReportSchema } = await import("@botiverse/raft-shared");
+  __clearRuntimeAuthLocalStoreForTests();
+  const orchestrator = new RuntimeAccountUsageBoundaryDeterministicOrchestrator();
+  orchestrator.seedRuntimeUsageConnection("upgradable-computer", "computer");
+  orchestrator.attachedByMachine.set("upgradable-computer", "user-1");
+  const { io } = fakeIo();
+  orchestrator.setIO(io as never);
+  const status = { collectedAt: "2026-11-16T00:00:00.000Z", runtimes: { claude: { kind: "logged_out" } } };
+  try {
+    await orchestrator.handleMachineMessage("upgradable-computer", {
+      type: "machine:runtime_auth:status",
+      report: { ...status, upgradable: ["claude", "someFutureRuntime"] },
+    } as MachineToServerMessage);
+    const stored = await runtimeAuthService.getStatus("upgradable-computer");
+    assert.deepEqual(stored, status, "no `upgradable` in the stored status");
+    // What a replica from before this field reads: the schema without `upgradable`, strict.
+    assert.ok(runtimeAuthStatusReportSchema.omit({ upgradable: true }).safeParse(stored).success);
+    assert.deepEqual(await runtimeAuthService.getUpgradable("upgradable-computer"), ["claude"], "an unknown runtime is dropped");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("Upgrade on the web: a report's `updates` is kept apart too, and a later report without it clears it", async () => {
+  const { __clearRuntimeAuthLocalStoreForTests, runtimeAuthService } = await import("./runtimeAuthService");
+  const { runtimeAuthStatusReportSchema } = await import("@botiverse/raft-shared");
+  __clearRuntimeAuthLocalStoreForTests();
+  const orchestrator = new RuntimeAccountUsageBoundaryDeterministicOrchestrator();
+  orchestrator.seedRuntimeUsageConnection("updates-computer", "computer");
+  orchestrator.attachedByMachine.set("updates-computer", "user-1");
+  const { io } = fakeIo();
+  orchestrator.setIO(io as never);
+  const status = { collectedAt: "2026-11-18T00:00:00.000Z", runtimes: { claude: { kind: "logged_out" } } };
+  const check = { kind: "ok", installed: "2.0.5", latest: "2.0.6", updateAvailable: true, checkedAt: "2026-11-18T00:00:00.000Z" };
+  try {
+    await orchestrator.handleMachineMessage("updates-computer", {
+      type: "machine:runtime_auth:status",
+      report: { ...status, upgradable: ["claude"], updates: { claude: check, someFutureRuntime: check } },
+    } as MachineToServerMessage);
+    const stored = await runtimeAuthService.getStatus("updates-computer");
+    assert.deepEqual(stored, status, "no `updates` in the stored status");
+    assert.ok(runtimeAuthStatusReportSchema.omit({ upgradable: true, updates: true }).safeParse(stored).success);
+    assert.deepEqual(await runtimeAuthService.getUpdates("updates-computer"), { claude: check }, "an unknown runtime is dropped");
+
+    await orchestrator.handleMachineMessage("updates-computer", {
+      type: "machine:runtime_auth:status",
+      report: { ...status, upgradable: ["claude"] },
+    } as MachineToServerMessage);
+    assert.deepEqual(await runtimeAuthService.getUpdates("updates-computer"), {}, "a Computer that no longer checks says nothing");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("Install on the web: a report's `installable` is kept apart, so the stored status stays what an older replica's strict schema reads", async () => {
+  const { __clearRuntimeAuthLocalStoreForTests, runtimeAuthService } = await import("./runtimeAuthService");
+  const { runtimeAuthStatusReportSchema } = await import("@botiverse/raft-shared");
+  __clearRuntimeAuthLocalStoreForTests();
+  const orchestrator = new RuntimeAccountUsageBoundaryDeterministicOrchestrator();
+  orchestrator.seedRuntimeUsageConnection("installable-computer", "computer");
+  orchestrator.attachedByMachine.set("installable-computer", "user-1");
+  const { io } = fakeIo();
+  orchestrator.setIO(io as never);
+  const status = { collectedAt: "2026-11-17T00:00:00.000Z", runtimes: { grok: { kind: "unavailable", reason: "not_installed" } } };
+  try {
+    await orchestrator.handleMachineMessage("installable-computer", {
+      type: "machine:runtime_auth:status",
+      report: { ...status, installable: ["grok", "someFutureRuntime"] },
+    } as MachineToServerMessage);
+    const stored = await runtimeAuthService.getStatus("installable-computer");
+    assert.deepEqual(stored, status, "no `installable` in the stored status");
+    // What a replica from before this field reads: the schema without `upgradable` and `installable`, strict.
+    assert.ok(runtimeAuthStatusReportSchema.omit({ upgradable: true, installable: true }).safeParse(stored).success);
+    assert.deepEqual(await runtimeAuthService.getInstallable("installable-computer"), ["grok"], "an unknown runtime is dropped");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("#oar-raft:#42: logged_out.lastAccount is kept apart from the stored status so older replicas keep reading it, and cleared when absent", async () => {
+  const { __clearRuntimeAuthLocalStoreForTests, runtimeAuthService } = await import("./runtimeAuthService");
+  __clearRuntimeAuthLocalStoreForTests();
+  const orchestrator = new RuntimeAccountUsageBoundaryDeterministicOrchestrator();
+  orchestrator.seedRuntimeUsageConnection("last-account-computer", "computer");
+  orchestrator.attachedByMachine.set("last-account-computer", "user-1");
+  const { io } = fakeIo();
+  orchestrator.setIO(io as never);
+  const collectedAt = "2026-11-20T12:00:00.000Z";
+  try {
+    await orchestrator.handleMachineMessage("last-account-computer", {
+      type: "machine:runtime_auth:status",
+      report: {
+        collectedAt,
+        runtimes: {
+          claude: { kind: "logged_out", lastAccount: { maskedLabel: "a****@example.com" } },
+          codex: { kind: "logged_out" },
+        },
+      },
+    } as MachineToServerMessage);
+    const stored = await runtimeAuthService.getStatus("last-account-computer");
+    assert.deepEqual(stored, {
+      collectedAt,
+      runtimes: { claude: { kind: "logged_out" }, codex: { kind: "logged_out" } },
+    }, "stored status has no lastAccount, staying valid for older replicas");
+    assert.deepEqual(await runtimeAuthService.getLastAccounts("last-account-computer"), {
+      collectedAt,
+      runtimes: { claude: { maskedLabel: "a****@example.com" } },
+    });
+
+    // A later report after re-login or explicit logout without lastAccount clears the side record.
+    await orchestrator.handleMachineMessage("last-account-computer", {
+      type: "machine:runtime_auth:status",
+      report: { collectedAt: "2026-11-20T12:05:00.000Z", runtimes: { claude: { kind: "logged_out" } } },
+    } as MachineToServerMessage);
+    assert.equal(await runtimeAuthService.getLastAccounts("last-account-computer"), null);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("task #17: a Computer's disconnect ends its running logins and tells the person who started each", async () => {
+  const { __clearRuntimeAuthLocalStoreForTests, runtimeAuthService } = await import("./runtimeAuthService");
+  __clearRuntimeAuthLocalStoreForTests();
+  const orchestrator = new RuntimeAccountUsageBoundaryDeterministicOrchestrator();
+  orchestrator.seedRuntimeUsageConnection("flaky-computer", "computer");
+  orchestrator.attachedByMachine.set("flaky-computer", "user-attacher");
+  const { io, emitted } = fakeIo();
+  orchestrator.setIO(io as never);
+  try {
+    const started = await runtimeAuthService.startLogin({ serverId: "server-1", machineId: "flaky-computer", runtime: "codex", userId: "user-starter", connectionEpochId: "machine:flaky-computer:connection:usage-boundary" });
+    assert.ok(started.kind === "started");
+    await orchestrator.handleMachineDisconnect("flaky-computer");
+    for (let i = 0; i < 20 && !emitted.some((entry) => entry.event === "runtime_auth:login:result"); i += 1) await new Promise((resolve) => setImmediate(resolve));
+    const result = emitted.find((entry) => entry.event === "runtime_auth:login:result");
+    assert.equal(result?.room, "user:user-starter");
+    assert.deepEqual((result?.payload as { result: unknown }).result, { kind: "cancelled" });
+    assert.equal(await runtimeAuthService.getSession(started.session.loginId), null);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+// Tenny (#10487 review): the real send path, local and rerouted, carries the
+// pasted code only in the frame to the Computer: no log line, trace or event.
+test("task #17: a pasted code sent through the real machine send path reaches only the Computer's socket", async () => {
+  const code = "PASTED-CODE-7f3a9c";
+  const { sink, tracer } = makeDeterministicTracer();
+  const orchestrator = new RuntimeAccountUsageBoundaryDeterministicOrchestrator(undefined, undefined, tracer);
+  orchestrator.seedRuntimeUsageConnection("code-computer", "computer");
+  const events: unknown[] = [];
+  const recorder = orchestrator as unknown as { recordEvent: (name: string, attrs?: Record<string, unknown>) => unknown };
+  const recordEvent = recorder.recordEvent.bind(orchestrator);
+  recorder.recordEvent = (name, attrs = {}) => {
+    events.push({ name, attrs });
+    return recordEvent(name, attrs);
+  };
+  const written: string[] = [];
+  const originals = { log: console.log, info: console.info, warn: console.warn, error: console.error, debug: console.debug, out: process.stdout.write, err: process.stderr.write };
+  for (const method of ["log", "info", "warn", "error", "debug"] as const) console[method] = (...args: unknown[]) => { written.push(args.map(String).join(" ")); };
+  process.stdout.write = ((chunk: unknown) => { written.push(String(chunk)); return true; }) as typeof process.stdout.write;
+  process.stderr.write = ((chunk: unknown) => { written.push(String(chunk)); return true; }) as typeof process.stderr.write;
+  const message = { type: "machine:runtime_auth:login:code" as const, loginId: "rtl_x" as never, code };
+  const ws = (orchestrator as unknown as { machineConnections: Map<string, { ws: { sent: string[] } }> }).machineConnections.get("code-computer")!.ws;
+  try {
+    await orchestrator.sendRuntimeAuthCommand("code-computer", message);
+    // Not connected here: the send is rerouted (no owner found) and fails.
+    await assert.rejects(orchestrator.sendRuntimeAuthCommand("elsewhere", message));
+  } finally {
+    Object.assign(console, { log: originals.log, info: originals.info, warn: originals.warn, error: originals.error, debug: originals.debug });
+    process.stdout.write = originals.out;
+    process.stderr.write = originals.err;
+    orchestrator.shutdown();
+  }
+  assert.ok(ws.sent.some((frame) => frame.includes(code)), "the Computer got the code");
+  assert.ok(written.length > 0, "the failed send did log (its message type)");
+  assert.ok(!written.join("\n").includes(code), "no log line has the code");
+  assert.ok(!JSON.stringify(events).includes(code), "no recorded event has the code");
+  assert.ok(!JSON.stringify([sink.getAllSpans(), sink.getAllLogEvents()]).includes(code), "no trace has the code");
+});
+
+test("task #17: a login with no connection id is left to its TTL, never ended by a disconnect", async () => {
+  const { __clearRuntimeAuthLocalStoreForTests, runtimeAuthService } = await import("./runtimeAuthService");
+  __clearRuntimeAuthLocalStoreForTests();
+  const orchestrator = new RuntimeAccountUsageBoundaryDeterministicOrchestrator();
+  orchestrator.seedRuntimeUsageConnection("unbound", "computer");
+  orchestrator.attachedByMachine.set("unbound", "user-attacher");
+  const { io, emitted } = fakeIo();
+  orchestrator.setIO(io as never);
+  try {
+    const started = await runtimeAuthService.startLogin({ serverId: "server-1", machineId: "unbound", runtime: "claude", userId: "user-starter", connectionEpochId: null });
+    assert.ok(started.kind === "started");
+    await orchestrator.handleMachineDisconnect("unbound");
+    for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(!emitted.some((entry) => entry.event === "runtime_auth:login:result"));
+    assert.ok(await runtimeAuthService.getSession(started.session.loginId), "it cannot be told apart from a newer connection's login");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("task #17: a late disconnect of an older connection leaves a newer connection's login running", async () => {
+  const { __clearRuntimeAuthLocalStoreForTests, runtimeAuthService } = await import("./runtimeAuthService");
+  __clearRuntimeAuthLocalStoreForTests();
+  const orchestrator = new RuntimeAccountUsageBoundaryDeterministicOrchestrator();
+  orchestrator.seedRuntimeUsageConnection("reconnected", "computer");
+  orchestrator.attachedByMachine.set("reconnected", "user-attacher");
+  const { io, emitted } = fakeIo();
+  orchestrator.setIO(io as never);
+  try {
+    const started = await runtimeAuthService.startLogin({ serverId: "server-1", machineId: "reconnected", runtime: "claude", userId: "user-starter", connectionEpochId: "machine:reconnected:connection:newer" });
+    assert.ok(started.kind === "started");
+    await orchestrator.handleMachineDisconnect("reconnected");
+    for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(!emitted.some((entry) => entry.event === "runtime_auth:login:result"));
+    assert.ok(await runtimeAuthService.getSession(started.session.loginId), "the newer connection's login stands");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+// Delivery-time guards for system-app agent events (systemAppDeliveryGuards):
+// the wake on machine ready, the ack retry and the delivery-rejected wake hand a
+// buffered / pending event over again, so each asks its app's guard first.
+async function guardedSystemAppEventFixture(seed: ReturnType<typeof import("../test/integration/seed").createSeed>, mode: "veto" | "throw" = "veto") {
+  const { agents: agentsTable, thirdPartyAgentEvents } = await import("../db/schema");
+  const { buildSystemAppAgentMessage, createSystemAppAgentEvent } = await import("./systemAppAgentEvents");
+  const { registerSystemAppDeliveryGuard } = await import("./systemAppDeliveryGuards");
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const [agent] = await getDb().insert(agentsTable).values({ serverId: server.id, name: `g-${randomUUID().slice(0, 8)}` }).returning();
+  const agentId = agent!.id;
+  const vetoed = await createSystemAppAgentEvent({
+    serverId: server.id, agentId, systemApp: "system.raftbench", summary: "lost access", payload: { allow: false }, ttlMs: 60 * 60_000,
+  });
+  const guardCalls: string[][] = [];
+  const unregister = registerSystemAppDeliveryGuard("system.raftbench", (events) => {
+    guardCalls.push(events.map((event) => event.id));
+    if (mode === "throw") throw new Error("visibility lookup failed");
+    return new Map(events.map((event) => [event.id, event.payload.allow === true]));
+  });
+  const statusOf = async (id: string) =>
+    (await getDb().select({ status: thirdPartyAgentEvents.status }).from(thirdPartyAgentEvents).where(eq(thirdPartyAgentEvents.id, id)))[0]?.status;
+  return { agentId, vetoed, vetoedMessage: buildSystemAppAgentMessage(vetoed), guardCalls, unregister, statusOf };
+}
+
+test("ready reconciliation skips a buffered system-app event its delivery guard vetoes and wakes with the next message", async ({ seed }) => {
+  const g = await guardedSystemAppEventFixture(seed);
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  try {
+    seedActiveAgent(orchestrator, g.agentId, "machine-1");
+    seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+    const next = makeAgentMessage("message while daemon was reconnecting", 7);
+    orchestrator.deliverToLocalInbox(g.agentId, g.vetoedMessage);
+    orchestrator.deliverToLocalInbox(g.agentId, next);
+
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "ready", capabilities: [], runtimes: ["codex"], daemonVersion: "1.0.0", runningAgents: [],
+    } as MachineToServerMessage);
+
+    const starts = orchestrator.sentToMachine.filter((msg) => msg.type === "agent:start");
+    assert.equal(starts.length, 1);
+    assert.deepEqual(starts[0]!.wakeMessage, next, "the vetoed event is not the wake message");
+    assert.equal(localInboxesForTest(orchestrator).snapshot(g.agentId)?.messages.length ?? 0, 0, "and is dropped from the buffer");
+    assert.equal(await g.statusOf(g.vetoed.id), "expired");
+    assert.deepEqual(g.guardCalls, [[g.vetoed.id]]);
+  } finally {
+    g.unregister();
+    orchestrator.shutdown();
+  }
+});
+
+test("ready reconciliation keeps a system-app event its guard withholds (fail closed) buffered and wakes with the next message", async ({ seed }) => {
+  const g = await guardedSystemAppEventFixture(seed, "throw");
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    seedActiveAgent(orchestrator, g.agentId, "machine-1");
+    seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+    const next = makeAgentMessage("message while daemon was reconnecting", 7);
+    orchestrator.deliverToLocalInbox(g.agentId, g.vetoedMessage);
+    orchestrator.deliverToLocalInbox(g.agentId, next);
+
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "ready", capabilities: [], runtimes: ["codex"], daemonVersion: "1.0.0", runningAgents: [],
+    } as MachineToServerMessage);
+
+    const starts = orchestrator.sentToMachine.filter((msg) => msg.type === "agent:start");
+    assert.equal(starts.length, 1);
+    assert.deepEqual(starts[0]!.wakeMessage, next);
+    assert.deepEqual(localInboxesForTest(orchestrator).snapshot(g.agentId)?.messages, [g.vetoedMessage], "withheld, still buffered");
+    assert.equal(await g.statusOf(g.vetoed.id), "queued", "and not expired");
+  } finally {
+    warn.mockRestore();
+    g.unregister();
+    orchestrator.shutdown();
+  }
+});
+
+test("ready reconciliation wakes nothing when the only buffered message is a vetoed system-app event", async ({ seed }) => {
+  const g = await guardedSystemAppEventFixture(seed);
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  try {
+    seedActiveAgent(orchestrator, g.agentId, "machine-1");
+    seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+    orchestrator.deliverToLocalInbox(g.agentId, g.vetoedMessage);
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "ready", capabilities: [], runtimes: ["codex"], daemonVersion: "1.0.0", runningAgents: [],
+    } as MachineToServerMessage);
+    assert.equal(orchestrator.sentToMachine.filter((msg) => msg.type === "agent:start").length, 0);
+    assert.equal(await g.statusOf(g.vetoed.id), "expired");
+  } finally {
+    g.unregister();
+    orchestrator.shutdown();
+  }
+});
+
+function guardedDeliver(g: Awaited<ReturnType<typeof guardedSystemAppEventFixture>>) {
+  const deliver = { type: "agent:deliver" as const, agentId: g.agentId, seq: 0, deliveryId: `guard-${g.vetoed.id}`, message: g.vetoedMessage };
+  return { deliver, key: `delivery:${deliver.deliveryId}` };
+}
+
+test("the ack retry does not re-send a system-app event its delivery guard vetoes", async ({ seed }) => {
+  const g = await guardedSystemAppEventFixture(seed);
+  const { deliver, key } = guardedDeliver(g);
+  const orchestrator = new DeterministicAgentOrchestrator();
+  const ws = makeFakeWs(1);
+  try {
+    seedActiveAgent(orchestrator, g.agentId, "machine-1");
+    seedMachineConnection(orchestrator, "machine-1", ws);
+    (orchestrator as any).trackPendingAgentDeliveryAck("machine-1", deliver, { scheduleTimeout: false });
+    assert.ok((orchestrator as any).pendingAgentDeliveryAcks.has(key));
+    await (orchestrator as any).retryPendingAgentDelivery(key, "register");
+    assert.equal((orchestrator as any).pendingAgentDeliveryAcks.has(key), false, "dropped, not re-sent");
+    assert.equal(ws.sent.filter((raw) => raw.includes(g.vetoed.id)).length, 0);
+    assert.equal(await g.statusOf(g.vetoed.id), "expired");
+  } finally {
+    g.unregister();
+    orchestrator.shutdown();
+  }
+});
+
+test("the delivery-rejected wake does not start with a system-app event its delivery guard vetoes", async ({ seed }) => {
+  const g = await guardedSystemAppEventFixture(seed);
+  const { deliver } = guardedDeliver(g);
+  const orchestrator = new ServerWakeDeterministicOrchestrator();
+  try {
+    seedMachineConnection(orchestrator, "machine-1", {});
+    seedActiveAgent(orchestrator, g.agentId, "machine-1");
+    (orchestrator as any).trackPendingAgentDeliveryAck("machine-1", deliver, { scheduleTimeout: false });
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "agent:delivery:rejected", agentId: g.agentId, seq: 0, deliveryId: deliver.deliveryId, reason: "no_process",
+    } as unknown as MachineToServerMessage);
+    assert.equal(orchestrator.startMessages.length, 0, "no start carrying the vetoed event");
+    assert.deepEqual(pendingDeliveryKeys(orchestrator), []);
+    assert.equal(await g.statusOf(g.vetoed.id), "expired");
+  } finally {
+    g.unregister();
+    orchestrator.shutdown();
+  }
+});
+
+// Re-delivery of managed agents' pending app events (thirdPartyAgentEventRedelivery):
+// after a real outage (longer than a parked ack-retry record lives, with a
+// known start) a push lost while
+// the computer was offline is sent again when it sends `ready`, through
+// deliverMessage, so the wake plan and every gate apply.
+async function parkedAppEventFixture(
+  seed: ReturnType<typeof import("../test/integration/seed").createSeed>,
+  opts: { systemApp?: "system.raftbench"; createdAgoMs?: number[]; machineId?: string; summary?: string } = {},
+) {
+  const { agents: agentsTable, machines: machinesTable, thirdPartyAgentEvents } = await import("../db/schema");
+  const { createOAuthClient } = await import("./oauthService");
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const machineId = opts.machineId === "db"
+    ? (await getDb().insert(machinesTable).values({ serverId: server.id, userId: owner.id, name: `m-${randomUUID().slice(0, 8)}`, apiKeyHash: randomUUID() }).returning())[0]!.id
+    : undefined;
+  const [agent] = await getDb().insert(agentsTable).values({ serverId: server.id, name: `p-${randomUUID().slice(0, 8)}`, machineId }).returning();
+  const clientId = opts.systemApp ? null : (await createOAuthClient({
+    serverId: server.id,
+    createdByUserId: owner.id,
+    clientId: `parked-${randomUUID().slice(0, 8)}`,
+    name: "Reminder service",
+    allowedScopes: ["openid", "agent:event:write"],
+  })).client.id;
+  const events: Array<typeof thirdPartyAgentEvents.$inferSelect> = [];
+  for (const createdAgoMs of opts.createdAgoMs ?? [2 * 60 * 60_000]) {
+    const createdAt = new Date(Date.now() - createdAgoMs);
+    const [event] = await getDb().insert(thirdPartyAgentEvents).values({
+      serverId: server.id,
+      agentId: agent!.id,
+      clientId,
+      systemApp: opts.systemApp ?? null,
+      kind: "notification",
+      summary: opts.summary ?? "Reminder fired",
+      payload: { allow: false },
+      payloadHash: "0".repeat(64),
+      resource: `urn:raft:server:${server.id}:agent-inbound`,
+      status: "delivering",
+      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60_000),
+      createdAt,
+      updatedAt: createdAt,
+    }).returning();
+    events.push(event!);
+  }
+  const rowOf = async (id = events[0]!.id) => (await getDb().select().from(thirdPartyAgentEvents).where(eq(thirdPartyAgentEvents.id, id)))[0]!;
+  return { agentId: agent!.id, machineId, event: events[0]!, events, rowOf };
+}
+
+/** A `ready` from a supported daemon. */
+const readyFrame = { type: "ready", capabilities: [], runtimes: ["codex"], daemonVersion: "1.0.50", runningAgents: [] } as unknown as MachineToServerMessage;
+
+/**
+ * A `ready` after an outage that began `outageMinutes` ago by the machine's
+ * last heartbeat (null: unknown; no close seen by this replica), then waits
+ * for the reconnect pass it starts.
+ */
+async function readyAfterOutage(
+  orchestrator: ReadyReconcileDeterministicOrchestrator,
+  outageMinutes: number | null,
+  frame: Partial<{ daemonVersion: string; runningAgents: string[] }> = {},
+) {
+  const o = orchestrator as any;
+  o.loadMachineLastHeartbeat = async () => outageMinutes === null ? null : new Date(Date.now() - outageMinutes * 60_000);
+  o.machineConnections.get("machine-1").connectedAt = Date.now();
+  await orchestrator.handleMachineMessage("machine-1", { ...readyFrame, ...frame } as MachineToServerMessage);
+  await orchestrator.awaitThirdPartyEventReconnectPasses();
+}
+
+/**
+ * A `ready` on a machine with a real `daemons` row: its persisted last
+ * heartbeat (null: none) and the close this replica saw of its previous
+ * connection (undefined: none), both in minutes before the connection.
+ */
+async function readyWithHeartbeat(
+  orchestrator: ReadyReconcileDeterministicOrchestrator,
+  machineId: string,
+  opts: { heartbeatMinutesAgo: number | null; closedMinutesAgo?: number; connectedMinutesAgo?: number },
+) {
+  const { machines: machinesTable } = await import("../db/schema");
+  const now = Date.now();
+  await getDb().update(machinesTable)
+    .set({ lastHeartbeat: opts.heartbeatMinutesAgo === null ? null : new Date(now - opts.heartbeatMinutesAgo * 60_000) })
+    .where(eq(machinesTable.id, machineId));
+  const conn = (orchestrator as any).machineConnections.get(machineId);
+  conn.connectedAt = now - (opts.connectedMinutesAgo ?? 0) * 60_000;
+  conn.previousCloseAt = opts.closedMinutesAgo === undefined ? undefined : now - opts.closedMinutesAgo * 60_000;
+  await orchestrator.handleMachineMessage(machineId, { ...readyFrame } as MachineToServerMessage);
+  await orchestrator.awaitThirdPartyEventReconnectPasses();
+}
+
+/** The skip outcomes traced for one trigger's pass (default: the reconnect pass). */
+function redeliverSkips(sink: MemoryTraceSink, trigger: "machine_ready" | "daemon_instance_changed" = "machine_ready"): string[] {
+  const all = [...sink.getAllLogEvents(), ...sink.getAllSpans().flatMap((span) => spanEvents(sink, span))];
+  // The same event can be both a log event and a span event: distinct outcomes.
+  return [...new Set(all.filter((event) => event.name === "server.third_party_event.redeliver_skipped" && event.attrs?.trigger === trigger)
+    .map((event) => String(event.attrs?.outcome)))];
+}
+
+function sendsCarryingEvent(orchestrator: ReadyReconcileDeterministicOrchestrator, eventId: string) {
+  return orchestrator.sentToMachine.filter((msg) =>
+    (msg.type === "agent:start" && msg.wakeMessage?.third_party_event?.id === eventId)
+    || (msg.type === "agent:deliver" && msg.message.third_party_event?.id === eventId));
+}
+
+/** A delivery of this event as the first push made it (an ack-retry record on this replica). */
+function trackedAppEventDelivery(orchestrator: AgentOrchestrator, agentId: string, eventId: string, parked: boolean) {
+  const deliver = {
+    type: "agent:deliver",
+    agentId,
+    seq: 0,
+    deliveryId: `first-push-${eventId}`,
+    message: { ...makeAgentMessage("Third-party notification: Reminder fired", 0), seq: undefined, message_id: eventId, third_party_event: { id: eventId, client_id: "reminder", payload: {} } },
+  } as unknown as Extract<ServerToMachineMessage, { type: "agent:deliver" }>;
+  (orchestrator as any).trackPendingAgentDeliveryAck("machine-1", deliver, { scheduleTimeout: false });
+  if (parked) {
+    const key = `delivery:${deliver.deliveryId}`;
+    (orchestrator as any).parkPendingAgentDeliveryAck(key, (orchestrator as any).pendingAgentDeliveryAcks.get(key), "machine_offline");
+  }
+  return deliver.deliveryId;
+}
+
+async function waitFor(check: () => boolean, ms = 3_000) {
+  const until = Date.now() + ms;
+  while (!check() && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 10));
+}
+
+test("machine ready after a 3 h outage re-delivers an app event parked meanwhile, exactly once, and wakes the agent", async ({ seed }) => {
+  const f = await parkedAppEventFixture(seed);
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  try {
+    seedActiveAgent(orchestrator, f.agentId, "machine-1");
+    seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+
+    await readyAfterOutage(orchestrator, 180);
+
+    const sends = sendsCarryingEvent(orchestrator, f.event.id);
+    assert.equal(sends.length, 1, "one wake carrying the event");
+    const start = sends[0] as Extract<ServerToMachineMessage, { type: "agent:start" }>;
+    assert.equal(start.type, "agent:start", "the agent was not running: the event wakes it");
+    assert.match(start.wakeMessage!.content, /^Delivered late: this app notification was created at \d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ and did not reach you then\./);
+    assert.equal(start.wakeMessage!.timestamp, f.event.createdAt.toISOString());
+    assert.ok((await f.rowOf()).updatedAt > f.event.updatedAt, "claimed");
+
+    const claimedAt = (await f.rowOf()).updatedAt.getTime();
+    await readyAfterOutage(orchestrator, 180);
+    // The pending start's own ready retry re-sends that same start (same
+    // dispatch id); the re-delivery does not send the event again.
+    const dispatches = new Set(sendsCarryingEvent(orchestrator, f.event.id)
+      .map((msg) => msg.type === "agent:start" ? msg.startDispatchId : (msg as Extract<ServerToMachineMessage, { type: "agent:deliver" }>).deliveryId));
+    assert.deepEqual(dispatches, new Set([start.startDispatchId]), "a second ready right after does not send it again");
+    assert.equal((await f.rowOf()).updatedAt.getTime(), claimedAt, "nor claim it again");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+// What a managed daemon is pushed (agentFacingContent.ts renderPushedMessages):
+// an external app's event inert, Raft's own system app's as written, the same
+// as the pull paths hand them over. QA's two lines (task 69).
+const PUSH_MENTION = `@innout mentioned you in a comment on "Proto" (a.html): "probe @qa-wa-bot-1 see #proj-workspace".`;
+const PUSH_MENTION_INERT = `user:innout mentioned you in a comment on "Proto" (a.html): "probe user:qa-wa-bot-1 see channel:proj-workspace".`;
+const PUSH_NEXT_STEP = `Next: raft message read --target "#proj-workspace:1dbe5d8c"`;
+const PUSH_NEXT_STEP_INERT = `Next: raft message read --target "channel:proj-workspace:1dbe5d8c"`;
+
+test("agent:deliver pushes an external app's event inert and a system app's as written", async ({ seed }) => {
+  const { buildThirdPartyAgentMessage } = await import("./oauthService");
+  for (const [systemApp, summary, expected] of [
+    [undefined, PUSH_MENTION, PUSH_MENTION_INERT],
+    [undefined, PUSH_NEXT_STEP, PUSH_NEXT_STEP_INERT],
+    ["system.raftbench", PUSH_MENTION, PUSH_MENTION],
+    ["system.raftbench", PUSH_NEXT_STEP, PUSH_NEXT_STEP],
+  ] as const) {
+    const f = await parkedAppEventFixture(seed, { summary, ...(systemApp ? { systemApp } : {}) });
+    const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+    try {
+      seedActiveAgent(orchestrator, f.agentId, "machine-1");
+      seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+      const message = buildThirdPartyAgentMessage({ event: f.event, clientKey: systemApp ?? "reminder", clientName: systemApp ?? "Reminder service" });
+      const deliver = { type: "agent:deliver", agentId: f.agentId, seq: 0, deliveryId: `push-${f.event.id}`, message } as unknown as Extract<ServerToMachineMessage, { type: "agent:deliver" }>;
+      await (orchestrator as any).sendAgentDeliveryWithAckRetry("machine-1", deliver, "test push");
+      const sent = sendsCarryingEvent(orchestrator, f.event.id) as Array<Extract<ServerToMachineMessage, { type: "agent:deliver" }>>;
+      assert.equal(sent.length, 1);
+      assert.ok(sent[0]!.message.content.includes(expected), `${systemApp ?? "oauth"}: ${sent[0]!.message.content}`);
+      // A retry re-sends the tracked message: the rendered one.
+      const pending = [...(orchestrator as any).pendingAgentDeliveryAcks.values()].find((p: { msg: { deliveryId: string } }) => p.msg.deliveryId === deliver.deliveryId);
+      assert.ok(pending?.msg.message.content.includes(expected), "the tracked retry carries the rendered content");
+    } finally {
+      orchestrator.shutdown();
+    }
+  }
+});
+
+test("agent:start's wake message carries an external app's event inert and a system app's as written", async ({ seed }) => {
+  for (const [systemApp, expected] of [[undefined, PUSH_NEXT_STEP_INERT], ["system.raftbench", PUSH_NEXT_STEP]] as const) {
+    const f = await parkedAppEventFixture(seed, { summary: PUSH_NEXT_STEP, ...(systemApp ? { systemApp } : {}) });
+    const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+    try {
+      seedActiveAgent(orchestrator, f.agentId, "machine-1");
+      seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+      await readyAfterOutage(orchestrator, 180);
+      const start = sendsCarryingEvent(orchestrator, f.event.id).find((msg) => msg.type === "agent:start") as Extract<ServerToMachineMessage, { type: "agent:start" }> | undefined;
+      assert.ok(start, `${systemApp ?? "oauth"}: the event wakes the agent`);
+      assert.ok(start.wakeMessage!.content.includes(expected), `${systemApp ?? "oauth"}: ${start.wakeMessage!.content}`);
+    } finally {
+      orchestrator.shutdown();
+    }
+  }
+});
+
+test("machine ready re-delivery does not wake a stopped agent (the wake gate still applies)", async ({ seed }) => {
+  const f = await parkedAppEventFixture(seed);
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  try {
+    seedActiveAgent(orchestrator, f.agentId, "machine-1");
+    (orchestrator as any).agentStateCache.get(f.agentId).status = "stopped";
+    seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+
+    await readyAfterOutage(orchestrator, 180);
+
+    assert.ok((await f.rowOf()).updatedAt > f.event.updatedAt, "the pass did try it");
+    assert.equal(orchestrator.sentToMachine.filter((msg) => msg.type === "agent:start").length, 0);
+    assert.deepEqual(sendsCarryingEvent(orchestrator, f.event.id), []);
+    assert.equal((await f.rowOf()).status, "delivering", "still pending for when the agent is started");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("machine ready re-delivery does not send an app event its system app's delivery guard vetoes (expired)", async ({ seed }) => {
+  const f = await parkedAppEventFixture(seed, { systemApp: "system.raftbench" });
+  const { registerSystemAppDeliveryGuard } = await import("./systemAppDeliveryGuards");
+  const unregister = registerSystemAppDeliveryGuard("system.raftbench", (events) =>
+    new Map(events.map((event) => [event.id, event.payload.allow === true])));
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  try {
+    seedActiveAgent(orchestrator, f.agentId, "machine-1");
+    seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+
+    await readyAfterOutage(orchestrator, 180);
+
+    assert.deepEqual(sendsCarryingEvent(orchestrator, f.event.id), []);
+    assert.equal((await f.rowOf()).status, "expired");
+  } finally {
+    unregister();
+    orchestrator.shutdown();
+  }
+});
+
+test("machine ready after a short outage (< 30 min) runs no re-delivery: the parked ack-retry record re-sends the event, once", async ({ seed }) => {
+  const f = await parkedAppEventFixture(seed, { createdAgoMs: [10 * 60_000] });
+  const { sink, tracer } = makeDeterministicTracer();
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator(new InMemoryReplicaStateStore(), undefined, tracer);
+  try {
+    seedActiveAgent(orchestrator, f.agentId, "machine-1");
+    seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+    (orchestrator as any).getMachineStatus = async () => "online";
+    const parkedDeliveryId = trackedAppEventDelivery(orchestrator, f.agentId, f.event.id, true);
+
+    await readyAfterOutage(orchestrator, 15, { runningAgents: [f.agentId] });
+    await waitFor(() => sendsCarryingEvent(orchestrator, f.event.id).length > 0);
+
+    const sends = sendsCarryingEvent(orchestrator, f.event.id);
+    assert.ok(sends.length > 0, "the parked record re-sent it");
+    assert.ok(sends.every((msg) => msg.type === "agent:deliver" && msg.deliveryId === parkedDeliveryId), "only the parked record's copy");
+    assert.equal((await f.rowOf()).updatedAt.getTime(), f.event.updatedAt.getTime(), "the re-delivery did not claim it");
+    assert.ok(sink.getAllLogEvents().some((event) => event.name === "server.third_party_event.redeliver_skipped" && event.attrs?.outcome === "skipped_short_outage")
+      || sink.getAllSpans().some((span) => spanEvents(sink, span).some((event) => event.name === "server.third_party_event.redeliver_skipped" && event.attrs?.outcome === "skipped_short_outage")));
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("machine ready with an unknown outage start expires and re-delivers nothing", async ({ seed }) => {
+  const createdAgoMs = [2 * 24 * 60 * 60_000, ...Array.from({ length: 21 }, (_, i) => (60 + i) * 60_000)];
+  const f = await parkedAppEventFixture(seed, { createdAgoMs });
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  try {
+    seedActiveAgent(orchestrator, f.agentId, "machine-1");
+    seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+
+    await readyAfterOutage(orchestrator, null);
+
+    for (const event of f.events) {
+      const row = await f.rowOf(event.id);
+      assert.equal(row.status, "delivering");
+      assert.equal(row.updatedAt.getTime(), event.updatedAt.getTime());
+      assert.deepEqual(sendsCarryingEvent(orchestrator, event.id), []);
+    }
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("machine ready re-delivery skips an event with a live ack-retry record on this replica", async ({ seed }) => {
+  const f = await parkedAppEventFixture(seed, { createdAgoMs: [2 * 60 * 60_000, 90 * 60_000] });
+  const [tracked, untracked] = f.events;
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  try {
+    seedActiveAgent(orchestrator, f.agentId, "machine-1");
+    seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+    const liveDeliveryId = trackedAppEventDelivery(orchestrator, f.agentId, tracked!.id, false);
+
+    await readyAfterOutage(orchestrator, 180);
+
+    assert.equal((await f.rowOf(tracked!.id)).updatedAt.getTime(), tracked!.updatedAt.getTime(), "not claimed");
+    assert.ok(sendsCarryingEvent(orchestrator, tracked!.id).every((msg) => msg.type === "agent:deliver" && msg.deliveryId === liveDeliveryId), "no second copy");
+    assert.equal(sendsCarryingEvent(orchestrator, untracked!.id).length, 1, "the other event is re-delivered");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("the sweep covers the computers connected to this replica", async ({ seed }) => {
+  const f = await parkedAppEventFixture(seed, { machineId: "db" });
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  try {
+    seedActiveAgent(orchestrator, f.agentId, f.machineId!);
+    seedMachineConnection(orchestrator, f.machineId!, makeFakeWs(), "1.0.53");
+
+    await orchestrator.sweepPendingThirdPartyAgentEvents();
+    // The sweep doesn't await the push, which first looks the event up (agentFacingContent.ts).
+    await waitFor(() => sendsCarryingEvent(orchestrator, f.event.id).length > 0);
+    assert.equal(sendsCarryingEvent(orchestrator, f.event.id).length, 1, "re-delivered");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+// The outage start from the persisted heartbeat and this replica's close time.
+async function heartbeatFixture(seed: ReturnType<typeof import("../test/integration/seed").createSeed>, createdAgoMs?: number[]) {
+  const f = await parkedAppEventFixture(seed, { machineId: "db", createdAgoMs });
+  const { sink, tracer } = makeDeterministicTracer();
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator(new InMemoryReplicaStateStore(), undefined, tracer);
+  seedActiveAgent(orchestrator, f.agentId, f.machineId!);
+  seedMachineConnection(orchestrator, f.machineId!, makeFakeWs(), "1.0.50");
+  return { f, orchestrator, sink };
+}
+
+test("ready outage start: cross-replica: no close seen here, last heartbeat 3 h old: the reconnect pass runs and sends the event once", async ({ seed }) => {
+  const { f, orchestrator } = await heartbeatFixture(seed);
+  try {
+    await readyWithHeartbeat(orchestrator, f.machineId!, { heartbeatMinutesAgo: 180 });
+    assert.equal(sendsCarryingEvent(orchestrator, f.event.id).length, 1);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("ready outage start: a heartbeat newer than the connection (a pong on the new connection) is no outage start: skipped as unknown", async ({ seed }) => {
+  const { f, orchestrator, sink } = await heartbeatFixture(seed);
+  try {
+    await readyWithHeartbeat(orchestrator, f.machineId!, { heartbeatMinutesAgo: 0, closedMinutesAgo: 180, connectedMinutesAgo: 1 });
+    assert.deepEqual(sendsCarryingEvent(orchestrator, f.event.id), []);
+    assert.deepEqual(redeliverSkips(sink), ["skipped_unknown_disconnect"]);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("ready outage start: the later of heartbeat and close time is the outage start: heartbeat 3 h old but closed 10 min ago is a short outage", async ({ seed }) => {
+  const { f, orchestrator, sink } = await heartbeatFixture(seed);
+  try {
+    await readyWithHeartbeat(orchestrator, f.machineId!, { heartbeatMinutesAgo: 180, closedMinutesAgo: 10 });
+    assert.deepEqual(sendsCarryingEvent(orchestrator, f.event.id), []);
+    assert.equal((await f.rowOf()).updatedAt.getTime(), f.event.updatedAt.getTime());
+    assert.deepEqual(redeliverSkips(sink), ["skipped_short_outage"]);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("ready outage start: an old close time with no heartbeat is no outage start: nothing expired, nothing sent", async ({ seed }) => {
+  const createdAgoMs = [5 * 60 * 60_000, ...Array.from({ length: 21 }, (_, i) => (60 + i) * 60_000)];
+  const { f, orchestrator, sink } = await heartbeatFixture(seed, createdAgoMs);
+  try {
+    await readyWithHeartbeat(orchestrator, f.machineId!, { heartbeatMinutesAgo: null, closedMinutesAgo: 3 * 24 * 60 });
+    for (const event of f.events) {
+      const row = await f.rowOf(event.id);
+      assert.equal(row.status, "delivering");
+      assert.equal(row.updatedAt.getTime(), event.updatedAt.getTime());
+    }
+    assert.deepEqual(orchestrator.sentToMachine.filter((msg) => msg.type === "agent:start" || msg.type === "agent:deliver"), []);
+    assert.deepEqual(redeliverSkips(sink), ["skipped_unknown_disconnect"]);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("ready outage start: a failed heartbeat read skips the reconnect pass (traced), even with a close time", async ({ seed }) => {
+  const { f, orchestrator, sink } = await heartbeatFixture(seed);
+  try {
+    (orchestrator as any).loadMachineLastHeartbeat = async () => { throw new Error("db down"); };
+    const conn = (orchestrator as any).machineConnections.get(f.machineId!);
+    conn.connectedAt = Date.now();
+    conn.previousCloseAt = Date.now() - 180 * 60_000;
+    await orchestrator.handleMachineMessage(f.machineId!, { ...readyFrame } as MachineToServerMessage);
+    await orchestrator.awaitThirdPartyEventReconnectPasses();
+    assert.deepEqual(sendsCarryingEvent(orchestrator, f.event.id), []);
+    assert.deepEqual(redeliverSkips(sink), ["skipped_heartbeat_read_failed"]);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("ready outage start: a socket close is recorded and taken by the next connection; a later connection does not inherit it", async () => {
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  try {
+    const ws = makeFakeWs();
+    seedMachineConnection(orchestrator, "machine-1", ws);
+    const before = Date.now();
+    await orchestrator.handleMachineDisconnect("machine-1", ws as never);
+    const recorded = (orchestrator as any).machineLastDisconnectAt.get("machine-1");
+    assert.ok(recorded >= before, "the close time is recorded");
+
+    await orchestrator.registerMachine("machine-1", "server-1", makeFakeWs() as never);
+    assert.equal((orchestrator as any).machineConnections.get("machine-1").previousCloseAt, recorded, "the next connection takes it");
+    assert.equal((orchestrator as any).machineLastDisconnectAt.has("machine-1"), false, "and clears it");
+
+    await orchestrator.registerMachine("machine-1", "server-1", makeFakeWs() as never);
+    assert.equal((orchestrator as any).machineConnections.get("machine-1").previousCloseAt, undefined, "a later session does not inherit it");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("ready outage start: the reconnect pass skips an event a pending start of this replica carries as its wake message", async ({ seed }) => {
+  const f = await parkedAppEventFixture(seed, { createdAgoMs: [2 * 60 * 60_000, 90 * 60_000] });
+  const [carried, other] = f.events;
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator();
+  try {
+    seedActiveAgent(orchestrator, f.agentId, "machine-1");
+    seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+    (orchestrator as any).pendingAgentStartAcks.set("dispatch-carrying-event", {
+      machineId: "machine-2",
+      msg: {
+        type: "agent:start",
+        agentId: f.agentId,
+        startDispatchId: "dispatch-carrying-event",
+        wakeMessage: { ...makeAgentMessage("Third-party notification", 0), seq: undefined, message_id: carried!.id, third_party_event: { id: carried!.id } },
+      },
+      timer: null, attempts: 1, parked: false, createdAt: Date.now(), lastAttemptAt: Date.now(), nextRetryAt: null,
+    });
+
+    await readyAfterOutage(orchestrator, 180);
+
+    assert.equal((await f.rowOf(carried!.id)).updatedAt.getTime(), carried!.updatedAt.getTime(), "not claimed");
+    assert.equal((await f.rowOf(other!.id)).updatedAt.getTime() > other!.updatedAt.getTime(), true, "the other event is");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+/**
+ * A `ready` from daemon instance `daemonInstanceId` on a fresh connection
+ * after a 1-minute outage (the reconnect pass skips it as short), then waits
+ * for the app-event passes it starts.
+ */
+async function readyFromDaemonInstance(orchestrator: ReadyReconcileDeterministicOrchestrator, machineId: string, daemonInstanceId: string) {
+  const { machines: machinesTable } = await import("../db/schema");
+  await getDb().update(machinesTable).set({ lastHeartbeat: new Date(Date.now() - 60_000) }).where(eq(machinesTable.id, machineId));
+  (orchestrator as any).machineConnections.get(machineId).connectedAt = Date.now();
+  await orchestrator.handleMachineMessage(machineId, { ...readyFrame, daemonInstanceId } as MachineToServerMessage);
+  await orchestrator.awaitThirdPartyEventReconnectPasses();
+}
+
+function startDispatchesCarryingEvent(orchestrator: ReadyReconcileDeterministicOrchestrator, eventId: string): Set<string | undefined> {
+  return new Set(sendsCarryingEvent(orchestrator, eventId)
+    .map((msg) => msg.type === "agent:start" ? msg.startDispatchId : (msg as Extract<ServerToMachineMessage, { type: "agent:deliver" }>).deliveryId));
+}
+
+// Machine ca4239b1, 11-15 (#raft-antiproton:#14, event 5b2edac3): a Reminder
+// notice was pushed and acked (`agent:deliver:ack`: no ack-retry record left)
+// while the Computer's upgrade drain held the idle agent's start; the drain's
+// shutdown resolved the start and the event was lost with the old daemon.
+test("a machine whose daemon comes back as a new instance (restart, upgrade) gets its acked but lost app event again, exactly once; a same-instance reconnect gets nothing", async ({ seed }) => {
+  // Pushed 5 minutes ago: younger than any parked record (the reconnect pass would leave it), acked, still `delivering`.
+  const f = await parkedAppEventFixture(seed, { machineId: "db", createdAgoMs: [5 * 60_000] });
+  const { sink, tracer } = makeDeterministicTracer();
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator(new InMemoryReplicaStateStore(), undefined, tracer);
+  try {
+    seedActiveAgent(orchestrator, f.agentId, f.machineId!);
+    seedMachineConnection(orchestrator, f.machineId!, makeFakeWs(), "1.0.50");
+
+    // The first instance this machine is recorded with: nothing to compare with.
+    await readyFromDaemonInstance(orchestrator, f.machineId!, "daemon-before-upgrade");
+    assert.deepEqual(sendsCarryingEvent(orchestrator, f.event.id), [], "first instance: nothing sent");
+    // A socket reconnect of the same daemon (a network blip).
+    await readyFromDaemonInstance(orchestrator, f.machineId!, "daemon-before-upgrade");
+    assert.deepEqual(sendsCarryingEvent(orchestrator, f.event.id), [], "same instance: nothing sent");
+    assert.equal((await f.rowOf()).updatedAt.getTime(), f.event.updatedAt.getTime(), "nor claimed");
+    assert.deepEqual(redeliverSkips(sink, "daemon_instance_changed").sort(), ["skipped_first_instance", "skipped_same_instance"]);
+
+    // The upgraded daemon connects.
+    await readyFromDaemonInstance(orchestrator, f.machineId!, "daemon-after-upgrade");
+    await waitFor(() => sendsCarryingEvent(orchestrator, f.event.id).length > 0);
+    const sends = sendsCarryingEvent(orchestrator, f.event.id);
+    assert.equal(sends.length, 1, "sent again once");
+    const start = sends[0] as Extract<ServerToMachineMessage, { type: "agent:start" }>;
+    assert.equal(start.type, "agent:start", "the idle agent is woken by it");
+    assert.match(start.wakeMessage!.content, /^Sent again after your computer restarted: this app notification was created at \d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ, and the restart may have lost it/);
+    const claimedAt = (await f.rowOf()).updatedAt.getTime();
+    assert.ok(claimedAt > f.event.updatedAt.getTime(), "claimed");
+    const sent = sink.getAllSpans()
+      .filter((span) => span.name === "server.third_party_event.redeliver")
+      .flatMap((span) => spanEvents(sink, span))
+      .filter((event) => event.name === "server.third_party_event.redeliver.sent");
+    assert.equal(sent.length, 1, "one sent trace event");
+    assert.equal(sent[0]!.attrs?.third_party_event_id, f.event.id);
+    assert.equal(sent[0]!.attrs?.agent_id, f.agentId);
+    assert.equal(sent[0]!.attrs?.trigger, "daemon_instance_changed");
+    assert.ok(Number(sent[0]!.attrs?.age_ms) >= 5 * 60_000, "age_ms: since the event was created");
+
+    // The same new instance again (a reconnect after the upgrade): nothing new.
+    await readyFromDaemonInstance(orchestrator, f.machineId!, "daemon-after-upgrade");
+    // The pending start's own ready retry re-sends that same start (same dispatch id).
+    assert.deepEqual(startDispatchesCarryingEvent(orchestrator, f.event.id), new Set([start.startDispatchId]), "not sent again");
+    assert.equal((await f.rowOf()).updatedAt.getTime(), claimedAt, "nor claimed again");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a `ready` without a daemon instance id runs no restart pass and leaves the machine's marker alone", async ({ seed }) => {
+  const f = await parkedAppEventFixture(seed, { machineId: "db", createdAgoMs: [5 * 60_000] });
+  const { sink, tracer } = makeDeterministicTracer();
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator(new InMemoryReplicaStateStore(), undefined, tracer);
+  try {
+    seedActiveAgent(orchestrator, f.agentId, f.machineId!);
+    seedMachineConnection(orchestrator, f.machineId!, makeFakeWs(), "1.0.50");
+    await readyFromDaemonInstance(orchestrator, f.machineId!, "daemon-a");
+    await readyFromDaemonInstance(orchestrator, f.machineId!, "");
+    assert.deepEqual(redeliverSkips(sink, "daemon_instance_changed").sort(), ["skipped_first_instance", "skipped_no_instance_id"]);
+    await readyFromDaemonInstance(orchestrator, f.machineId!, "daemon-a");
+    assert.deepEqual(sendsCarryingEvent(orchestrator, f.event.id), [], "daemon-a is still the machine's last instance");
+    assert.ok(redeliverSkips(sink, "daemon_instance_changed").includes("skipped_same_instance"));
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("two daemons taking turns on one machine (A, B, A, B) re-send an app event on their first flip only", async ({ seed }) => {
+  const f = await parkedAppEventFixture(seed, { machineId: "db", createdAgoMs: [5 * 60_000] });
+  const { sink, tracer } = makeDeterministicTracer();
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator(new InMemoryReplicaStateStore(), undefined, tracer);
+  try {
+    seedActiveAgent(orchestrator, f.agentId, f.machineId!);
+    seedMachineConnection(orchestrator, f.machineId!, makeFakeWs(), "1.0.50");
+    await readyFromDaemonInstance(orchestrator, f.machineId!, "install-a");
+    await readyFromDaemonInstance(orchestrator, f.machineId!, "install-b");
+    await waitFor(() => sendsCarryingEvent(orchestrator, f.event.id).length > 0);
+    const dispatches = startDispatchesCarryingEvent(orchestrator, f.event.id);
+    assert.equal(dispatches.size, 1, "the first flip counts as a restart");
+    const claimedAt = (await f.rowOf()).updatedAt.getTime();
+
+    // The start carrying it was acked (no in-flight exclusion left), and each
+    // later flip connects after that claim: only the marker's previous instance stops it.
+    (orchestrator as any).pendingAgentStartAcks.clear();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await readyFromDaemonInstance(orchestrator, f.machineId!, "install-a");
+    await readyFromDaemonInstance(orchestrator, f.machineId!, "install-b");
+    assert.deepEqual(startDispatchesCarryingEvent(orchestrator, f.event.id), dispatches, "no new send");
+    assert.equal((await f.rowOf()).updatedAt.getTime(), claimedAt, "nor claim");
+    assert.ok(redeliverSkips(sink, "daemon_instance_changed").includes("skipped_returned_to_previous_instance"));
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+// #raft-antiproton:#14: 16 app events lost in a week. Each was pushed and
+// acked into the live process's inbox during a runtime-error backoff
+// (`queued_runtime_error_backoff`); the process then ended (the
+// same-fingerprint fence, a stop, a crash) and dropped its inbox. Chat comes
+// back with the next start's catch-up; app events stayed `delivering` until
+// they expired. Now the daemon names the dropped app events
+// (`agent:inbox:dropped_app_events`), they go back to `queued`, and the
+// agent's next `agent:runtime:ready` sends them (the next-start pass).
+
+const DAEMON = "daemon-now";
+
+/** The agent's daemon (instance DAEMON) names the app events its process dropped when it ended. */
+async function droppedAppEvents(orchestrator: AgentOrchestrator, machineId: string, agentId: string, eventIds: unknown[], exitReason: string, daemonInstanceId = DAEMON) {
+  await orchestrator.handleMachineMessage(machineId, {
+    type: "agent:inbox:dropped_app_events", agentId, launchId: "launch-1", daemonInstanceId, exitReason, eventIds,
+  } as unknown as MachineToServerMessage);
+}
+
+/** Lets a delivery's background send (sendAgentDeliveryWithAckRetry) reach sentToMachine. */
+const settleSends = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+/** A runtime process of the agent produced its first output (any start, or every turn of a per-turn runtime). */
+async function runtimeReady(orchestrator: ReadyReconcileDeterministicOrchestrator, machineId: string, agentId: string, launchId = "launch-1") {
+  await orchestrator.handleMachineMessage(machineId, { type: "agent:runtime:ready", agentId, launchId } as MachineToServerMessage);
+  await orchestrator.awaitThirdPartyEventReconnectPasses();
+}
+
+async function droppedEventsSetup(seed: Parameters<typeof parkedAppEventFixture>[0]) {
+  // Pushed 5 minutes ago and acked into the backoff: `delivering`.
+  const f = await parkedAppEventFixture(seed, { machineId: "db", createdAgoMs: [5 * 60_000] });
+  const { sink, tracer } = makeDeterministicTracer();
+  const orchestrator = new ReadyReconcileDeterministicOrchestrator(new InMemoryReplicaStateStore(), undefined, tracer);
+  seedActiveAgent(orchestrator, f.agentId, f.machineId!);
+  const conn = seedMachineConnection(orchestrator, f.machineId!, makeFakeWs(), "1.0.50") as { daemonInstanceId?: string };
+  conn.daemonInstanceId = DAEMON;
+  return { f, sink, orchestrator };
+}
+
+function droppedIngests(sink: MemoryTraceSink) {
+  return sink.getAllSpans().filter((span) => span.name === "server.third_party_event.dropped_on_exit.ingest").map((span) => span.attrs ?? {});
+}
+
+async function expectSentOnceAtNextStart(seed: Parameters<typeof parkedAppEventFixture>[0], exitReason: string) {
+  const { f, sink, orchestrator } = await droppedEventsSetup(seed);
+  try {
+    await droppedAppEvents(orchestrator, f.machineId!, f.agentId, [f.event.id], exitReason);
+    assert.equal((await f.rowOf()).status, "queued", "back in the queue");
+    assert.deepEqual(sendsCarryingEvent(orchestrator, f.event.id), [], "nothing sent while no runtime runs");
+    assert.deepEqual(droppedIngests(sink).map((attrs) => [attrs.outcome, attrs.exit_reason, attrs.requeued_count]), [["processed", exitReason, 1]]);
+
+    // The agent starts again.
+    await runtimeReady(orchestrator, f.machineId!, f.agentId);
+    await waitFor(() => sendsCarryingEvent(orchestrator, f.event.id).length > 0);
+    const sends = sendsCarryingEvent(orchestrator, f.event.id);
+    assert.equal(sends.length, 1, "re-sent once");
+    const deliver = sends[0] as Extract<ServerToMachineMessage, { type: "agent:deliver" }>;
+    assert.equal(deliver.type, "agent:deliver");
+    assert.match(deliver.message.content, /^Sent again after the agent restarted: this app notification was created at \d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ/);
+    const row = await f.rowOf();
+    assert.equal(row.status, "delivering", "claimed");
+    const sent = sink.getAllSpans()
+      .filter((span) => span.name === "server.third_party_event.redeliver")
+      .flatMap((span) => spanEvents(sink, span))
+      .filter((event) => event.name === "server.third_party_event.redeliver.sent");
+    assert.deepEqual(sent.map((event) => [event.attrs?.third_party_event_id, event.attrs?.trigger]), [[f.event.id, "runtime_ready"]]);
+
+    // A second start (or the next turn): nothing new.
+    await runtimeReady(orchestrator, f.machineId!, f.agentId, "launch-2");
+    await settleSends();
+    assert.equal(sendsCarryingEvent(orchestrator, f.event.id).length, 1, "not sent again");
+    assert.equal((await f.rowOf()).updatedAt.getTime(), row.updatedAt.getTime(), "nor claimed again");
+  } finally {
+    orchestrator.shutdown();
+  }
+}
+
+test("an app event acked into a runtime-error backoff, then the same-fingerprint fence trips: the agent's next start re-sends it exactly once", async ({ seed }) => {
+  await expectSentOnceAtNextStart(seed, "sticky_failure_handed_to_server");
+});
+
+test("an app event dropped by an explicit stop is re-sent once when the agent starts again", async ({ seed }) => {
+  await expectSentOnceAtNextStart(seed, "explicit_stop");
+});
+
+test("a per-turn runtime that starts and exits normally three times re-sends nothing (its exits name no dropped events)", async ({ seed }) => {
+  const { f, orchestrator } = await droppedEventsSetup(seed);
+  try {
+    for (let turn = 1; turn <= 3; turn += 1) await runtimeReady(orchestrator, f.machineId!, f.agentId, `launch-${turn}`);
+    await settleSends();
+    assert.deepEqual(sendsCarryingEvent(orchestrator, f.event.id), [], "no wake loop");
+    const row = await f.rowOf();
+    assert.equal(row.status, "delivering", "the pushed event is left to the inbox");
+    assert.equal(row.updatedAt.getTime(), f.event.updatedAt.getTime(), "nor claimed");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("an idle end (no dropped-events frame) and the next start re-send nothing; an event pushed to an earlier run and left unread is untouched", async ({ seed }) => {
+  const { f, orchestrator } = await droppedEventsSetup(seed);
+  try {
+    await runtimeReady(orchestrator, f.machineId!, f.agentId);
+    await settleSends();
+    assert.deepEqual(sendsCarryingEvent(orchestrator, f.event.id), []);
+    assert.equal((await f.rowOf()).updatedAt.getTime(), f.event.updatedAt.getTime());
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("dropped app events go out on the agent's next wake too: a delivery the daemon starts the runtime for by itself (no server start)", async ({ seed }) => {
+  const { f, orchestrator } = await droppedEventsSetup(seed);
+  try {
+    await droppedAppEvents(orchestrator, f.machineId!, f.agentId, [f.event.id], "nonrecoverable_crash");
+    // A chat message wakes the agent: the daemon restarts its runtime from its
+    // restart snapshot on the same launch, without the server's start catch-up.
+    await orchestrator.deliverMessage(f.agentId, makeAgentMessage("are you there?"));
+    assert.equal(orchestrator.sentToMachine.filter((msg) => msg.type === "agent:start").length, 0, "no server start");
+    await runtimeReady(orchestrator, f.machineId!, f.agentId);
+    await waitFor(() => sendsCarryingEvent(orchestrator, f.event.id).length > 0);
+    await settleSends();
+    const sends = sendsCarryingEvent(orchestrator, f.event.id);
+    assert.deepEqual(sends.map((msg) => msg.type), ["agent:deliver"], "sent once, to the running runtime");
+    assert.equal(orchestrator.sentToMachine.filter((msg) => msg.type === "agent:start").length, 0, "still no server start");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("an Artifact's quiet notices (a rename, a channel announcement), queued and never pushed, stay quiet over runtime readies", async ({ seed }) => {
+  const { f, orchestrator } = await droppedEventsSetup(seed);
+  try {
+    const { agents: agentsTable, thirdPartyAgentEvents } = await import("../db/schema");
+    const [agentRow] = await getDb().select({ serverId: agentsTable.serverId }).from(agentsTable).where(eq(agentsTable.id, f.agentId));
+    // Artifacts task #160: queued in the rename's / the push's transaction, never pushed (they wake no agent).
+    const createdAt = new Date(Date.now() - 2 * 60 * 60_000);
+    const quiet = [];
+    for (const notice of [
+      { renamed: { by: "Alice", from: "Old title", to: "New title" } },
+      { channelAnnouncement: { channel: "#general", publisher: "Alice", number: 3, note: null } },
+    ]) {
+      const [row] = await getDb().insert(thirdPartyAgentEvents).values({
+        serverId: agentRow!.serverId,
+        agentId: f.agentId,
+        clientId: null,
+        systemApp: "system.artifacts",
+        kind: "notification",
+        summary: "Artifact notice",
+        payload: { app_event: { app: "artifacts", kind: "artifact", artifact: { id: randomUUID(), title: "New title" }, reason: "subscribed", ...notice } },
+        payloadHash: "0".repeat(64),
+        resource: `urn:raft:server:${agentRow!.serverId}:agent-inbound`,
+        status: "queued",
+        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60_000),
+        createdAt,
+        updatedAt: createdAt,
+      }).returning();
+      quiet.push(row!);
+    }
+    for (let turn = 1; turn <= 3; turn += 1) await runtimeReady(orchestrator, f.machineId!, f.agentId, `launch-${turn}`);
+    await settleSends();
+    for (const row of quiet) {
+      assert.deepEqual(sendsCarryingEvent(orchestrator, row.id), [], "never pushed");
+      const after = await f.rowOf(row.id);
+      assert.equal(after.status, "queued", "still queued, for the agent's next read");
+      assert.equal(after.updatedAt.getTime(), createdAt.getTime(), "untouched");
+    }
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a dropped-events frame and the next process's ready handled at the same time: the pass runs after the requeue and sends the event once", async ({ seed }) => {
+  const { f, sink, orchestrator } = await droppedEventsSetup(seed);
+  try {
+    // The frame's validation is slow; the ready (sent after it) is not.
+    const o = orchestrator as any;
+    const validate = o.validateMachineAgentMessage.bind(orchestrator);
+    o.validateMachineAgentMessage = async (...args: unknown[]) => {
+      if (args[3] === "agent:inbox:dropped_app_events") await new Promise((resolve) => setTimeout(resolve, 100));
+      return validate(...args);
+    };
+    // Both off the socket at once, unawaited (routes/daemon.ts).
+    const frame = droppedAppEvents(orchestrator, f.machineId!, f.agentId, [f.event.id], "session_replace_failed");
+    const ready = orchestrator.handleMachineMessage(f.machineId!, { type: "agent:runtime:ready", agentId: f.agentId, launchId: "launch-1" } as MachineToServerMessage);
+    await Promise.all([frame, ready]);
+    await orchestrator.awaitThirdPartyEventReconnectPasses();
+    await waitFor(() => sendsCarryingEvent(orchestrator, f.event.id).length > 0);
+    await settleSends();
+    assert.equal(sendsCarryingEvent(orchestrator, f.event.id).length, 1, "sent once, by that ready");
+    assert.equal((await f.rowOf()).status, "delivering", "not left queued");
+    assert.equal(droppedIngests(sink)[0]!.launch_id, "launch-1", "the process's launch is traced");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a requeued event goes out once over a per-turn runtime's three readies", async ({ seed }) => {
+  const { f, orchestrator } = await droppedEventsSetup(seed);
+  try {
+    await droppedAppEvents(orchestrator, f.machineId!, f.agentId, [f.event.id], "nonrecoverable_crash");
+    for (let turn = 1; turn <= 3; turn += 1) {
+      await runtimeReady(orchestrator, f.machineId!, f.agentId, `launch-${turn}`);
+      await waitFor(() => sendsCarryingEvent(orchestrator, f.event.id).length > 0);
+      await settleSends();
+    }
+    assert.equal(sendsCarryingEvent(orchestrator, f.event.id).length, 1, "once, at the first turn");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a dropped-events frame acts only on its own agent's rows on the sending machine, at most 100 ids, from the connected daemon; the rest is traced", async ({ seed }) => {
+  const { f, sink, orchestrator } = await droppedEventsSetup(seed);
+  // Another agent, on another machine.
+  const other = await parkedAppEventFixture(seed, { machineId: "db", createdAgoMs: [5 * 60_000] });
+  try {
+    // Its id in this agent's frame.
+    await droppedAppEvents(orchestrator, f.machineId!, f.agentId, [other.event.id], "nonrecoverable_crash");
+    // A frame naming that agent.
+    await droppedAppEvents(orchestrator, f.machineId!, other.agentId, [other.event.id], "nonrecoverable_crash");
+    // A frame of another daemon process (stale).
+    await droppedAppEvents(orchestrator, f.machineId!, f.agentId, [f.event.id], "nonrecoverable_crash", "daemon-before");
+    // 101 ids: this agent's own event is the 101st.
+    await droppedAppEvents(orchestrator, f.machineId!, f.agentId, [...Array.from({ length: 100 }, () => randomUUID()), f.event.id], "nonrecoverable_crash");
+
+    for (const row of [await other.rowOf(), await f.rowOf()]) assert.equal(row.status, "delivering", "untouched");
+    const ingests = droppedIngests(sink);
+    assert.deepEqual(ingests.map((attrs) => [attrs.outcome, attrs.reason ?? null]), [
+      ["processed", null],
+      ["dropped", "invalid_agent"],
+      ["dropped", "stale_instance"],
+      ["processed", null],
+    ]);
+    assert.equal(ingests[0]!.ignored_other_agent, 1);
+    assert.equal(ingests[0]!.requeued_count, 0);
+    assert.equal(ingests[3]!.listed_count, 101);
+    assert.equal(ingests[3]!.ignored_over_cap, 1);
+    assert.equal(ingests[3]!.ignored_not_found, 100);
+
+    await runtimeReady(orchestrator, f.machineId!, f.agentId);
+    await settleSends();
+    assert.deepEqual(sendsCarryingEvent(orchestrator, other.event.id), [], "another agent's event is never sent");
+    assert.deepEqual(sendsCarryingEvent(orchestrator, f.event.id), []);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("a direct delivery of an app event parked because the machine is offline is traced with the event id", async () => {
+  const { sink, tracer } = makeDeterministicTracer();
+  const orchestrator = new DeterministicAgentOrchestrator(new InMemoryReplicaStateStore(), new FakeClock(), tracer);
+  try {
+    seedActiveAgent(orchestrator);
+    const ws = makeFakeWs(1);
+    seedMachineConnection(orchestrator, "machine-1", ws);
+    const eventId = randomUUID();
+    await orchestrator.deliverMessage("agent-1", {
+      ...makeAgentMessage("Third-party notification: reminder", 0),
+      seq: undefined,
+      message_id: eventId,
+      third_party_event: {
+        id: eventId,
+        kind: "notification",
+        client_id: "reminder-e2a966",
+        client_name: "Reminder",
+        external_event_id: null,
+        payload_hash: "0".repeat(64),
+        payload: {},
+        expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+        source: { client_id: "reminder-e2a966", client_name: "Reminder", oauth_client_id: "reminder-e2a966", access_token_id_hash: null, resource: "urn:test" },
+      },
+    } as AgentMessage);
+    await flushMicrotasks();
+    const deliver = JSON.parse(ws.sent[0] ?? "{}") as Extract<ServerToMachineMessage, { type: "agent:deliver" }>;
+    (orchestrator as any).getMachineStatus = async () => "offline";
+
+    await (orchestrator as any).retryPendingAgentDelivery(`delivery:${deliver.deliveryId}`, "ack_timeout");
+
+    const spans = sink.getAllSpans();
+    const delivery = spans.find((span) => span.name === "server.agent.delivery")!;
+    assert.equal(delivery.attrs?.third_party_event_id, eventId);
+    const retry = spans.find((span) => span.name === "server.agent.delivery.retry")!;
+    assert.equal(retry.attrs?.outcome, "parked");
+    assert.equal(retry.attrs?.reason, "machine_offline");
+    assert.equal(retry.attrs?.third_party_event_id, eventId);
+    assert.equal(retry.attrs?.third_party_event_outcome, "parked_machine_offline");
+    const parked = spanEvents(sink, retry).find((event) => event.name === "server.third_party_event.parked");
+    assert.equal(parked?.attrs?.third_party_event_id, eventId);
+    assert.equal(parked?.attrs?.outcome, "parked_machine_offline");
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+class HopRecordingOrchestrator extends EndpointRoutedMessageDeliverabilityOrchestrator {
+  /** Each command as it left this replica for another, serialized as Redis pub/sub would carry it. */
+  readonly hops: string[] = [];
+  /** Changes a command on its way, as a Redis writer could. */
+  tamper: ((wire: Record<string, unknown>) => Record<string, unknown>) | null = null;
+  /** Replies this replica wrote to the response relay. */
+  readonly relayed: unknown[] = [];
+  protected override getMachineResponseRelay() {
+    const relay = super.getMachineResponseRelay();
+    return Object.assign(Object.create(relay) as typeof relay, {
+      forward: async (_machineId: string, response: unknown) => { this.relayed.push(response); },
+    });
+  }
+  protected override async routeMachineCommandCrossReplica(
+    machineId: string,
+    msg: ServerToMachineMessage,
+    localMachineIds: Set<string>,
+  ): Promise<boolean> {
+    this.hops.push(JSON.stringify(msg));
+    const wire = JSON.parse(JSON.stringify(msg)) as Record<string, unknown>;
+    return super.routeMachineCommandCrossReplica(machineId, (this.tamper ? this.tamper(wire) : wire) as unknown as ServerToMachineMessage, localMachineIds);
+  }
+}
+
+async function withReplicaSecret<T>(work: () => Promise<T>): Promise<T> {
+  const { __clearReplicaHopSealsForTests } = await import("./runtimeAuthReplicaSeal");
+  __clearReplicaHopSealsForTests();
+  const previousSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = "replica-hop-test-secret";
+  try {
+    return await work();
+  } finally {
+    if (previousSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previousSecret;
+  }
+}
+
+const sendRequired = (orchestrator: AgentOrchestrator, machineId: string, msg: ServerToMachineMessage) =>
+  (orchestrator as unknown as { sendRequiredToMachine(machineId: string, msg: ServerToMachineMessage): Promise<string> }).sendRequiredToMachine(machineId, msg);
+
+test("a Qwen provider key crosses replicas sealed and reaches the Computer's socket only, in the clear only there", async () => {
+  const apiKey = "sk-qwen-provider-key-cross-replica-42";
+  const network: DeliverabilityNetwork = { owners: new Map([["machine-q", "replica-b"]]), replicas: new Map() };
+  const source = new HopRecordingOrchestrator("replica-a", network);
+  const target = new HopRecordingOrchestrator("replica-b", network);
+  const ws = makeFakeWs(1);
+  seedMachineConnection(target, "machine-q", ws);
+  const message: ServerToMachineMessage = { type: "machine:runtime_auth:connect_provider", requestId: "req-q", runtime: "qwen", providerId: "deepseek", apiKey, baseUrl: "https://api.deepseek.com" };
+  try {
+    await withReplicaSecret(async () => {
+      assert.equal(await sendRequired(source, "machine-q", message), "cross_replica");
+    });
+    assert.equal(source.hops.length, 1);
+    assert.ok(!source.hops[0]!.includes(apiKey) && !source.hops[0]!.includes("deepseek"), "the published command carries neither the key nor its settings in the clear");
+    const frames = ws.sent.map((frame) => JSON.parse(frame) as { type: string });
+    assert.deepEqual(frames.filter((frame) => frame.type === "machine:runtime_auth:connect_provider"), [message], "the Computer gets the command, opened, once");
+  } finally {
+    source.shutdown();
+    target.shutdown();
+  }
+});
+
+test("a sealed connect the Computer's replica cannot open is answered at once, sends nothing, and a replay is not answered", async () => {
+  const apiKey = "sk-qwen-provider-key-refused-77";
+  const network: DeliverabilityNetwork = { owners: new Map([["machine-q", "replica-b"]]), replicas: new Map() };
+  const source = new HopRecordingOrchestrator("replica-a", network);
+  const target = new HopRecordingOrchestrator("replica-b", network);
+  const ws = makeFakeWs(1);
+  seedMachineConnection(target, "machine-q", ws);
+  const message = (requestId: string): ServerToMachineMessage => ({ type: "machine:runtime_auth:connect_provider", requestId, runtime: "qwen", providerId: "deepseek", apiKey });
+  try {
+    await withReplicaSecret(async () => {
+      // Changed on the way (as with replicas on different secrets): refused, answered as relay_failed.
+      source.tamper = (wire) => ({ ...wire, sealed: String(wire.sealed).replace(/:(.)/u, (_, c: string) => `:${c === "A" ? "B" : "A"}`) });
+      await sendRequired(source, "machine-q", message("req-tampered"));
+      // Sent twice: the first copy goes to the Computer, the replay is refused without an answer.
+      source.tamper = null;
+      let replay: Record<string, unknown> | null = null;
+      source.tamper = (wire) => { replay = wire; return wire; };
+      await sendRequired(source, "machine-q", message("req-once"));
+      await target.handleRoutedMachineCommand("machine-q", replay! as unknown as ServerToMachineMessage);
+    });
+    assert.deepEqual(target.relayed, [{ type: "machine:runtime_auth:connect_provider:result", requestId: "req-tampered", result: { kind: "failed", reason: "relay_failed" } }]);
+    const connects = ws.sent.map((frame) => JSON.parse(frame) as { type: string; requestId?: string }).filter((frame) => frame.type === "machine:runtime_auth:connect_provider");
+    assert.deepEqual(connects.map((frame) => frame.requestId), ["req-once"], "nothing for the refused command, one frame for the replayed one");
+    assert.ok(!JSON.stringify(target.relayed).includes(apiKey));
+  } finally {
+    source.shutdown();
+    target.shutdown();
+  }
+});
+
+test("agent:start crosses replicas sealed so customer API keys never traverse Redis in the clear (#proj-runtime:#79)", async () => {
+  const apiKey = "sk-ant-cross-replica-start-secret-99";
+  const network: DeliverabilityNetwork = { owners: new Map([["machine-s", "replica-b"]]), replicas: new Map() };
+  const source = new HopRecordingOrchestrator("replica-a", network);
+  const target = new HopRecordingOrchestrator("replica-b", network);
+  const ws = makeFakeWs(1);
+  seedMachineConnection(target, "machine-s", ws);
+  const startMessage: ServerToMachineMessage = {
+    type: "agent:start",
+    agentId: "agent-secret-1",
+    config: {
+      name: "secret-agent",
+      displayName: "Secret Agent",
+      description: null,
+      model: "claude-opus-4-6",
+      runtime: "claude",
+      runtimeConfig: {
+        version: 1,
+        runtime: "claude",
+        provider: { kind: "custom", apiUrl: "https://gw.example.test/v1", apiKey },
+        model: { kind: "custom", name: "claude-opus-4-6" },
+        mode: { kind: "default" },
+        reasoningEffort: null,
+        envVars: { SECRET_VAR: apiKey },
+      },
+      reasoningEffort: null,
+      executionMode: "byoc",
+      envVars: { ANTHROPIC_API_KEY: apiKey },
+      sessionId: null,
+      serverUrl: "https://raft.example.test",
+      authToken: "",
+    },
+  };
+  __setReplicaAgentConfigSealModeForTests("strict");
+  try {
+    await withReplicaSecret(async () => {
+      assert.equal(await sendRequired(source, "machine-s", startMessage), "cross_replica");
+    });
+    assert.equal(source.hops.length, 1);
+    assert.equal(source.hops[0]!.includes(apiKey), false, "Redis hop must not carry plaintext API key");
+    const frames = ws.sent.map((frame) => JSON.parse(frame) as { type: string });
+    assert.deepEqual(frames.filter((frame) => frame.type === "agent:start"), [startMessage]);
+  } finally {
+    __setReplicaAgentConfigSealModeForTests(null);
+    source.shutdown();
+    target.shutdown();
+  }
+});
+
+test("cross-replica agent:start followed immediately by another frame preserves FIFO arrival order even when the seal-mode cache just expired (#proj-runtime:#79)", async () => {
+  const network: DeliverabilityNetwork = { owners: new Map([["machine-order", "replica-b"]]), replicas: new Map() };
+  const source = new HopRecordingOrchestrator("replica-a", network);
+  const target = new HopRecordingOrchestrator("replica-b", network);
+  const ws = makeFakeWs(1);
+  seedMachineConnection(target, "machine-order", ws);
+
+  const apiKey = "sk-ant-order-secret-555";
+  const startMessage: ServerToMachineMessage = {
+    type: "agent:start",
+    agentId: "agent-order",
+    launchId: "launch-order-1",
+    config: {
+      name: "order-agent",
+      displayName: "Order Agent",
+      description: null,
+      model: "claude-opus-4-6",
+      runtime: "claude",
+      runtimeConfig: {
+        version: 1,
+        runtime: "claude",
+        provider: { kind: "custom", apiUrl: "https://gw.example.test/v1", apiKey },
+        model: { kind: "custom", name: "claude-opus-4-6" },
+        mode: { kind: "default" },
+        reasoningEffort: null,
+        envVars: null,
+      },
+      reasoningEffort: null,
+      executionMode: "byoc",
+      envVars: { ANTHROPIC_API_KEY: apiKey },
+      sessionId: null,
+      serverUrl: "https://raft.example.test",
+      authToken: "",
+    },
+  };
+  const followUpDeliver: ServerToMachineMessage = {
+    type: "agent:deliver",
+    agentId: "agent-order",
+    message: makeAgentMessage("hello right after start"),
+    seq: 1,
+  };
+
+  let resolveSlowFetch!: (answer: { enabled: boolean; variant: string | null }) => void;
+  let fetchCalls = 0;
+  const slowFetch = new Promise<{ enabled: boolean; variant: string | null }>((resolve) => {
+    resolveSlowFetch = resolve;
+  });
+
+  // Simulate an expired cache (expiresAtMs: 0) with a slow DB read in flight.
+  __resetReplicaAgentConfigSealModeCacheForTests({
+    initialMode: "receive_only",
+    expiresAtMs: 0,
+    fetcher: () => {
+      fetchCalls++;
+      return slowFetch;
+    },
+  });
+  try {
+    await withReplicaSecret(async () => {
+      // Fire start + follow-up frame back-to-back without awaiting between them.
+      const p1 = sendRequired(source, "machine-order", startMessage);
+      const p2 = sendRequired(source, "machine-order", followUpDeliver);
+      const [r1, r2] = await Promise.all([p1, p2]);
+      assert.equal(r1, "cross_replica");
+      assert.equal(r2, "cross_replica");
+
+      // Both frames arrived in strict FIFO order BEFORE the slow DB refresh resolved!
+      assert.equal(fetchCalls, 1, "background refresh was kicked off without blocking delivery");
+      const receivedTypes = ws.sent.map((frame) => (JSON.parse(frame) as { type: string }).type);
+      assert.deepEqual(receivedTypes, ["agent:start", "agent:deliver"]);
+
+      // Now let the background refresh settle to "seal"; subsequent starts seal over Redis.
+      resolveSlowFetch({ enabled: true, variant: null });
+      await slowFetch;
+      await Promise.resolve();
+      const start2: ServerToMachineMessage = { ...startMessage, launchId: "launch-order-2" };
+      assert.equal(await sendRequired(source, "machine-order", start2), "cross_replica");
+      assert.equal(source.hops.at(-1)!.includes(apiKey), false, "after background refresh settles, subsequent starts cross Redis sealed");
+    });
+  } finally {
+    __resetReplicaAgentConfigSealModeCacheForTests();
+    source.shutdown();
+    target.shutdown();
+  }
+});
+
+// Reconciler step 12 (#proj-raft-computer:#48, decision 3): a runtime that
+// gets ready and then fails for good (an unsupported model, the same error
+// again and again, a crash streak) is reported after its readiness reset the
+// start-failure count. Each round here is wake → active → ready → the
+// daemon's report; the reason pauses at its first report, so message-driven
+// wakes start the agent once. RED proof (reverse-verified): with the reason
+// counted toward the threshold like `runtime_spawn_failed`, every wake starts
+// it again.
+async function readyThenStickyFailure(orchestrator: StartTimeoutDeterministicOrchestrator, n: number, reason: "model_unsupported" | "runtime_repeated_failure" | "runtime_spawn_failed"): Promise<void> {
+  const launchId = await wakeToSpawn(orchestrator, n);
+  await reportRuntimeReady(orchestrator, launchId);
+  await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "inactive", launchId } as MachineToServerMessage);
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:activity",
+    agentId: "agent-1",
+    detail: "Codex cannot use this model.",
+    detailKind: "runtime_unavailable",
+    launchId,
+    observedAtMs: 1_000,
+    isHeartbeat: false,
+    spawnFailure: { reason, ...(reason === "model_unsupported" ? { model: "gpt-unknown" } : {}) },
+  } as MachineToServerMessage);
+  await flushMicrotasks();
+}
+
+for (const reason of ["model_unsupported", "runtime_repeated_failure"] as const) {
+  test(`step 12: ${reason} after readiness pauses automatic wakes at the first report; ten more messages start nothing`, async () => {
+    const orchestrator = startTimeoutOrchestrator();
+    try {
+      await readyThenStickyFailure(orchestrator, 1, reason);
+      for (let n = 2; n <= 11; n++) {
+        await orchestrator.handleMachineMessage("machine-1", crashLoopWake(n));
+        await flushMicrotasks();
+      }
+      assert.equal(orchestrator.startMessages.length, 1, "one start");
+      assert.deepEqual(orchestrator.lastSpawnFailure(), reason === "model_unsupported"
+        ? { reason, model: "gpt-unknown", autoRestartPaused: true }
+        : { reason, autoRestartPaused: true, pauseRetryAtMs: await serverPauseRetryAtMs(orchestrator) }, "only a pause that retries by itself names its next try");
+      assert.equal(orchestrator.notices.length, 0, "no start-timeout notice");
+      const paused = orchestrator.events.filter((e) => e.name === "wake.start_failure" && e.attrs.outcome === "blocked");
+      assert.equal(paused.length, 1);
+      assert.equal(paused[0].attrs.pause_retry_in_ms, reason === "runtime_repeated_failure" ? PAUSE_RETRY_BASE_MS : undefined, "only repeated failures retry by themselves");
+    } finally {
+      orchestrator.shutdown();
+    }
+  });
+}
+
+test("step 12: the same rounds reported as runtime_spawn_failed (an older daemon) never pause: readiness resets the count", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    for (let n = 1; n <= 2 * START_FAILURE_THRESHOLD; n++) await readyThenStickyFailure(orchestrator, n, "runtime_spawn_failed");
+    assert.equal(orchestrator.startMessages.length, 2 * START_FAILURE_THRESHOLD);
+    assert.equal(orchestrator.events.filter((e) => e.name === "wake.start_failure" && e.attrs.outcome === "blocked").length, 0);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("step 12: a model_unsupported pause lifts when the agent's model changes", async () => {
+  const orchestrator = startTimeoutOrchestrator();
+  try {
+    await readyThenStickyFailure(orchestrator, 1, "model_unsupported");
+    await orchestrator.liftWakeBlockForConfigChange("agent-1", { runtimeValuesChanged: true });
+    await orchestrator.handleMachineMessage("machine-1", crashLoopWake(2));
+    await flushMicrotasks();
+    assert.equal(orchestrator.startMessages.length, 2);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+// Reconciler step 12 follow-up: the next try's time on the shown pause is the
+// server's, never a daemon's (Tenny, msg 858904eb: else a Computer could make
+// the web show any retry time).
+test("step 12 follow-up: a daemon's pauseRetryAtMs is dropped; the shown pause carries the breaker's own next try, and only when it retries by itself", async () => {
+  const forged = 42;
+  for (const reason of ["runtime_repeated_failure", "model_unsupported"] as const) {
+    const orchestrator = startTimeoutOrchestrator();
+    try {
+      const launchId = await wakeToSpawn(orchestrator, 1);
+      await reportRuntimeReady(orchestrator, launchId);
+      await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "inactive", launchId } as MachineToServerMessage);
+      await orchestrator.handleMachineMessage("machine-1", {
+        type: "agent:activity",
+        agentId: "agent-1",
+        detail: "The runtime kept failing.",
+        detailKind: "runtime_unavailable",
+        launchId,
+        observedAtMs: 1_000,
+        isHeartbeat: false,
+        spawnFailure: { reason, ...(reason === "model_unsupported" ? { model: "gpt-unknown" } : {}), autoRestartPaused: true, pauseRetryAtMs: forged },
+      } as unknown as MachineToServerMessage);
+      await flushMicrotasks();
+      const shown = orchestrator.lastSpawnFailure() as Record<string, unknown>;
+      assert.equal(shown.autoRestartPaused, true, reason);
+      if (reason === "runtime_repeated_failure") {
+        assert.equal(shown.pauseRetryAtMs, await serverPauseRetryAtMs(orchestrator));
+        assert.notEqual(shown.pauseRetryAtMs, forged);
+      } else {
+        assert.equal("pauseRetryAtMs" in shown, false, "a pause only a person lifts names no retry time");
+      }
+    } finally {
+      orchestrator.shutdown();
+    }
+  }
+});
+
+/** The due try of a repeated-failure pause starts, gets ready, and fails the same way again. */
+async function repeatedFailureTryFails(orchestrator: StartTimeoutDeterministicOrchestrator): Promise<void> {
+  const before = orchestrator.startMessages.length;
+  const due = await serverPauseRetryAtMs(orchestrator);
+  await advanceClockAndWaitForCondition(orchestrator.fakeClock, due - orchestrator.fakeClock.now() + 1_000, () => orchestrator.startMessages.length === before + 1);
+  const launchId = orchestrator.startMessages.at(-1)!.launchId!;
+  await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "active", launchId } as MachineToServerMessage);
+  await reportRuntimeReady(orchestrator, launchId);
+  await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "inactive", launchId } as MachineToServerMessage);
+  await orchestrator.handleMachineMessage("machine-1", {
+    type: "agent:activity",
+    agentId: "agent-1",
+    detail: "The runtime kept failing.",
+    detailKind: "runtime_unavailable",
+    launchId,
+    observedAtMs: 1_000,
+    isHeartbeat: false,
+    spawnFailure: { reason: "runtime_repeated_failure" },
+  } as MachineToServerMessage);
+  await flushMicrotasks();
+}
+
+function noJitterOrchestrator(): StartTimeoutDeterministicOrchestrator {
+  const orchestrator = new StartTimeoutDeterministicOrchestrator(undefined, undefined, () => 0.5);
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(1), "1.0.53", [DAEMON_CAPABILITY_STARTUP_READINESS]);
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  return orchestrator;
+}
+
+test("step 12 follow-up: the owner hears once when a repeated-failure pause's tries reach 8 hours; not again at the cap; again after a recovery and a new climb", async () => {
+  const orchestrator = noJitterOrchestrator();
+  const cooldown = async () => ((await (orchestrator as any).wakeCrashLoopBreaker.store.getWakeCrashLoopState("agent-1")).state.pauseRetryCooldownMs as number);
+  const capped = { agentId: "agent-1", runtime: "codex", reason: "runtime_repeated_failure", retryEveryMs: PAUSE_RETRY_MAX_MS };
+  try {
+    await readyThenStickyFailure(orchestrator, 1, "runtime_repeated_failure");
+    // 30 min pause; tries at 1 h, 2 h, 4 h: not yet the cap.
+    for (let n = 1; n <= 3; n++) await repeatedFailureTryFails(orchestrator);
+    assert.equal(await cooldown(), PAUSE_RETRY_MAX_MS / 2);
+    assert.deepEqual(orchestrator.cappedNotices, [], "below the cap the owner is not told");
+    await repeatedFailureTryFails(orchestrator);
+    assert.equal(await cooldown(), PAUSE_RETRY_MAX_MS);
+    assert.deepEqual(orchestrator.cappedNotices, [capped], "the first failed try at the cap tells the owner");
+    await repeatedFailureTryFails(orchestrator);
+    await repeatedFailureTryFails(orchestrator);
+    assert.equal(orchestrator.cappedNotices.length, 1, "staying at the cap tells nobody again");
+
+    // Recovery: the next try gets ready and keeps running; the agent's next ordinary start ends the chain.
+    const before = orchestrator.startMessages.length;
+    const due = await serverPauseRetryAtMs(orchestrator);
+    await advanceClockAndWaitForCondition(orchestrator.fakeClock, due - orchestrator.fakeClock.now() + 1_000, () => orchestrator.startMessages.length === before + 1);
+    const ok = orchestrator.startMessages.at(-1)!.launchId!;
+    await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "active", launchId: ok } as MachineToServerMessage);
+    await reportRuntimeReady(orchestrator, ok);
+    await orchestrator.handleMachineMessage("machine-1", { type: "agent:status", agentId: "agent-1", status: "inactive", launchId: ok } as MachineToServerMessage);
+    await flushMicrotasks();
+    await readyThenStickyFailure(orchestrator, 50, "runtime_repeated_failure");
+    assert.equal(await cooldown(), PAUSE_RETRY_BASE_MS, "the cooldown started over");
+    for (let n = 1; n <= 3; n++) await repeatedFailureTryFails(orchestrator);
+    assert.equal(orchestrator.cappedNotices.length, 1);
+    await repeatedFailureTryFails(orchestrator);
+    assert.deepEqual(orchestrator.cappedNotices, [capped, capped], "the cap reached again is news again");
+    assert.ok(orchestrator.events.some((e) => e.name === "wake.pause_retry_capped.owner_notice" && e.attrs.outcome === "posted"));
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("step 12 follow-up: a capped notice that could not be posted is asked for again on the next failed try", async () => {
+  const orchestrator = noJitterOrchestrator();
+  try {
+    orchestrator.cappedNoticePosts = false;
+    await readyThenStickyFailure(orchestrator, 1, "runtime_repeated_failure");
+    for (let n = 1; n <= 4; n++) await repeatedFailureTryFails(orchestrator);
+    assert.ok(orchestrator.events.some((e) => e.name === "wake.pause_retry_capped.owner_notice" && e.attrs.outcome === "no_owner"));
+    orchestrator.cappedNoticePosts = true;
+    await repeatedFailureTryFails(orchestrator);
+    await repeatedFailureTryFails(orchestrator);
+    assert.equal(orchestrator.cappedNotices.length, 1);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("busy-preserve diagnostics are recorded once per stale phase, and again when a new observation starts a new phase (task #proj-o11y:#25)", () => {
+  // The sweep keeps a stale busy snapshot without rewriting it, so the same
+  // agent stays stale: one busy_preserved + preserve_rebroadcast verdict pair
+  // per phase, repeats only counted on the sweep span.
+  const { sink, tracer } = makeDeterministicTracer();
+  const clock = new FakeClock();
+  clock.advance(60_000);
+  const orchestrator = new PersistedActivityLogDeterministicOrchestrator(new Map(), clock, tracer);
+  seedActiveAgent(orchestrator);
+  type Internals = {
+    agentActivity: Map<string, { activity: string; detail: string; detailKind: string; updatedAt: number; observedAtMs?: number }>;
+    refreshStaleTransientActivity(agentId: string, now: number): void;
+    busyPreservedRepeats: number;
+  };
+  const internals = orchestrator as unknown as Internals;
+  internals.agentActivity.set("agent-1", { activity: "working", detail: "Running tests", detailKind: "running_command", updatedAt: clock.now() - 30_000 });
+
+  for (let cadence = 0; cadence < 3; cadence += 1) {
+    clock.advance(30_000);
+    internals.refreshStaleTransientActivity("agent-1", clock.now());
+  }
+  const preserved = () => logEventAttrs(sink, "server.agent.stale_activity.busy_preserved").length;
+  const verdicts = () => logEventAttrs(sink, "lifecycle_v2.shadow_verdict")
+    .filter((verdict) => verdict.shadow_signal_site === "preserve_rebroadcast").length;
+  assert.equal(preserved(), 1, "three sweeps of one stale phase record one busy_preserved");
+  assert.equal(verdicts(), 1, "and one preserve_rebroadcast verdict");
+  assert.equal(internals.busyPreservedRepeats, 2, "the two repeats are counted for the sweep span");
+
+  // A later observation starts a new phase; when it goes stale too, it is recorded once more.
+  internals.agentActivity.set("agent-1", { activity: "working", detail: "Running tests", detailKind: "running_command", updatedAt: clock.now() - 30_000, observedAtMs: clock.now() - 30_000 });
+  clock.advance(30_000);
+  internals.refreshStaleTransientActivity("agent-1", clock.now());
+  assert.equal(preserved(), 2, "a new stale phase records again");
+  assert.equal(verdicts(), 2);
+
+  // A rewrite that keeps the observed time but changes what the agent is doing is a new phase too.
+  const kept = internals.agentActivity.get("agent-1")!;
+  internals.agentActivity.set("agent-1", { ...kept, activity: "thinking", detailKind: "thinking" });
+  clock.advance(30_000);
+  internals.refreshStaleTransientActivity("agent-1", clock.now());
+  assert.equal(preserved(), 3, "same observed time, different activity: recorded");
+
+  orchestrator.shutdown();
+});
+
+test("#68 F1: readiness reports are rate limited per Computer (20 per window), below the default budget", async () => {
+  const clock = new FakeClock();
+  const { tracer } = makeDeterministicTracer();
+  const orchestrator = new PersistTrackingDeterministicOrchestrator(undefined, clock, tracer);
+  (orchestrator as any).daemonIngressRateLimitWindowMs = 1_000;
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+  let ingested = 0;
+  (orchestrator as any).ingestRuntimeReadiness = async () => { ingested += 1; };
+  for (let seq = 1; seq <= 25; seq += 1) {
+    await orchestrator.handleMachineMessage("machine-1", { type: "machine:runtime_readiness", seq, facts: [] } as MachineToServerMessage);
+  }
+  assert.equal(ingested, 20, "the rest of the window is dropped");
+  clock.advance(1_000);
+  await orchestrator.handleMachineMessage("machine-1", { type: "machine:runtime_readiness", seq: 26, facts: [] } as MachineToServerMessage);
+  assert.equal(ingested, 21, "a new window takes reports again");
+  orchestrator.shutdown();
+});
+
+// --- #oar-raft:#22: a live agent's heartbeat keeps its busy state readable ---
+//
+// A daemon re-sends its unchanged busy activity every 60 s (`isHeartbeat:
+// true`). The read path served `online` once the snapshot's observed time was
+// 90 s old, and a heartbeat never refreshed it, so a live agent read `online`
+// on most reads. A same-content heartbeat now refreshes only a server-time
+// liveness stamp (local snapshot and owner mirror), and reads use a 150 s
+// threshold, longer than the 90 s sweep.
+
+const LIVENESS_ACTIVITY = { activity: "working", activityKind: "working", detail: "Running tests", detailKind: "running_command" } as const;
+
+function livenessFactFrame(clientSeq: number, observedAtMs: number, extra: Record<string, unknown> = {}): MachineToServerMessage {
+  return {
+    type: "agent:activity",
+    agentId: "agent-1",
+    ...LIVENESS_ACTIVITY,
+    entries: [{ kind: "status", ...LIVENESS_ACTIVITY }],
+    launchId: "L-1",
+    clientSeq,
+    producerFactId: `daemon_activity:agent-1:L-1:${clientSeq}`,
+    observedAtMs,
+    isHeartbeat: false,
+    ...extra,
+  } as unknown as MachineToServerMessage;
+}
+
+function livenessHeartbeatFrame(clientSeq: number, observedAtMs: number, extra: Record<string, unknown> = {}): MachineToServerMessage {
+  return {
+    type: "agent:activity",
+    agentId: "agent-1",
+    ...LIVENESS_ACTIVITY,
+    launchId: "L-1",
+    clientSeq,
+    producerFactId: `daemon_activity:agent-1:L-1:${clientSeq}`,
+    observedAtMs,
+    isHeartbeat: true,
+    ...extra,
+  } as unknown as MachineToServerMessage;
+}
+
+function setupLivenessOwner(tracer?: Tracer) {
+  const clock = new FakeClock();
+  clock.advance(10_000);
+  const orchestrator = new PersistedActivityLogDeterministicOrchestrator(new Map(), clock, tracer);
+  const store = (orchestrator as any).replicaStateStore as InMemoryReplicaStateStore;
+  seedActiveAgent(orchestrator);
+  const conn = seedMachineConnection(orchestrator, "machine-1", makeFakeWs());
+  // The Computer stays connected (ws ping/pong) whatever the agent does.
+  const keepMachineConnected = () => { conn.lastPong = clock.now(); };
+  return { clock, orchestrator, store, keepMachineConnected };
+}
+
+for (const kernel of [false, true]) {
+  const mode = `kernel arbitration ${kernel ? "on" : "off"}`;
+
+  test(`#oar-raft:#22 a same-content heartbeat refreshes only the liveness stamp, at server time, without a log row or broadcast (${mode})`, async () => {
+    await withKernelEnvAsync(kernel, async () => {
+      const { sink, tracer } = makeDeterministicTracer();
+      const { clock, orchestrator, store } = setupLivenessOwner(tracer);
+      try {
+        await orchestrator.handleMachineMessage("machine-1", livenessFactFrame(1, clock.now()));
+        await flushMicrotasks();
+        const factSnapshot = structuredClone((orchestrator as any).agentActivity.get("agent-1"));
+        assert.equal(factSnapshot.observedAtMs, 10_000);
+        assert.equal(factSnapshot.livenessAtMs, undefined);
+        const logBefore = await orchestrator.listRecentActivityLog("agent-1");
+        assert.equal(logBefore.length, 1, "the fact itself is the one durable row");
+        const emittedBefore = orchestrator.emittedActivityPayloads.length;
+
+        clock.advance(60_000);
+        // The daemon's clock runs 10 min ahead: the stamp must be this server's receive time.
+        await orchestrator.handleMachineMessage("machine-1", livenessHeartbeatFrame(2, clock.now() + 600_000));
+        await flushMicrotasks();
+
+        const snapshot = (orchestrator as any).agentActivity.get("agent-1");
+        assert.equal(snapshot.livenessAtMs, 70_000, "server receive time, not the daemon clock");
+        assert.equal(snapshot.observedAtMs, 10_000, "a replay never moves the kernel's observed clock");
+        assert.equal(snapshot.activity, "working");
+        assert.equal(snapshot.detail, "Running tests");
+        assert.equal(snapshot.detailKind, "running_command");
+        if (kernel) {
+          assert.deepEqual(snapshot, { ...factSnapshot, livenessAtMs: 70_000 }, "time-only write: nothing else in the snapshot changes");
+        }
+
+        const mirrored = store.agentActivities.get("agent-1");
+        assert.equal(mirrored?.livenessAtMs, 70_000, "the owner mirror carries the stamp to other replicas");
+        assert.equal(mirrored?.observedAtMs, 10_000);
+        assert.equal(mirrored?.activity, "working");
+        assert.equal(mirrored?.detail, "Running tests");
+
+        assert.deepEqual(await orchestrator.listRecentActivityLog("agent-1"), logBefore, "no activity log row");
+        const newFrames = orchestrator.emittedActivityPayloads.slice(emittedBefore);
+        if (kernel) {
+          assert.deepEqual(newFrames, [], "no broadcast to clients");
+        } else {
+          // Kernel-off already sent heartbeats as refresh-only frames (the web's
+          // Working-now row relies on them); the liveness refresh adds none.
+          assert.equal(newFrames.length, 1);
+          assert.equal(newFrames[0]?.isRefreshOnly, true);
+          assert.equal(newFrames[0]?.isHeartbeat, true);
+          assert.equal(newFrames[0]?.entries, undefined);
+        }
+
+        const refreshEvents = logEventAttrs(sink, "activity.liveness.refresh");
+        assert.equal(refreshEvents.length, 1);
+        assert.equal(refreshEvents[0]?.action, "liveness_refresh");
+        assert.equal(refreshEvents[0]?.reason, "replayed_heartbeat_same_content");
+        assert.equal(refreshEvents[0]?.liveness_age_sec, 60);
+      } finally {
+        orchestrator.shutdown();
+      }
+    });
+  });
+
+  test(`#oar-raft:#22 a 60 s heartbeat stream keeps owner and non-owner reads working well past 90 s (${mode})`, async () => {
+    await withKernelEnvAsync(kernel, async () => {
+      const { clock, orchestrator, store, keepMachineConnected } = setupLivenessOwner();
+      store.machineReplicas.add("machine-1");
+      const reader = new DeterministicAgentOrchestrator(store, clock);
+      seedActiveAgent(reader);
+      try {
+        await orchestrator.handleMachineMessage("machine-1", livenessFactFrame(1, clock.now()));
+        await flushMicrotasks();
+
+        // Five heartbeat periods: 300 s past the fact, well past both 90 s and 150 s.
+        for (let beat = 1; beat <= 5; beat += 1) {
+          clock.advance(59_000);
+          keepMachineConnected();
+          const at = `${(beat - 1) * 60 + 59} s after the fact`;
+          assert.equal((await orchestrator.getActivity("agent-1")).activity, "working", `owner read ${at}`);
+          assert.equal((await reader.getActivity("agent-1")).activity, "working", `non-owner (mirror) read ${at}`);
+          clock.advance(1_000);
+          await orchestrator.handleMachineMessage("machine-1", livenessHeartbeatFrame(beat + 1, clock.now()));
+          await flushMicrotasks();
+        }
+        assert.equal((orchestrator as any).agentActivity.get("agent-1").observedAtMs, 10_000, "still the fact's observed time");
+        assert.equal((orchestrator as any).agentActivity.get("agent-1").livenessAtMs, 310_000);
+      } finally {
+        reader.shutdown();
+        orchestrator.shutdown();
+      }
+    });
+  });
+
+  test(`#oar-raft:#22 a stale launch's heartbeat does not refresh liveness (${mode})`, async () => {
+    await withKernelEnvAsync(kernel, async () => {
+      const { sink, tracer } = makeDeterministicTracer();
+      const { clock, orchestrator, store } = setupLivenessOwner(tracer);
+      try {
+        await orchestrator.handleMachineMessage("machine-1", livenessFactFrame(1, clock.now()));
+        await flushMicrotasks();
+
+        // The agent restarted as L-2. Unguarded, the L-1 heartbeat passes the
+        // launch guard, but proves nothing about the current launch.
+        (orchestrator as any).updateCache("agent-1", { expectedLaunchId: "L-2", launchGuardMode: "legacy" });
+        clock.advance(60_000);
+        await orchestrator.handleMachineMessage("machine-1", livenessHeartbeatFrame(2, clock.now()));
+        await flushMicrotasks();
+        assert.equal((orchestrator as any).agentActivity.get("agent-1").livenessAtMs, undefined);
+        assert.equal(store.agentActivities.get("agent-1")?.livenessAtMs, undefined);
+        const refreshEvents = logEventAttrs(sink, "activity.liveness.refresh");
+        assert.equal(refreshEvents.at(-1)?.action, "none");
+        assert.equal(refreshEvents.at(-1)?.reason, "stale_launch");
+
+        // Guarded, the launch guard drops it before any write.
+        (orchestrator as any).updateCache("agent-1", { expectedLaunchId: "L-2", launchGuardMode: "guarded" });
+        clock.advance(60_000);
+        await orchestrator.handleMachineMessage("machine-1", livenessHeartbeatFrame(3, clock.now()));
+        await flushMicrotasks();
+        assert.equal((orchestrator as any).agentActivity.get("agent-1").livenessAtMs, undefined);
+        assert.equal(store.agentActivities.get("agent-1")?.livenessAtMs, undefined);
+        assert.equal(logEventAttrs(sink, "activity.ingest.dropped").at(-1)?.reason, "stale_launch_guard");
+      } finally {
+        orchestrator.shutdown();
+      }
+    });
+  });
+
+  test(`#oar-raft:#22 with heartbeats stopped, a read falls back to online only after 150 s, and says why (${mode})`, async () => {
+    await withKernelEnvAsync(kernel, async () => {
+      const { sink, tracer } = makeDeterministicTracer();
+      const { clock, orchestrator, keepMachineConnected } = setupLivenessOwner(tracer);
+      try {
+        await orchestrator.handleMachineMessage("machine-1", livenessFactFrame(1, clock.now()));
+        await flushMicrotasks();
+        clock.advance(60_000);
+        await orchestrator.handleMachineMessage("machine-1", livenessHeartbeatFrame(2, clock.now()));
+        await flushMicrotasks();
+
+        // The runtime stops: no more heartbeats. Past the sweep's 90 s, the
+        // read still serves the state while a probe could answer.
+        clock.advance(149_000);
+        keepMachineConnected();
+        assert.equal((await orchestrator.getActivity("agent-1")).activity, "working", "149 s after the last heartbeat");
+
+        clock.advance(2_000);
+        keepMachineConnected();
+        assert.deepEqual(await orchestrator.getActivity("agent-1"), { activity: "online", activityDetail: "" }, "151 s after the last heartbeat");
+
+        const normalized = sink.getAllSpans()
+          .filter((span) => span.name === "server.agent.activity.resolve")
+          .flatMap((span) => spanEvents(sink, span))
+          .filter((event) => event.name === "activity.hint.normalized");
+        assert.equal(normalized.length, 1, "only the stale read is normalized");
+        assert.equal(normalized[0]?.attrs?.reason, "observed_at_stale");
+        assert.equal(normalized[0]?.attrs?.age_sec, 151);
+        assert.equal(normalized[0]?.attrs?.stale_after_sec, 150);
+        assert.equal(normalized[0]?.attrs?.activity, "working");
+        assert.equal(normalized[0]?.attrs?.result, "online");
+      } finally {
+        orchestrator.shutdown();
+      }
+    });
+  });
+}
+
+test("#oar-raft:#22 kernel arbitration on: a liveness refresh never orders later daemon facts out", async () => {
+  // The stamp is server time; facts carry the daemon's clock. Had the
+  // heartbeat moved observedAtMs to its receive time, an idle fact the daemon
+  // stamped a moment earlier (in flight, or a slightly slow clock) would lose
+  // as stale_observed and the agent would stay busy.
+  await withKernelEnvAsync(true, async () => {
+    const { clock, orchestrator } = setupLivenessOwner();
+    try {
+      await orchestrator.handleMachineMessage("machine-1", livenessFactFrame(1, clock.now()));
+      await flushMicrotasks();
+      clock.advance(60_000);
+      await orchestrator.handleMachineMessage("machine-1", livenessHeartbeatFrame(2, clock.now()));
+      await flushMicrotasks();
+      assert.equal((orchestrator as any).agentActivity.get("agent-1").livenessAtMs, 70_000);
+
+      clock.advance(100);
+      await orchestrator.handleMachineMessage("machine-1", livenessFactFrame(3, 69_000, {
+        activity: "online",
+        activityKind: "online",
+        detail: "",
+        detailKind: "idle",
+        entries: [{ kind: "status", activity: "online", activityKind: "online", detail: "", detailKind: "idle" }],
+      }));
+      await flushMicrotasks();
+
+      const snapshot = (orchestrator as any).agentActivity.get("agent-1");
+      assert.equal(snapshot.activity, "online", "the daemon's later fact wins on its own clock");
+      assert.equal(snapshot.observedAtMs, 69_000);
+      assert.equal(snapshot.livenessAtMs, undefined, "the stamp belonged to the replaced content");
+    } finally {
+      orchestrator.shutdown();
+    }
+  });
+});
+
+for (const kernelEnabled of [false, true]) {
+  test(`#triage:#471 kernel=${kernelEnabled}: history-only CLI action records persist log entries without refreshing stale working`, async () => {
+    await withKernelEnvAsync(kernelEnabled, async () => {
+      const { clock, orchestrator, keepMachineConnected } = setupLivenessOwner();
+      try {
+        await orchestrator.handleMachineMessage("machine-1", livenessFactFrame(1, clock.now()));
+        await flushMicrotasks();
+        const initialSnapshot = { ...(orchestrator as any).agentActivity.get("agent-1") };
+        assert.equal(initialSnapshot.activity, "working");
+        assert.equal(initialSnapshot.observedAtMs, 10_000);
+
+        // History-only CLI action at +80s and +151s must not advance observedAtMs/updatedAt.
+        (orchestrator as any).agentActivity.get("agent-1").toolStuck = {
+          toolName: "bash",
+          startedAtMs: 10_000,
+          elapsedMs: 120_000,
+        };
+        const snapshotWithToolStuck = { ...(orchestrator as any).agentActivity.get("agent-1") };
+
+        clock.advance(80_000);
+        keepMachineConnected();
+        await orchestrator.recordAgentRaftAction("agent-1", {
+          title: "Read channel messages",
+          text: "target: #general",
+        });
+        assert.deepEqual((orchestrator as any).agentActivity.get("agent-1"), snapshotWithToolStuck);
+        assert.equal(orchestrator.emittedActivityPayloads.at(-1)?.activity, "working");
+
+        clock.advance(71_000);
+        keepMachineConnected();
+        await orchestrator.recordAgentRaftAction("agent-1", {
+          title: "Checked inbox",
+          text: "target: #general",
+        });
+        assert.deepEqual((orchestrator as any).agentActivity.get("agent-1"), snapshotWithToolStuck);
+        assert.equal(orchestrator.emittedActivityPayloads.at(-1)?.activity, "online");
+        assert.equal(orchestrator.emittedActivityPayloads.at(-1)?.toolStuck, undefined, "stale-busy fallback row must not leak toolStuck");
+
+        const recentLog = await orchestrator.listRecentActivityLog("agent-1");
+        const titles = recentLog
+          .filter((item) => item.entry.kind === "slock_action")
+          .map((item) => (item.entry as { title?: string }).title);
+        assert.deepEqual(titles, ["Read channel messages", "Checked inbox"]);
+
+        // Past the 150s read-stale threshold, the agent normalizes to online.
+        const resolved = await orchestrator.getActivity("agent-1");
+        assert.equal(resolved.activity, "online");
+      } finally {
+        orchestrator.shutdown();
+      }
+    });
+  });
+
+  test(`#triage:#487 (#3925) kernel=${kernelEnabled}: probe echo of stale working does not refresh observedAtMs, while probe online still clears it`, async () => {
+    await withKernelEnvAsync(kernelEnabled, async () => {
+      const { clock, orchestrator, keepMachineConnected } = setupLivenessOwner();
+      try {
+        const startTime = clock.now();
+        await orchestrator.handleMachineMessage("machine-1", {
+          type: "agent:activity",
+          agentId: "agent-1",
+          activity: "working",
+          activityKind: "working",
+          detail: "Message received",
+          detailKind: "message_received",
+          launchId: "launch-1",
+          clientSeq: 1,
+          observedAtMs: startTime,
+          isHeartbeat: false,
+          entries: [{ kind: "status", activity: "working", activityKind: "working", detail: "Message received", detailKind: "message_received" }],
+        } as MachineToServerMessage);
+        await flushMicrotasks();
+
+        // Advance past the 90s sweep threshold and answer the probe without observedAtMs (legacy daemon echo).
+        clock.advance(95_000);
+        keepMachineConnected();
+        await (orchestrator as any).sweepStaleActivities();
+        await flushMicrotasks();
+        const probeId = [...(orchestrator as any).pendingActivityProbes.keys()][0] as string;
+        assert.ok(probeId, "stale working triggers an activity probe");
+
+        await orchestrator.handleMachineMessage("machine-1", {
+          type: "agent:activity",
+          agentId: "agent-1",
+          activity: "working",
+          activityKind: "working",
+          detail: "Message received",
+          detailKind: "message_received",
+          launchId: "launch-1",
+          clientSeq: 2,
+          probeId,
+          isHeartbeat: false,
+        } as MachineToServerMessage);
+        await flushMicrotasks();
+
+        assert.equal((orchestrator as any).pendingActivityProbes.size, 0, "probe response still clears pending probe");
+        assert.equal((orchestrator as any).agentActivity.get("agent-1").observedAtMs, startTime, "probe echo must not advance observedAtMs");
+
+        // Past 150s from the real observation, read normalizes to online despite the probe echo at 95s.
+        clock.advance(60_000);
+        keepMachineConnected();
+        const normalized = await orchestrator.getActivity("agent-1");
+        assert.equal(normalized.activity, "online");
+
+        // A probe response reporting a real state change (online) still replaces stale working immediately.
+        await orchestrator.handleMachineMessage("machine-1", {
+          type: "agent:activity",
+          agentId: "agent-1",
+          activity: "online",
+          activityKind: "online",
+          detail: "",
+          detailKind: "idle",
+          launchId: "launch-1",
+          clientSeq: 3,
+          probeId: "probe-clear",
+          isHeartbeat: false,
+        } as MachineToServerMessage);
+        await flushMicrotasks();
+        assert.equal((orchestrator as any).agentActivity.get("agent-1").activity, "online");
+      } finally {
+        orchestrator.shutdown();
+      }
+    });
+  });
+
+  test(`#proj-runtime:#84 kernel=${kernelEnabled}: concurrent model_response_started (billing DB await) and turn-end online stay serialized per agent`, async () => {
+    await withKernelEnvAsync(kernelEnabled, async () => {
+      const { clock, orchestrator } = setupLivenessOwner();
+      try {
+        type InternalOrchestrator = {
+          agentActivity: Map<string, { activity: string; detail: string; detailKind: string }>;
+          clearPersistedBillingErrorOnRecovery: (agentId: string, proof: unknown) => Promise<unknown>;
+          agentStateCache: Map<string, Record<string, unknown>>;
+        };
+        const internal = orchestrator as unknown as InternalOrchestrator;
+        // Add a second agent on the same machine to verify cross-agent independence.
+        const agent1 = internal.agentStateCache.get("agent-1");
+        assert.ok(agent1);
+        internal.agentStateCache.set("agent-2", { ...agent1, id: "agent-2", name: "agent-2", expectedLaunchId: "launch-2" });
+
+        let releaseBillingCheck: (() => void) | null = null;
+        let billingCheckStarted = false;
+        const originalBillingCheck = internal.clearPersistedBillingErrorOnRecovery.bind(orchestrator);
+        internal.clearPersistedBillingErrorOnRecovery = async (agentId: string, proof: unknown) => {
+          if (agentId === "agent-1" && !billingCheckStarted) {
+            billingCheckStarted = true;
+            await new Promise<void>((resolve) => {
+              releaseBillingCheck = resolve;
+            });
+            return null;
+          }
+          return originalBillingCheck(agentId, proof);
+        };
+
+        const t0 = clock.now();
+        // Fire both turn-end frames concurrently, matching ws.on("message"):
+        // seq 28 hits clearPersistedBillingErrorOnRecovery (model_response_started + text entry),
+        // seq 29 (online/idle) skips it. Without per-agent serialization, seq 29 overtakes seq 28
+        // and seq 28 later overwrites agentActivity back to empty-detail working.
+        const frame28 = orchestrator.handleMachineMessage("machine-1", {
+          type: "agent:activity",
+          agentId: "agent-1",
+          activity: "working",
+          activityKind: "working",
+          detail: "",
+          detailKind: "model_response_started",
+          launchId: "launch-1",
+          clientSeq: 28,
+          observedAtMs: t0,
+          isHeartbeat: false,
+          entries: [{ kind: "text", text: "ok" }],
+        } as MachineToServerMessage);
+        const frame29 = orchestrator.handleMachineMessage("machine-1", {
+          type: "agent:activity",
+          agentId: "agent-1",
+          activity: "online",
+          activityKind: "online",
+          detail: "",
+          detailKind: "idle",
+          launchId: "launch-1",
+          clientSeq: 29,
+          observedAtMs: t0 + 1,
+          isHeartbeat: false,
+          entries: [{ kind: "status", activity: "online", activityKind: "online", detail: "", detailKind: "idle" }],
+        } as MachineToServerMessage);
+
+        await flushMicrotasks();
+        assert.equal(billingCheckStarted, true, "seq 28 entered clearPersistedBillingErrorOnRecovery");
+        assert.equal(internal.agentActivity.get("agent-1"), undefined, "seq 29 must wait behind seq 28");
+
+        // Another agent on the same machine must not be blocked by agent-1's queue.
+        await orchestrator.handleMachineMessage("machine-1", {
+          type: "agent:activity",
+          agentId: "agent-2",
+          activity: "online",
+          activityKind: "online",
+          detail: "",
+          detailKind: "idle",
+          launchId: "launch-2",
+          clientSeq: 1,
+          observedAtMs: t0 + 2,
+          isHeartbeat: false,
+          entries: [{ kind: "status", activity: "online", activityKind: "online", detail: "", detailKind: "idle" }],
+        } as MachineToServerMessage);
+        assert.equal(internal.agentActivity.get("agent-2")?.activity, "online");
+
+        assert.ok(releaseBillingCheck, "deferred billing check handle captured");
+        (releaseBillingCheck as () => void)();
+        await Promise.all([frame28, frame29]);
+        await flushMicrotasks();
+
+        const finalSnapshot = internal.agentActivity.get("agent-1");
+        assert.equal(finalSnapshot?.activity, "online", "final stored state must be online, not overwritten back to working");
+        assert.equal(finalSnapshot?.detailKind, "idle");
+        const agent1Emits = orchestrator.emittedActivityPayloads
+          .filter((entry) => entry.agentId === "agent-1")
+          .map((entry) => entry.activity);
+        assert.deepEqual(agent1Emits, ["working", "online"]);
+      } finally {
+        orchestrator.shutdown();
+      }
+    });
+  });
+
+  test(`#proj-runtime:#84 kernel=${kernelEnabled}: matched live probeId offline response without launchId clears stale working, while unsolicited/stale-launch ones stay dropped`, async () => {
+    await withKernelEnvAsync(kernelEnabled, async () => {
+      const { clock, orchestrator, keepMachineConnected } = setupLivenessOwner();
+      try {
+        type InternalOrchestrator = {
+          agentActivity: Map<string, { activity: string; detail: string; detailKind: string }>;
+          pendingActivityProbes: Map<string, { agentId: string; expectedLaunchId: string | null }>;
+          agentStateCache: Map<string, { expectedLaunchId?: string | null; launchGuardMode?: string }>;
+          sweepStaleActivities: () => Promise<unknown>;
+        };
+        const internal = orchestrator as unknown as InternalOrchestrator;
+        const cached = internal.agentStateCache.get("agent-1")!;
+        cached.launchGuardMode = "guarded";
+        cached.expectedLaunchId = "launch-1";
+        const startTime = clock.now();
+        await orchestrator.handleMachineMessage("machine-1", {
+          type: "agent:activity",
+          agentId: "agent-1",
+          activity: "working",
+          activityKind: "working",
+          detail: "",
+          detailKind: "model_response_started",
+          launchId: "launch-1",
+          clientSeq: 1,
+          observedAtMs: startTime,
+          isHeartbeat: false,
+          entries: [{ kind: "status", activity: "working", activityKind: "working", detail: "", detailKind: "model_response_started" }],
+        } as MachineToServerMessage);
+        await flushMicrotasks();
+
+        // Unsolicited launchless offline frame is still dropped for a guarded agent.
+        await orchestrator.handleMachineMessage("machine-1", {
+          type: "agent:activity",
+          agentId: "agent-1",
+          activity: "offline",
+          activityKind: "offline",
+          detail: "Agent not running",
+          detailKind: "runtime_unavailable",
+          clientSeq: 2,
+          isHeartbeat: false,
+        } as MachineToServerMessage);
+        await flushMicrotasks();
+        assert.equal(internal.agentActivity.get("agent-1")?.activity, "working", "unsolicited launchless offline stays dropped");
+
+        // Trigger the 90s stale sweep probe.
+        clock.advance(95_000);
+        keepMachineConnected();
+        await internal.sweepStaleActivities();
+        await flushMicrotasks();
+        const probeId = [...internal.pendingActivityProbes.keys()][0];
+        assert.ok(probeId, "stale working triggers an activity probe");
+
+        // If a new launch started after the probe was minted, the old launchless probe answer is still rejected.
+        cached.expectedLaunchId = "launch-2";
+        await orchestrator.handleMachineMessage("machine-1", {
+          type: "agent:activity",
+          agentId: "agent-1",
+          activity: "offline",
+          activityKind: "offline",
+          detail: "Agent not running",
+          detailKind: "runtime_unavailable",
+          clientSeq: 3,
+          probeId,
+          isHeartbeat: false,
+        } as MachineToServerMessage);
+        await flushMicrotasks();
+        assert.equal(internal.agentActivity.get("agent-1")?.activity, "working", "launchless probe answer for superseded launch stays dropped");
+        assert.equal(internal.pendingActivityProbes.has(probeId), true);
+
+        // With the same launch generation still expected, the matched live probeId offline response clears stale working.
+        cached.expectedLaunchId = "launch-1";
+        await orchestrator.handleMachineMessage("machine-1", {
+          type: "agent:activity",
+          agentId: "agent-1",
+          activity: "offline",
+          activityKind: "offline",
+          detail: "Agent not running",
+          detailKind: "runtime_unavailable",
+          clientSeq: 4,
+          probeId,
+          isHeartbeat: false,
+        } as MachineToServerMessage);
+        await flushMicrotasks();
+        assert.equal(internal.pendingActivityProbes.size, 0, "matched offline probe clears pendingActivityProbes");
+        const clearedSnapshot = internal.agentActivity.get("agent-1");
+        assert.equal(clearedSnapshot?.activity, "online", "matched launchless offline probe clears stuck working as online/idle, not failed-start offline");
+        assert.equal(clearedSnapshot?.detail, "");
+        assert.equal(clearedSnapshot?.detailKind, "idle");
+      } finally {
+        orchestrator.shutdown();
+      }
+    });
+  });
+}
+
+// #proj-raft-computer:#136 — a Computer that acks on take holds an agent's
+// deliveries on the server, not on the Computer: while the hold lasts the
+// server delivers nothing, a held rejection hands a delivery back, and the
+// release sends everything again oldest first. docs/contracts/agent-delivery-hold.md.
+const ACK_ON_TAKE = [DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1];
+
+class DeliveryHoldTestStore extends InMemoryReplicaStateStore {
+  readonly readyOwedWakeMarks = new Map<string, number>();
+  /** Set to hold the next hold read until it resolves (interleaving tests). */
+  nextHoldRead: Promise<void> | null = null;
+  async setReadyOwedWakeAt(agentId: string, atMs: number): Promise<void> { this.readyOwedWakeMarks.set(agentId, atMs); }
+  async getReadyOwedWakeAt(agentId: string): Promise<number | null> { return this.readyOwedWakeMarks.get(agentId) ?? null; }
+  readonly holdReleaseNoticeMarks = new Map<string, number>();
+  readonly holdReleaseNoticeMarkReads: string[] = [];
+  async setHoldReleaseNoticeAt(agentId: string, atMs: number): Promise<void> { this.holdReleaseNoticeMarks.set(agentId, atMs); }
+  async getHoldReleaseNoticeAt(agentId: string): Promise<number | null> {
+    this.holdReleaseNoticeMarkReads.push(agentId);
+    return this.holdReleaseNoticeMarks.get(agentId) ?? null;
+  }
+  override async getAgentDeliveryHold(agentId: string): Promise<AgentDeliveryHoldRecord | null> {
+    const gate = this.nextHoldRead;
+    this.nextHoldRead = null;
+    if (gate) await gate;
+    return super.getAgentDeliveryHold(agentId);
+  }
+}
+
+class DeliveryHoldOrchestrator extends ReadyReconcileSocketDeliveryOrchestrator {
+  readonly requeuedAppEvents: string[] = [];
+  owedTargets: string[] = [];
+  /** Tracked mentions the durable recovery would claim (its DB rows are not the subject here). */
+  mentionRecoveries: Array<{ payload: AgentMessage; identity: Record<string, unknown> }> = [];
+  /** The agent row's machine, when a test moves the agent (the cache is what this replica saw last). */
+  persistedMachineId: string | null = null;
+  readonly mentionClaims: string[] = [];
+  /** Occurrence ids whose claim fails (identity drift): not sent. */
+  readonly failingMentionClaims = new Set<string>();
+  protected override async listDurableMentionRecoveries(): Promise<any[]> {
+    return this.mentionRecoveries.map((recovery) => ({
+      ...recovery,
+      claim: async () => {
+        if (this.failingMentionClaims.has(String(recovery.identity.occurrenceId))) return false;
+        this.mentionClaims.push(String(recovery.identity.occurrenceId));
+        return true;
+      },
+    }));
+  }
+  protected override async loadAgentForDelivery(agentId: string): Promise<any> {
+    const row = await super.loadAgentForDelivery(agentId);
+    return row && this.persistedMachineId ? { ...row, machineId: this.persistedMachineId } : row;
+  }
+  protected override async requeueHeldAppEvent(_agentId: string, eventId: string): Promise<void> {
+    this.requeuedAppEvents.push(eventId);
+  }
+  /**
+   * The durable owed set by message (each in its conversation); when set it
+   * wins over owedTargets, and a release's re-sent messages are left out of it.
+   */
+  owedMessages: Array<{ channelId: string; messageId: string; createdAtMs?: number }> | null = null;
+  /** Each owed read's window (a release: created before it, and its re-sent message ids). */
+  readonly owedReads: Array<{ createdBefore?: Date; excludeMessageIds?: readonly string[] }> = [];
+  /** Each owed read's `createdSince`. */
+  readonly owedReadsSince: Date[] = [];
+  /** Run once inside the next owed read (frames that arrive while it is in flight). */
+  duringOwedRead: (() => Promise<void>) | null = null;
+  protected override async readReadyOwedTargets(
+    _agentId: string,
+    createdSince: Date,
+    window: { createdBefore?: Date; excludeMessageIds?: readonly string[] } = {},
+  ): Promise<string[] | null> {
+    this.owedReads.push(window);
+    this.owedReadsSince.push(createdSince);
+    const during = this.duringOwedRead;
+    this.duringOwedRead = null;
+    if (during) await during();
+    if (!this.owedMessages) return this.owedTargets;
+    const excluded = new Set(window.excludeMessageIds ?? []);
+    // A message with a creation time is owed only inside the read's time window.
+    const inWindow = (owed: { createdAtMs?: number }) => owed.createdAtMs === undefined
+      || (owed.createdAtMs >= createdSince.getTime() && (!window.createdBefore || owed.createdAtMs < window.createdBefore.getTime()));
+    return [...new Set(this.owedMessages.filter((owed) => !excluded.has(owed.messageId) && inWindow(owed)).map((owed) => owed.channelId))];
+  }
+  protected override async isReadyOwedWakeEnabled(): Promise<boolean> {
+    return true;
+  }
+  protected override async loadAgentForStart(agentId: string) {
+    const cached = (this as any).agentStateCache.get(agentId);
+    return {
+      id: agentId, serverId: "server-1", machineId: cached?.machineId ?? "machine-1", sessionId: null, status: cached?.status ?? "active",
+      name: "agent-1", displayName: null, avatarUrl: null, description: null, model: "gpt-5", runtime: "codex",
+      reasoningEffort: null, envVars: null, executionMode: "cloud", deletedAt: null, createdAt: new Date(0), updatedAt: new Date(0),
+    } as Awaited<ReturnType<DeterministicAgentOrchestrator["loadAgentForStart"]>>;
+  }
+}
+
+function deliveryHoldFixture(options: { capable?: boolean; store?: DeliveryHoldTestStore; clock?: FakeClock } = {}) {
+  const clock = options.clock ?? new FakeClock();
+  if (!options.clock) clock.advance(1_000);
+  const store = options.store ?? new DeliveryHoldTestStore();
+  const orchestrator = new DeliveryHoldOrchestrator(store, clock);
+  const ws = makeFakeWs(1);
+  const conn = seedMachineConnection(orchestrator, "machine-1", ws, "1.0.0", options.capable === false ? [] : ACK_ON_TAKE);
+  (conn as { daemonInstanceId?: string }).daemonInstanceId = "daemon-a";
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  const frames = () => ws.sent
+    .map((raw) => JSON.parse(raw) as ServerToMachineMessage)
+    .filter((msg): msg is Extract<ServerToMachineMessage, { type: "agent:deliver" }> => msg.type === "agent:deliver");
+  const handle = async (msg: Record<string, unknown>) => {
+    await orchestrator.handleMachineMessage("machine-1", { agentId: "agent-1", ...msg } as unknown as MachineToServerMessage);
+    await settleRetries();
+  };
+  const hold = (extra: Record<string, unknown> = {}) => handle({ type: "agent:delivery:hold", state: "held", reason: "credential_invalid", ...extra });
+  const release = () => handle({ type: "agent:delivery:hold", state: "released", reason: "credential_invalid" });
+  const deliver = async (seq: number, options: { transient?: boolean } = {}) => {
+    const result = await orchestrator.deliverMessage("agent-1", makeAgentMessage(`m-${seq}`, seq), options);
+    await settleRetries();
+    return result;
+  };
+  const frameFor = (seq: number) => frames().find((frame) => frame.seq === seq)!;
+  const rejectHeld = (seq: number) => handle({ type: "agent:delivery:rejected", seq, deliveryId: frameFor(seq).deliveryId, reason: "held" });
+  const pendingFor = (seq: number) => handle({ type: "agent:delivery:pending", seq, deliveryId: frameFor(seq).deliveryId });
+  const ack = (seq: number) => handle({ type: "agent:deliver:ack", seq, deliveryId: frameFor(seq).deliveryId });
+  const noticeFrame = () => frames().filter((frame) => frame.transient).at(-1)!;
+  const ackNotice = () => handle({ type: "agent:deliver:ack", seq: 0, deliveryId: noticeFrame().deliveryId });
+  const inboxSeqs = () => orchestrator.peekPendingMessages("agent-1").map((message) => message.seq);
+  const records = () => [...(orchestrator as unknown as { pendingAgentDeliveryAcks: Map<string, { msg: { seq: number }; parked: boolean; parkedReason?: string }> })
+    .pendingAgentDeliveryAcks.values()];
+  const advance = async (ms: number, stepMs = 60_000) => {
+    for (let left = ms; left > 0; left -= stepMs) {
+      // The Computer stays connected: its heartbeats keep arriving.
+      conn.lastPong = clock.now();
+      conn.lastIngressAt = clock.now();
+      clock.advance(Math.min(stepMs, left));
+      await settleRetries();
+    }
+  };
+  const sentOf = (type: string) => ws.sent.map((raw) => JSON.parse(raw) as ServerToMachineMessage).filter((msg) => msg.type === type);
+  const ready = (daemonInstanceId: string) => handle({
+    type: "ready",
+    capabilities: options.capable === false ? [] : ACK_ON_TAKE,
+    runtimes: ["codex"],
+    daemonVersion: "1.0.0",
+    daemonInstanceId,
+    runningAgents: ["agent-1"],
+  });
+  return { clock, store, orchestrator, ws, conn, frames, sentOf, hold, release, ready, deliver, rejectHeld, pendingFor, ack, noticeFrame, ackNotice, inboxSeqs, records, advance, handle, frameFor };
+}
+
+test("delivery hold: while held a message stays in the server inbox, nothing is sent; the release sends it", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.hold();
+    assert.equal((await f.store.getAgentDeliveryHold("agent-1"))?.hold?.machineId, "machine-1");
+    assert.deepEqual(await f.deliver(5), { status: "queued", reason: "delivery_held_inbox" });
+    assert.deepEqual(f.frames(), [], "nothing reaches the Computer while it holds the agent");
+    assert.deepEqual(f.inboxSeqs(), [5]);
+    await f.release();
+    assert.deepEqual(f.frames().map((frame) => frame.seq), [5]);
+    assert.equal((await f.store.getAgentDeliveryHold("agent-1"))?.hold, null, "released, version kept");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: an ephemeral message while held is dropped, not kept", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.hold();
+    assert.deepEqual(await f.deliver(0, { transient: true }), { status: "dropped", reason: "delivery_held" });
+    await f.release();
+    assert.deepEqual(f.frames(), []);
+    assert.deepEqual(f.inboxSeqs(), []);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: returned and new deliveries are re-sent in seq order at the release", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.deliver(5);
+    await f.deliver(7);
+    await f.hold();
+    // The Computer hands back what it held; meanwhile 6 and 8 arrive.
+    await f.rejectHeld(7);
+    await f.rejectHeld(5);
+    await f.deliver(8);
+    await f.deliver(6);
+    assert.deepEqual(f.frames().map((frame) => frame.seq), [5, 7], "no start, no re-send while held");
+    assert.deepEqual(f.records().map((record) => [record.msg.seq, record.parkedReason]), [[5, "agent_delivery_held"], [7, "agent_delivery_held"]]);
+    await f.release();
+    assert.deepEqual(f.frames().slice(2).map((frame) => frame.seq), [5, 6, 7, 8]);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: a held rejection starts nothing (unlike no_process)", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.deliver(5);
+    await f.hold();
+    await f.rejectHeld(5);
+    const starts = f.ws.sent.map((raw) => JSON.parse(raw) as ServerToMachineMessage).filter((msg) => msg.type === "agent:start");
+    assert.deepEqual(starts, []);
+    assert.deepEqual(f.inboxSeqs(), [5], "handed back into the server inbox");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: the trial delivery is the oldest one, and a failed trial hands it back without losing it", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.hold({ nextTrialAtMs: f.clock.now() + 5 * 60_000 });
+    await f.deliver(5);
+    await f.deliver(6);
+    assert.deepEqual(f.frames(), []);
+    await f.advance(5 * 60_000);
+    assert.deepEqual(f.frames().map((frame) => frame.seq), [5], "one trial delivery, the oldest");
+    // The trial fails: handed back, and the daemon states the next trial.
+    await f.rejectHeld(5);
+    await f.hold({ nextTrialAtMs: f.clock.now() + 10 * 60_000 });
+    assert.deepEqual(f.inboxSeqs(), [5, 6], "the trial delivery waits in the server inbox again");
+    assert.deepEqual(f.records().map((record) => record.parkedReason), ["agent_delivery_held"]);
+    await f.advance(60_000);
+    assert.equal(f.frames().length, 1, "nothing more until the next trial");
+    await f.release();
+    assert.deepEqual(f.frames().slice(1).map((frame) => frame.seq), [5, 6]);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: an ack timeout while held parks the delivery (agent_delivery_held) instead of dropping it", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.deliver(5);
+    await f.hold();
+    await f.advance(5_000, 5_000);
+    assert.deepEqual(f.records().map((record) => [record.msg.seq, record.parked, record.parkedReason]), [[5, true, "agent_delivery_held"]]);
+    assert.equal(f.frames().length, 1, "not re-sent while held");
+    await f.release();
+    assert.deepEqual(f.frames().map((frame) => frame.seq), [5, 5]);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: app events go back to queued (the hold-released pass sends them), in deliverMessage and on a held rejection", async () => {
+  const f = deliveryHoldFixture();
+  const appEvent = (id: string): AgentMessage => ({
+    ...makeAgentMessage("Third-party notification", 0),
+    seq: undefined,
+    message_id: id,
+    third_party_event: { id, client_id: "stamp", payload: {} } as unknown as AgentMessage["third_party_event"],
+  });
+  try {
+    await f.hold();
+    assert.deepEqual(await f.orchestrator.deliverMessage("agent-1", appEvent("event-1")), { status: "queued", reason: "delivery_held_inbox" });
+    assert.deepEqual(f.orchestrator.requeuedAppEvents, ["event-1"]);
+    assert.deepEqual(f.inboxSeqs(), [], "an app event waits in its own queue, not the chat inbox");
+
+    (f.orchestrator as any).trackPendingAgentDeliveryAck("machine-1", { type: "agent:deliver", agentId: "agent-1", seq: 0, deliveryId: "event-2-delivery", message: appEvent("event-2") }, { scheduleTimeout: false });
+    await f.handle({ type: "agent:delivery:rejected", seq: 0, deliveryId: "event-2-delivery", reason: "held" });
+    assert.deepEqual(f.orchestrator.requeuedAppEvents, ["event-1", "event-2"]);
+    assert.deepEqual(f.records(), [], "its record ends; the queued row is what is sent again");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: a 40-minute turn with 3 messages arriving: no re-send while the Computer renews, no loss", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.deliver(1);
+    await f.pendingFor(1);
+    await f.advance(5 * 60_000);
+    await f.deliver(2);
+    await f.pendingFor(2);
+    await f.advance(5 * 60_000);
+    await f.pendingFor(1); // renewal at 10 min
+    await f.advance(2 * 60_000);
+    await f.deliver(3);
+    await f.pendingFor(3);
+    for (let minute = 12; minute < 40; minute += 1) {
+      await f.advance(60_000);
+      if ((minute + 1) % 10 === 0) for (const seq of [1, 2, 3]) await f.pendingFor(seq);
+    }
+    assert.deepEqual(f.frames().map((frame) => frame.seq), [1, 2, 3], "each sent once over the whole turn");
+    assert.deepEqual(f.records().map((record) => record.msg.seq), [1, 2, 3], "all still tracked (not expired): a lost one would be re-sent");
+    // The turn ends: the runtime takes all three.
+    for (const seq of [1, 2, 3]) await f.ack(seq);
+    assert.deepEqual(f.records(), []);
+    assert.deepEqual(f.inboxSeqs(), []);
+    assert.equal(f.frames().length, 3);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: a pending delivery is re-sent once renewals stop, not dropped", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.deliver(1);
+    await f.pendingFor(1);
+    await f.advance(10 * 60_000);
+    await f.pendingFor(1);
+    await f.advance(29 * 60_000);
+    assert.equal(f.frames().length, 1);
+    await f.advance(60_000);
+    assert.deepEqual(f.frames().map((frame) => [frame.seq, frame.deliveryId]), [[1, f.frames()[0]!.deliveryId], [1, f.frames()[0]!.deliveryId]]);
+    await f.ack(1);
+    assert.deepEqual(f.records(), []);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: an older Computer is unchanged (no hold, a held rejection still starts, pending frames ignored)", async () => {
+  const f = deliveryHoldFixture({ capable: false });
+  try {
+    await f.hold();
+    assert.equal(await f.store.getAgentDeliveryHold("agent-1"), null, "an older Computer's frame records nothing");
+    // Even a stored record does not gate a Computer that does not ack on take.
+    await f.store.compareAndSetAgentDeliveryHold("agent-1", 0, { machineId: "machine-1", daemonInstanceId: "daemon-a", launchId: null, reason: "provider_limit", untilMs: null, nextTrialAtMs: null, heldAtMs: 0 });
+    await f.deliver(5);
+    assert.deepEqual(f.frames().map((frame) => frame.seq), [5]);
+    await f.pendingFor(5);
+    await f.advance(5_000, 5_000);
+    assert.equal(f.frames().length, 2, "its ack-retry cycle runs as before");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: cleared when the agent moves to another machine", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.hold();
+    const ws2 = makeFakeWs(1);
+    seedMachineConnection(f.orchestrator, "machine-2", ws2, "1.0.0", ACK_ON_TAKE);
+    (f.orchestrator as any).updateCache("agent-1", { machineId: "machine-2" });
+    await f.deliver(5);
+    assert.deepEqual(ws2.sent.map((raw) => JSON.parse(raw) as ServerToMachineMessage).filter((msg) => msg.type === "agent:deliver").map((msg) => (msg as { seq: number }).seq), [5], "the old machine's hold does not hold it on the new one");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: survives the Computer reconnecting to another replica", async () => {
+  const store = new DeliveryHoldTestStore();
+  const clock = new FakeClock();
+  clock.advance(1_000);
+  const a = deliveryHoldFixture({ store, clock });
+  const b = new DeliveryHoldOrchestrator(store, clock);
+  try {
+    await a.hold();
+    (a.orchestrator as unknown as { machineConnections: Map<string, unknown> }).machineConnections.delete("machine-1");
+    const wsB = makeFakeWs(1);
+    const connB = seedMachineConnection(b, "machine-1", wsB, "1.0.0", ACK_ON_TAKE);
+    (connB as { daemonInstanceId?: string }).daemonInstanceId = "daemon-a"; // the same daemon process
+    seedActiveAgent(b, "agent-1", "machine-1");
+    const framesB = () => wsB.sent.map((raw) => JSON.parse(raw) as ServerToMachineMessage).filter((msg) => msg.type === "agent:deliver");
+    assert.deepEqual(await b.deliverMessage("agent-1", makeAgentMessage("m-5", 5)), { status: "queued", reason: "delivery_held_inbox" });
+    await settleRetries();
+    assert.deepEqual(framesB(), [], "the new replica reads the same hold");
+    await b.handleMachineMessage("machine-1", { type: "agent:delivery:hold", agentId: "agent-1", state: "released", reason: "credential_invalid" } as MachineToServerMessage);
+    await settleRetries();
+    assert.deepEqual(framesB().map((msg) => (msg as { seq: number }).seq), [5]);
+  } finally {
+    a.orchestrator.shutdown();
+    b.shutdown();
+  }
+});
+
+test("delivery hold: non-custody deliveries rejected on a runtime exit coalesce into one wake start", async () => {
+  const orchestrator = new ServerWakeDeterministicOrchestrator();
+  seedMachineConnection(orchestrator, "machine-1", makeFakeWs(), "1.0.0", ACK_ON_TAKE);
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  for (const seq of [11, 12, 13, 14]) {
+    (orchestrator as any).trackPendingAgentDeliveryAck("machine-1", pendingDeliver(seq, `delivery-${seq}`), { scheduleTimeout: false });
+  }
+  try {
+    // The runtime exited holding none of them (ack on take): each comes back.
+    (orchestrator as any).updateCache("agent-1", { status: "inactive", runtimeState: "not_running" });
+    for (const seq of [11, 12, 13, 14]) await orchestrator.handleMachineMessage("machine-1", deliveryRejected(seq, `delivery-${seq}`));
+    assert.equal(orchestrator.startMessages.length, 1, "one wake start, not one per delivery");
+    assert.deepEqual(orchestrator.startMessages[0]!.wakeMessage?.seq, 11);
+    const start = orchestrator.startMessages[0]!;
+    await orchestrator.handleMachineMessage("machine-1", {
+      type: "agent:start:ack",
+      agentId: "agent-1",
+      launchId: start.launchId,
+      startDispatchId: start.startDispatchId,
+      queueState: "queued",
+    } as MachineToServerMessage);
+    await settleRetries();
+    assert.deepEqual(orchestrator.deliverMessages.map((m) => m.seq), [12, 13, 14], "the rest follow the start, in order");
+    assert.equal(orchestrator.startMessages.length, 1);
+  } finally {
+    orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: a ready from a new daemon instance clears the earlier instance's hold; the same instance keeps it", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.hold();
+    await f.ready("daemon-a");
+    assert.equal((await f.store.getAgentDeliveryHold("agent-1"))?.hold?.daemonInstanceId, "daemon-a", "a reconnect of the same daemon keeps its hold");
+    assert.deepEqual(await f.deliver(5), { status: "queued", reason: "delivery_held_inbox" });
+    // The Computer restarts: the new daemon holds nothing and states no hold.
+    await f.ready("daemon-b");
+    assert.equal((await f.store.getAgentDeliveryHold("agent-1"))?.hold, null);
+    assert.deepEqual(await f.deliver(6), { status: "queued", reason: "replayable_inbox" });
+    assert.ok(f.frames().some((frame) => frame.seq === 6), "delivered, not held for days");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: a held frame whose reads are slow cannot bring back a hold the following released frame ended", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    const slowRead = deferred<void>();
+    f.store.nextHoldRead = slowRead.promise;
+    const held = f.hold();
+    const released = f.release();
+    await settleRetries();
+    slowRead.resolve();
+    await Promise.all([held, released]);
+    assert.equal((await f.store.getAgentDeliveryHold("agent-1"))?.hold, null, "frames take effect in arrival order");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: messages lost with the replica's inbox are owed: the release wakes the not-running agent", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.hold();
+    (f.orchestrator as any).updateCache("agent-1", { runtimeState: "not_running" });
+    await f.deliver(5);
+    // A redeploy: this replica's memory, the inbox with it, is gone.
+    (f.orchestrator as any).localInboxes.clear("agent-1");
+    f.orchestrator.owedTargets = ["channel-1"];
+    await f.release();
+    assert.equal(f.sentOf("agent:start").length, 1, "woken: its catch-up carries what it owes");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: a held rejection handled just after the release is sent again at once", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.deliver(5);
+    await f.hold();
+    await f.release();
+    await f.rejectHeld(5);
+    assert.deepEqual(f.frames().map((frame) => frame.seq), [5, 5]);
+    assert.deepEqual(f.records().map((record) => record.parked), [false]);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: when the routed send to the replica holding the Computer's connection fails, a held message is parked here, not left in an unread inbox", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.hold();
+    // The Computer is connected on another replica (its capability is known
+    // from there), and the routed send to that replica fails.
+    (f.orchestrator as unknown as { machineConnections: Map<string, unknown> }).machineConnections.delete("machine-1");
+    (f.orchestrator as unknown as { machineAdvertisesCapability: (machineId: string, capability: string) => Promise<boolean> })
+      .machineAdvertisesCapability = async () => true;
+    (f.orchestrator as unknown as { sendToMachine: () => Promise<boolean> }).sendToMachine = async () => false;
+    assert.deepEqual(await f.deliver(5), { status: "queued", reason: "delivery_held_inbox" });
+    assert.deepEqual(f.inboxSeqs(), []);
+    assert.deepEqual(f.records().map((record) => [record.msg.seq, record.parkedReason]), [[5, "agent_delivery_held"]]);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: a held rejection with no hold recorded stays parked; it is not sent again at once", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.deliver(5);
+    // The daemon holds, but its hold frame never reached the record (dropped, or the store failed).
+    await f.rejectHeld(5);
+    assert.deepEqual(f.frames().map((frame) => frame.seq), [5], "no reject/resend ping-pong");
+    assert.deepEqual(f.records().map((record) => [record.msg.seq, record.parked, record.parkedReason]), [[5, true, "agent_delivery_held"]]);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: at the release an open tracked mention goes out tracked, in seq order with the plain deliveries", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.deliver(5);
+    await f.hold();
+    await f.rejectHeld(5);
+    await f.deliver(7);
+    (f.orchestrator as any).updateCache("agent-1", { expectedLaunchId: "launch-1", sessionId: "session-1" });
+    const identity = { occurrenceId: "occ-6", messageId: "msg-6", machineId: "machine-1", launchId: "launch-1", sessionId: "session-1" };
+    f.orchestrator.mentionRecoveries = [{ payload: makeAgentMessage("m-6", 6), identity }];
+    await f.release();
+    const after = f.frames().slice(1);
+    assert.deepEqual(after.map((frame) => frame.seq), [5, 6, 7], "the agent receives 5, then the mention 6, then 7");
+    assert.deepEqual(after[1]!.mentionDelivery, identity, "the mention stays tracked");
+    assert.equal(after[1]!.deliveryId, "occ-6");
+    assert.deepEqual(f.orchestrator.mentionClaims, ["occ-6"], "claimed once, just before its send");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: an inactive agent whose held messages were lost with the inbox is woken at the release", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.hold();
+    (f.orchestrator as any).updateCache("agent-1", { status: "inactive", runtimeState: "not_running" });
+    assert.deepEqual(await f.deliver(5), { status: "queued", reason: "delivery_held_inbox" }, "held, no wake while held");
+    assert.equal(f.sentOf("agent:start").length, 0);
+    (f.orchestrator as any).localInboxes.clear("agent-1");
+    f.orchestrator.owedTargets = ["channel-1"];
+    await f.release();
+    assert.equal(f.sentOf("agent:start").length, 1);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: a running idle agent whose held messages were lost with the inbox is told to check it at the release", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.hold();
+    await f.deliver(5);
+    (f.orchestrator as any).localInboxes.clear("agent-1");
+    f.orchestrator.owedTargets = ["channel-1"];
+    await f.release();
+    assert.equal(f.sentOf("agent:start").length, 0, "it runs: no start");
+    const notices = f.frames().filter((frame) => frame.transient);
+    assert.equal(notices.length, 1);
+    assert.match(notices[0]!.message.content, /raft inbox check/);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: an agent moved away and back to the same Computer is not held by the hold from before the move", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.hold();
+    const ws2 = makeFakeWs(1);
+    seedMachineConnection(f.orchestrator, "machine-2", ws2, "1.0.0", ACK_ON_TAKE);
+    f.orchestrator.persistedMachineId = "machine-2";
+    await f.deliver(5);
+    f.orchestrator.persistedMachineId = "machine-1";
+    await f.deliver(6);
+    assert.deepEqual(f.frames().map((frame) => frame.seq), [6], "delivered on its way back, same daemon instance");
+    assert.equal((await f.store.getAgentDeliveryHold("agent-1"))?.hold, null);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: a stale-cache replica seeing the move off the old machine does not clear the new machine's hold", async () => {
+  const store = new DeliveryHoldTestStore();
+  const clock = new FakeClock();
+  clock.advance(1_000);
+  const a = deliveryHoldFixture({ store, clock });
+  const b = new DeliveryHoldOrchestrator(store, clock);
+  try {
+    await a.hold();
+    // The agent moves to machine-2, where it is held too.
+    const ws2 = makeFakeWs(1);
+    const conn2 = seedMachineConnection(a.orchestrator, "machine-2", ws2, "1.0.0", ACK_ON_TAKE);
+    (conn2 as { daemonInstanceId?: string }).daemonInstanceId = "daemon-m2";
+    a.orchestrator.persistedMachineId = "machine-2";
+    await a.deliver(4);
+    await a.orchestrator.handleMachineMessage("machine-2", { type: "agent:delivery:hold", agentId: "agent-1", state: "held", reason: "provider_limit" } as MachineToServerMessage);
+    await settleRetries();
+    assert.equal((await store.getAgentDeliveryHold("agent-1"))?.hold?.machineId, "machine-2");
+    // Another replica still has the agent on machine-1 cached; a delivery there reads the row.
+    seedActiveAgent(b, "agent-1", "machine-1");
+    b.persistedMachineId = "machine-2";
+    await b.deliverMessage("agent-1", makeAgentMessage("m-5", 5));
+    await settleRetries();
+    assert.equal((await store.getAgentDeliveryHold("agent-1"))?.hold?.machineId, "machine-2", "the new machine's hold stays");
+  } finally {
+    a.orchestrator.shutdown();
+    b.shutdown();
+  }
+});
+
+test("delivery hold: a held rejection after the release is re-sent at once only once per delivery", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.deliver(5);
+    await f.hold();
+    await f.release();
+    await f.rejectHeld(5);
+    await f.rejectHeld(5);
+    assert.deepEqual(f.frames().map((frame) => frame.seq), [5, 5], "the second hand-back waits for the probe");
+    assert.deepEqual(f.records().map((record) => record.parkedReason), ["agent_delivery_held"]);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: a running agent is not sent the inbox notice when the durable inbox owes nothing beyond what the release re-sends", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.hold();
+    for (const seq of [1, 2, 3]) await f.deliver(seq);
+    f.orchestrator.owedMessages = [1, 2, 3].map((seq) => ({ channelId: "channel-1", messageId: `msg-${seq}` }));
+    await f.release();
+    assert.deepEqual(f.frames().map((frame) => frame.seq), [1, 2, 3], "the kept ones are re-sent");
+    assert.deepEqual(f.frames().filter((frame) => frame.transient), [], "no notice");
+    assert.equal(f.sentOf("agent:start").length, 0);
+    assert.equal(f.orchestrator.owedReads.length, 1, "one owed read for the release");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: a running agent is not sent the inbox notice when nothing was held anywhere", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.hold();
+    f.orchestrator.owedMessages = [];
+    await f.release();
+    assert.deepEqual(f.frames(), []);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+// 11-23: 118 deliveries during one hold, spread over 12 replicas. The replica
+// holding the Computer's connection kept a few; the rest were dropped past the
+// cap elsewhere and are only in the durable inbox. Its own memory says nothing
+// overflowed, so only the durable owed read can tell the running agent.
+test("delivery hold: overflow on another replica: a running agent that got only this replica's kept messages is sent the inbox notice", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.hold();
+    for (const seq of [1, 2, 3]) await f.deliver(seq);
+    f.orchestrator.owedMessages = Array.from({ length: 118 }, (_, i) => ({ channelId: i % 2 ? "channel-1" : "dm-1", messageId: `msg-${i + 1}` }));
+    const releasedAtMs = f.clock.now();
+    await f.release();
+    assert.deepEqual(f.frames().filter((frame) => !frame.transient).map((frame) => frame.seq), [1, 2, 3], "this replica's kept ones");
+    const notices = f.frames().filter((frame) => frame.transient);
+    assert.deepEqual(notices.map((frame) => frame.message.content), [HELD_OWED_INBOX_NOTICE], "one notice, the #16407 text");
+    assert.equal(f.sentOf("agent:start").length, 0, "it runs: no start");
+    const [read] = f.orchestrator.owedReads;
+    assert.deepEqual([...read!.excludeMessageIds!].sort(), ["msg-1", "msg-2", "msg-3"], "what the release re-sends is left out");
+    assert.ok(read!.createdBefore && read!.createdBefore.getTime() > releasedAtMs, "owed: created up to the release");
+    assert.equal(f.orchestrator.owedReads.length, 1, "one owed read for the release");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: overflow on another replica: a not-running agent is started at the release", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.hold();
+    (f.orchestrator as any).updateCache("agent-1", { runtimeState: "not_running" });
+    for (const seq of [1, 2, 3]) await f.deliver(seq);
+    f.orchestrator.owedMessages = Array.from({ length: 30 }, (_, i) => ({ channelId: "channel-1", messageId: `msg-${i + 1}` }));
+    await f.release();
+    assert.equal(f.sentOf("agent:start").length, 1, "woken: its catch-up carries what this replica never had");
+    assert.deepEqual(f.frames().filter((frame) => frame.transient), [], "a start, not a notice");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+// The release re-sends to a not-running agent (each can come back `no_process`,
+// which starts it) and the durable owed check wants to start it too: one start.
+test("delivery hold: overflow elsewhere, not-running agent: the owed start and the re-sends' no_process rejections make one start", async () => {
+  const f = deliveryHoldFixture();
+  const noProcess = (seq: number) => f.handle({ type: "agent:delivery:rejected", seq, deliveryId: f.frameFor(seq).deliveryId, reason: "no_process" });
+  try {
+    await f.hold();
+    (f.orchestrator as any).updateCache("agent-1", { runtimeState: "not_running" });
+    for (const seq of [1, 2, 3]) await f.deliver(seq);
+    f.orchestrator.owedMessages = Array.from({ length: 30 }, (_, i) => ({ channelId: "channel-1", messageId: `msg-${i + 1}` }));
+    await f.release();
+    assert.deepEqual(f.frames().map((frame) => frame.seq), [1, 2, 3], "re-sent");
+    for (const seq of [1, 2, 3]) await noProcess(seq);
+    assert.equal(f.sentOf("agent:start").length, 1, "the owed start; the rejections join it");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: a no_process start that lands while the release's owed read is in flight is the only start", async () => {
+  const f = deliveryHoldFixture();
+  const noProcess = (seq: number) => f.handle({ type: "agent:delivery:rejected", seq, deliveryId: f.frameFor(seq).deliveryId, reason: "no_process" });
+  try {
+    await f.hold();
+    (f.orchestrator as any).updateCache("agent-1", { runtimeState: "not_running" });
+    for (const seq of [1, 2, 3]) await f.deliver(seq);
+    f.orchestrator.owedMessages = Array.from({ length: 30 }, (_, i) => ({ channelId: "channel-1", messageId: `msg-${i + 1}` }));
+    f.orchestrator.duringOwedRead = async () => {
+      await noProcess(1);
+      assert.equal(f.sentOf("agent:start").length, 1, "the re-send's rejection started it");
+    };
+    await f.release();
+    for (const seq of [2, 3]) await noProcess(seq);
+    assert.equal(f.sentOf("agent:start").length, 1, "the owed check does not start it again");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: a recovered mention whose claim fails is not re-sent, so it is still owed after the release", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.hold();
+    for (const seq of [1, 2]) await f.deliver(seq);
+    (f.orchestrator as any).updateCache("agent-1", { expectedLaunchId: "launch-1", sessionId: "session-1" });
+    const identity = { occurrenceId: "occ-drifted", messageId: "msg-3", machineId: "machine-1", launchId: "launch-1", sessionId: "session-1" };
+    f.orchestrator.mentionRecoveries = [{ payload: makeAgentMessage("m-3", 3), identity }];
+    f.orchestrator.failingMentionClaims.add("occ-drifted");
+    f.orchestrator.owedMessages = [1, 2, 3].map((seq) => ({ channelId: "channel-1", messageId: `msg-${seq}` }));
+    await f.release();
+    assert.deepEqual(f.frames().filter((frame) => !frame.transient).map((frame) => frame.seq), [1, 2], "the mention is not sent");
+    assert.deepEqual([...f.orchestrator.owedReads[0]!.excludeMessageIds!].sort(), ["msg-1", "msg-2"], "only what was re-sent is left out");
+    assert.deepEqual(f.frames().filter((frame) => frame.transient).map((frame) => frame.message.content), [HELD_OWED_INBOX_NOTICE], "the mention is owed: noticed");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: the release notice writes no wake mark, so a later ready after a restart still wakes the agent for those messages", async () => {
+  const f = deliveryHoldFixture();
+  const run = { agentIds: ["agent-1"], serverId: "server-1", connectionEpochId: f.conn.connectionEpochId };
+  try {
+    await f.hold();
+    for (const seq of [1, 2, 3]) await f.deliver(seq);
+    f.orchestrator.owedMessages = Array.from({ length: 30 }, (_, i) => ({ channelId: "channel-1", messageId: `msg-${i + 1}` }));
+    const releasedAtMs = f.clock.now();
+    await f.release();
+    assert.equal(f.frames().filter((frame) => frame.transient).length, 1, "noticed");
+    assert.equal(await f.store.getReadyOwedWakeAt("agent-1"), null, "no wake mark for an advisory notice");
+    // The notice is lost: the daemon restarts and the agent is not running at its ready.
+    f.clock.advance(60_000);
+    (f.orchestrator as any).updateCache("agent-1", { runtimeState: "not_running" });
+    (f.orchestrator as any).localInboxes.clear("agent-1");
+    assert.equal(await (f.orchestrator as any).maybeWakeOwedAfterReady("machine-1", "agent-1", run), "started");
+    assert.ok(f.orchestrator.owedReadsSince.at(-1)!.getTime() <= releasedAtMs, "the ready reads from before the release");
+    assert.equal(f.sentOf("agent:start").length, 1);
+    assert.equal(await f.store.getReadyOwedWakeAt("agent-1"), f.clock.now(), "the start writes the mark");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+// A flapping provider limit: held and released again and again while the
+// agent runs. Each release would cost a turn for the same notice.
+test("delivery hold: repeated releases notify a running agent once per owed message; one created after the notice notifies again", async () => {
+  const f = deliveryHoldFixture();
+  // One notice per message id (an unacked one may be sent again by its ack retry).
+  const notices = () => [...new Set(f.frames().filter((frame) => frame.transient).map((frame) => frame.message.message_id))];
+  try {
+    f.orchestrator.owedMessages = [{ channelId: "dm-1", messageId: "msg-old", createdAtMs: f.clock.now() - 60_000 }];
+    await f.hold();
+    await f.release();
+    assert.equal(notices().length, 1, "first release: noticed");
+    const firstNoticeAtMs = f.clock.now();
+    await f.ackNotice();
+    assert.equal(f.store.holdReleaseNoticeMarks.get("agent-1"), firstNoticeAtMs, "the notice taken writes its mark");
+    f.clock.advance(60_000);
+    await f.hold();
+    await f.release();
+    assert.equal(notices().length, 1, "second release, same owed message: no second notice");
+    f.orchestrator.owedMessages.push({ channelId: "dm-1", messageId: "msg-new", createdAtMs: f.clock.now() - 1_000 });
+    f.clock.advance(60_000);
+    await f.hold();
+    await f.release();
+    assert.equal(notices().length, 2, "a message created after the notice: noticed again");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+// Tenny's and Sage's review of #16469: a notice lost before the runtime took
+// it must not stop the next release from telling a running agent.
+test("delivery hold: the release notice mark is written only once the notice is taken; a second release meanwhile sends none", async () => {
+  const f = deliveryHoldFixture();
+  const notices = () => [...new Set(f.frames().filter((frame) => frame.transient).map((frame) => frame.message.message_id))];
+  try {
+    f.orchestrator.owedMessages = [{ channelId: "dm-1", messageId: "msg-old", createdAtMs: f.clock.now() - 60_000 }];
+    await f.hold();
+    await f.release();
+    const noticeAtMs = f.clock.now();
+    assert.equal(notices().length, 1, "noticed");
+    assert.equal(f.store.holdReleaseNoticeMarks.get("agent-1"), undefined, "not taken yet: no mark");
+    // The runtime is in a long turn: the daemon reports the notice pending.
+    await f.handle({ type: "agent:delivery:pending", seq: 0, deliveryId: f.noticeFrame().deliveryId });
+    f.orchestrator.owedMessages.push({ channelId: "dm-1", messageId: "msg-new", createdAtMs: f.clock.now() + 1_000 });
+    await f.advance(60_000);
+    await f.hold();
+    await f.release();
+    assert.equal(notices().length, 1, "one notice waits: the release sends no second one");
+    await f.ackNotice();
+    assert.equal(f.store.holdReleaseNoticeMarks.get("agent-1"), noticeAtMs, "taken: the mark is the notice's own read time");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: a release notice never taken leaves no mark, so the next release notifies again", async () => {
+  const f = deliveryHoldFixture();
+  const notices = () => [...new Set(f.frames().filter((frame) => frame.transient).map((frame) => frame.message.message_id))];
+  try {
+    f.orchestrator.owedMessages = [{ channelId: "dm-1", messageId: "msg-old", createdAtMs: f.clock.now() - 60_000 }];
+    await f.hold();
+    await f.release();
+    assert.equal(notices().length, 1, "noticed");
+    // Lost: no ack ever comes and the server gives the notice up.
+    await f.advance(10 * 60_000);
+    assert.equal(f.store.holdReleaseNoticeMarks.get("agent-1"), undefined, "never taken: no mark");
+    await f.hold();
+    await f.release();
+    assert.equal(notices().length, 2, "the same owed message is noticed again");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: a ready never reads the release notice mark", async () => {
+  const f = deliveryHoldFixture();
+  const run = { agentIds: ["agent-1"], serverId: "server-1", connectionEpochId: f.conn.connectionEpochId };
+  try {
+    f.store.holdReleaseNoticeMarks.set("agent-1", f.clock.now());
+    f.orchestrator.owedMessages = [{ channelId: "dm-1", messageId: "msg-1", createdAtMs: f.clock.now() - 1_000 }];
+    (f.orchestrator as any).updateCache("agent-1", { runtimeState: "not_running" });
+    assert.equal(await (f.orchestrator as any).maybeWakeOwedAfterReady("machine-1", "agent-1", run), "started", "noticed before, still woken");
+    assert.deepEqual(f.store.holdReleaseNoticeMarkReads, []);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: a stray released frame (no hold) reads no owed set and sends no notice", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    f.orchestrator.owedMessages = [{ channelId: "channel-1", messageId: "msg-1" }];
+    await f.release();
+    assert.deepEqual(f.orchestrator.owedReads, []);
+    assert.deepEqual(f.frames(), []);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+// Tenny's review of #16469: a message created while the clear runs can meet
+// the hold on another replica and be dropped past its cap; it must count.
+test("delivery hold: the release time is taken after the hold is cleared", async () => {
+  const f = deliveryHoldFixture();
+  try {
+    await f.hold();
+    await f.deliver(1);
+    f.orchestrator.owedMessages = [{ channelId: "channel-1", messageId: "msg-1" }, { channelId: "channel-1", messageId: "msg-2" }];
+    const frameAtMs = f.clock.now();
+    // The clear's hold read is slow: 5 s pass before it returns.
+    f.store.nextHoldRead = new Promise((resolve) => setImmediate(() => {
+      f.clock.advance(5_000);
+      resolve();
+    }));
+    await f.release();
+    assert.equal(f.orchestrator.owedReads[0]!.createdBefore!.getTime(), frameAtMs + 5_000 + 1, "messages created during the clear are counted");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: the plain ready trigger keeps its own short-circuits (running, or a message in the local inbox)", async () => {
+  const f = deliveryHoldFixture();
+  const run = { agentIds: ["agent-1"], serverId: "server-1", connectionEpochId: f.conn.connectionEpochId };
+  const wake = () => (f.orchestrator as any).maybeWakeOwedAfterReady("machine-1", "agent-1", run) as Promise<string>;
+  try {
+    f.orchestrator.owedTargets = ["channel-1"];
+    assert.equal(await wake(), "nothing_owed", "running: a ready wakes nothing");
+    (f.orchestrator as any).updateCache("agent-1", { runtimeState: "not_running" });
+    (f.orchestrator as any).deliverToLocalInbox("agent-1", makeAgentMessage("m-1", 1), { notifyPendingReceive: false });
+    assert.equal(await wake(), "nothing_owed", "a buffered message wakes it through its own path");
+    assert.deepEqual(f.orchestrator.owedReads, [], "neither reads the owed set");
+    (f.orchestrator as any).localInboxes.clear("agent-1");
+    assert.equal(await wake(), "started");
+    assert.deepEqual(f.orchestrator.owedReads, [{}], "a ready reads with no release window");
+    assert.ok((await f.store.getReadyOwedWakeAt("agent-1")) !== null, "a ready start writes the wake mark");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: past the memory cap nothing more is kept; the release re-sends the kept ones in order and tells a running agent", async () => {
+  const f = deliveryHoldFixture();
+  const cap = AGENT_DELIVERY_HOLD_MEMORY_CAP;
+  const seqs = Array.from({ length: cap + 1 }, (_, i) => i + 1);
+  try {
+    await f.hold();
+    for (const seq of seqs) assert.deepEqual(await f.deliver(seq), { status: "queued", reason: "delivery_held_inbox" });
+    assert.deepEqual(f.inboxSeqs(), seqs.slice(0, cap), "exactly the cap kept; the next is dropped from memory");
+    f.orchestrator.owedTargets = ["channel-1"];
+    await f.release();
+    const plain = f.frames().filter((frame) => !frame.transient);
+    assert.deepEqual(plain.map((frame) => frame.seq), seqs.slice(0, cap), "the kept ones, in order");
+    const notices = f.frames().filter((frame) => frame.transient);
+    assert.deepEqual(notices.map((frame) => frame.message.content), [HELD_OWED_INBOX_NOTICE], "one notice: the rest is in the durable inbox");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: past the memory cap a sleeping agent gets its owed wake at the release", async () => {
+  const f = deliveryHoldFixture();
+  const cap = AGENT_DELIVERY_HOLD_MEMORY_CAP;
+  try {
+    await f.hold();
+    (f.orchestrator as any).updateCache("agent-1", { status: "inactive", runtimeState: "not_running" });
+    for (let seq = 1; seq <= cap + 1; seq += 1) await f.deliver(seq);
+    f.orchestrator.owedTargets = ["channel-1"];
+    await f.release();
+    assert.deepEqual(f.frames().map((frame) => frame.seq), Array.from({ length: cap }, (_, i) => i + 1));
+    assert.equal(f.sentOf("agent:start").length, 1, "woken: its catch-up carries what memory did not keep");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("delivery hold: a tracked mention dropped from memory past the cap is still recovered (tracked) at the release", async () => {
+  const f = deliveryHoldFixture();
+  const cap = AGENT_DELIVERY_HOLD_MEMORY_CAP;
+  try {
+    await f.hold();
+    for (let seq = 1; seq <= cap + 1; seq += 1) await f.deliver(seq);
+    assert.equal(f.inboxSeqs().includes(cap + 1), false, "the mention's message was not kept in memory");
+    (f.orchestrator as any).updateCache("agent-1", { expectedLaunchId: "launch-1", sessionId: "session-1" });
+    const identity = { occurrenceId: "occ-over-cap", messageId: `msg-${cap + 1}`, machineId: "machine-1", launchId: "launch-1", sessionId: "session-1" };
+    f.orchestrator.mentionRecoveries = [{ payload: makeAgentMessage(`m-${cap + 1}`, cap + 1), identity }];
+    await f.release();
+    const plain = f.frames().filter((frame) => !frame.transient);
+    assert.deepEqual(plain.map((frame) => frame.seq), Array.from({ length: cap + 1 }, (_, i) => i + 1));
+    assert.deepEqual(plain.at(-1)!.mentionDelivery, identity, "recovered from its durable occurrence, tracked");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+// The owner's long-hold notice (deliveryHoldOwnerNotice.ts): a capable
+// daemon's held frames for over an hour tell the Computer's owner once.
+class HoldOwnerNoticeStore extends DeliveryHoldTestStore {
+  readonly deliveryHoldEpisodes: InMemoryDeliveryHoldEpisodeStore;
+  constructor(clock: FakeClock) {
+    super();
+    this.deliveryHoldEpisodes = new InMemoryDeliveryHoldEpisodeStore(() => clock.now());
+  }
+}
+
+class HoldOwnerNoticeOrchestrator extends DeliveryHoldOrchestrator {
+  readonly notices: Array<{ recipientUserId: string; dmAgentIds: readonly string[]; message: DeliveryHoldOwnerNoticeMessage }> = [];
+  machineOwnerUserId: string | null = "owner-1";
+  protected override async loadDeliveryHoldNoticeRows(machineId: string, agentIds: readonly string[]) {
+    return {
+      machine: { name: "Studio", ownerUserId: this.machineOwnerUserId, userId: "connector-1" },
+      agents: agentIds.map((id) => ({ id, name: id, runtime: "codex", model: "gpt-5", machineId })),
+    };
+  }
+  protected override async postDeliveryHoldOwnerNotice(input: { recipientUserId: string; dmAgentIds: readonly string[]; message: DeliveryHoldOwnerNoticeMessage }) {
+    this.notices.push(input);
+    return input.dmAgentIds[0] ?? null;
+  }
+}
+
+const QUOTA_HOLD = { reason: "provider_limit", detail: "quota_exhausted", untilMs: 50 * 60 * 60_000, since: 500 };
+
+function holdOwnerNoticeFixture(options: { capable?: boolean; clock?: FakeClock; store?: HoldOwnerNoticeStore } = {}) {
+  const clock = options.clock ?? new FakeClock();
+  if (!options.clock) clock.advance(1_000);
+  const store = options.store ?? new HoldOwnerNoticeStore(clock);
+  const orchestrator = new HoldOwnerNoticeOrchestrator(store, clock);
+  const ws = makeFakeWs(1);
+  const conn = seedMachineConnection(orchestrator, "machine-1", ws, "1.0.0", options.capable === false ? [] : [DAEMON_CAPABILITY_DELIVERY_HOLD_V1, ...ACK_ON_TAKE]);
+  (conn as { daemonInstanceId?: string }).daemonInstanceId = "daemon-a";
+  seedActiveAgent(orchestrator, "agent-1", "machine-1");
+  seedActiveAgent(orchestrator, "agent-2", "machine-1");
+  let seq = 0;
+  const frame = async (agentId: string, hold: Record<string, unknown> | null) => {
+    await orchestrator.handleMachineMessage("machine-1", idleFrame(++seq, { agentId, ...(hold ? { deliveryHold: hold } : { detail: "Process idle" }) }));
+    await settleRetries();
+  };
+  const online = () => {
+    conn.lastPong = clock.now();
+    conn.lastIngressAt = clock.now();
+  };
+  /** One held frame per agent per minute, for `minutes`. */
+  const heldFor = async (minutes: number, agentIds: string[] = ["agent-1"], hold: (minute: number) => Record<string, unknown> = () => QUOTA_HOLD) => {
+    for (let minute = 0; minute < minutes; minute += 1) {
+      online();
+      for (const agentId of agentIds) await frame(agentId, hold(minute));
+      clock.advance(60_000);
+      await settleRetries();
+    }
+  };
+  /** `releaseCause` absent: a daemon before #106 (counts as evidence). */
+  const release = async (agentId: string, releaseCause?: string) => {
+    await orchestrator.handleMachineMessage("machine-1", { type: "agent:delivery:hold", agentId, state: "released", reason: "provider_limit", ...(releaseCause ? { releaseCause } : {}) } as unknown as MachineToServerMessage);
+    await settleRetries();
+  };
+  const sweep = async () => {
+    online();
+    await orchestrator.sweepDeliveryHoldOwnerNotices();
+    await settleRetries();
+  };
+  const handle = async (msg: Record<string, unknown>) => {
+    await orchestrator.handleMachineMessage("machine-1", msg as unknown as MachineToServerMessage);
+    await settleRetries();
+  };
+  /** A new daemon instance's `ready` (a restarted Computer): the server clears the earlier instance's hold records. */
+  const ready = (daemonInstanceId: string) => handle({
+    type: "ready",
+    capabilities: options.capable === false ? [] : [DAEMON_CAPABILITY_DELIVERY_HOLD_V1, ...ACK_ON_TAKE],
+    runtimes: ["codex"],
+    daemonVersion: "1.0.0",
+    daemonInstanceId,
+    runningAgents: ["agent-1", "agent-2"],
+  });
+  const holdFrame = (agentId: string) => handle({ type: "agent:delivery:hold", agentId, state: "held", reason: "provider_limit", untilMs: QUOTA_HOLD.untilMs });
+  const turnCompleted = (agentId: string) => handle({ type: "agent:turn:ended", agentId, launchId: "launch-1", outcome: "completed", shownUnreadTargets: [] });
+  return { clock, store, orchestrator, ws, conn, frame, heldFor, release, sweep, online, ready, holdFrame, turnCompleted };
+}
+
+test("hold owner notice: held frames over 61 minutes tell the Computer's owner exactly once; the key never sees untilMs or since", async () => {
+  const f = holdOwnerNoticeFixture();
+  try {
+    await f.heldFor(59, ["agent-1"], (minute) => ({ ...QUOTA_HOLD, untilMs: QUOTA_HOLD.untilMs + minute, since: 500 + minute }));
+    assert.equal(f.orchestrator.notices.length, 0, "not before an hour");
+    await f.heldFor(32);
+    assert.equal(f.orchestrator.notices.length, 1, "once per episode");
+    const [notice] = f.orchestrator.notices;
+    assert.equal(notice!.recipientUserId, "owner-1");
+    assert.deepEqual(notice!.message, {
+      kind: "delivery_held_long",
+      computerName: "Studio",
+      agents: [{ id: "agent-1", name: "agent-1", runtime: "codex", model: "gpt-5" }],
+      reason: "provider_limit",
+      detail: "quota_exhausted",
+      window: null,
+      model: null,
+      untilMs: QUOTA_HOLD.untilMs,
+    });
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("hold owner notice #106: only a ledger release or a passed trial is evidence; a released for the wait's end or a stop ends quietly", async () => {
+  const f = holdOwnerNoticeFixture();
+  try {
+    await f.heldFor(61, ["agent-1", "agent-2"]);
+    assert.equal(f.orchestrator.notices.length, 1);
+    await f.release("agent-1", "wait_ended");
+    await f.release("agent-2", "stopped");
+    assert.equal(f.orchestrator.notices.length, 1, "no recovered notice without evidence");
+    await f.release("agent-1", "ledger");
+    assert.equal(f.orchestrator.notices.length, 1, "not while agent-2 is still held under the notice (quiet)");
+    await f.release("agent-2", "trial_passed");
+    assert.deepEqual(f.orchestrator.notices.map((notice) => notice.message.kind), ["delivery_held_long", "delivery_hold_recovered"]);
+    assert.deepEqual((f.orchestrator.notices[1]!.message as { agentNames: string[] }).agentNames, ["agent-1", "agent-2"]);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("hold owner notice #106: a model's window is its own episode, and the notice names it", async () => {
+  const f = holdOwnerNoticeFixture();
+  const fable = { ...QUOTA_HOLD, model: "Fable", window: "seven_day", resetsAtMs: QUOTA_HOLD.untilMs - 1 };
+  try {
+    await f.heldFor(61, ["agent-1", "agent-2"], () => fable);
+    assert.equal(f.orchestrator.notices.length, 1);
+    const message = f.orchestrator.notices[0]!.message as Extract<DeliveryHoldOwnerNoticeMessage, { kind: "delivery_held_long" }>;
+    assert.equal(message.model, "Fable");
+    assert.equal(message.window, "seven_day");
+    // The same agents then held by the 5-hour window of the same model: a new episode, its own hour.
+    await f.heldFor(59, ["agent-1", "agent-2"], () => ({ ...fable, window: "five_hour" }));
+    assert.equal(f.orchestrator.notices.length, 1, "a new episode: not an hour yet");
+    await f.heldFor(2, ["agent-1", "agent-2"], () => ({ ...fable, window: "five_hour" }));
+    assert.equal(f.orchestrator.notices.length, 2, "its own key, so the 6 h mark of the weekly one does not hold it back");
+    assert.equal((f.orchestrator.notices[1]!.message as { window: string | null }).window, "five_hour");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("hold owner notice: a Computer with no owner tells whoever connected it", async () => {
+  const f = holdOwnerNoticeFixture();
+  f.orchestrator.machineOwnerUserId = null;
+  try {
+    await f.heldFor(61);
+    assert.deepEqual(f.orchestrator.notices.map((notice) => notice.recipientUserId), ["connector-1"]);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("hold owner notice: an older daemon (no agent:delivery-hold-v1) tells nobody", async () => {
+  const f = holdOwnerNoticeFixture({ capable: false });
+  try {
+    await f.heldFor(61);
+    await f.sweep();
+    assert.equal(f.orchestrator.notices.length, 0);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("hold owner notice: offline keeps the episode (no notice while offline); held again after reconnect totals over an hour: one notice", async () => {
+  const f = holdOwnerNoticeFixture();
+  try {
+    await f.heldFor(30);
+    // Offline for 40 minutes: no frames, and the sweep finds the Computer gone.
+    (f.ws as { readyState: number }).readyState = 3;
+    f.clock.advance(40 * 60_000);
+    await f.orchestrator.sweepDeliveryHoldOwnerNotices();
+    await settleRetries();
+    assert.equal(f.orchestrator.notices.length, 0, "not while offline");
+    (f.ws as { readyState: number }).readyState = 1;
+    await f.heldFor(5);
+    assert.equal(f.orchestrator.notices.length, 1, "the first frames after the reconnect tell, once");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("hold owner notice: a server restart (new orchestrator, same store) keeps the episode's clock", async () => {
+  const first = holdOwnerNoticeFixture();
+  await first.heldFor(40);
+  first.orchestrator.shutdown();
+  const second = holdOwnerNoticeFixture({ clock: first.clock, store: first.store });
+  try {
+    await second.heldFor(21);
+    assert.equal(first.orchestrator.notices.length + second.orchestrator.notices.length, 1);
+    assert.equal(second.orchestrator.notices.length, 1, "told 61 minutes after the first held frame, not 60 after the restart");
+  } finally {
+    second.orchestrator.shutdown();
+  }
+});
+
+test("hold owner notice: agents held for the same cause are named in one notice; the recovered notice follows once all are released, in the same DM", async () => {
+  const f = holdOwnerNoticeFixture();
+  try {
+    await f.heldFor(61, ["agent-1", "agent-2"]);
+    assert.equal(f.orchestrator.notices.length, 1);
+    assert.deepEqual((f.orchestrator.notices[0]!.message as { agents: Array<{ id: string }> }).agents.map((agent) => agent.id), ["agent-1", "agent-2"]);
+    await f.release("agent-1");
+    assert.equal(f.orchestrator.notices.length, 1, "not while agent-2 is still held");
+    await f.release("agent-2");
+    assert.equal(f.orchestrator.notices.length, 2);
+    const { message, ...to } = f.orchestrator.notices[1]!;
+    assert.deepEqual(to, { recipientUserId: "owner-1", dmAgentIds: ["agent-1"] }, "the DM the long-hold notice is in");
+    assert.deepEqual({ ...message, noticeAtMs: undefined }, { kind: "delivery_hold_recovered", computerName: "Studio", agentNames: ["agent-1", "agent-2"], noticeAtMs: undefined });
+    // Recovered was sent: a new episode that again lasts an hour is told, inside the 6 h window.
+    await f.heldFor(61);
+    assert.equal(f.orchestrator.notices.length, 3);
+    assert.equal(f.orchestrator.notices[2]!.message.kind, "delivery_held_long");
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("hold owner notice: a hold released before it was told sends no recovered notice; a later untold episode within 6 h of a notice is not told", async () => {
+  const f = holdOwnerNoticeFixture();
+  try {
+    await f.heldFor(30);
+    await f.release("agent-1");
+    assert.equal(f.orchestrator.notices.length, 0, "no recovered notice for an untold hold");
+    await f.heldFor(61);
+    assert.equal(f.orchestrator.notices.length, 1);
+    // agent-2 starts being held after the notice: within 6 h it is not told on its own.
+    await f.heldFor(70, ["agent-1", "agent-2"]);
+    assert.equal(f.orchestrator.notices.length, 1);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("hold owner notice: the sweep tells about an agent whose frames are sparse", async () => {
+  const f = holdOwnerNoticeFixture();
+  try {
+    await f.frame("agent-1", QUOTA_HOLD);
+    f.clock.advance(61 * 60_000);
+    await f.sweep();
+    assert.equal(f.orchestrator.notices.length, 1);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("hold owner notice: an OAR-hosted held agent that sends no frame for hours keeps its episode from the stored hold: one notice, then one recovered at the release", async () => {
+  const f = holdOwnerNoticeFixture();
+  try {
+    await f.frame("agent-1", QUOTA_HOLD);
+    for (let minute = 0; minute < 200; minute += 5) {
+      f.clock.advance(5 * 60_000);
+      await f.sweep();
+    }
+    assert.deepEqual(f.orchestrator.notices.map((notice) => notice.message.kind), ["delivery_held_long"], "told once over 3 h of silence");
+    await f.release("agent-1");
+    assert.deepEqual(f.orchestrator.notices.map((notice) => notice.message.kind), ["delivery_held_long", "delivery_hold_recovered"]);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("hold owner notice: a told agent moving to another Computer counts as no longer held: the recovered notice names the ones released", async () => {
+  const f = holdOwnerNoticeFixture();
+  try {
+    await f.heldFor(61, ["agent-1", "agent-2"]);
+    assert.equal(f.orchestrator.notices.length, 1);
+    await f.release("agent-1");
+    assert.equal(f.orchestrator.notices.length, 1, "agent-2 is still held");
+    seedMachineConnection(f.orchestrator, "machine-2", makeFakeWs(1), "1.0.0", ACK_ON_TAKE);
+    f.orchestrator.persistedMachineId = "machine-2";
+    await f.orchestrator.deliverMessage("agent-2", makeAgentMessage("m-1", 1));
+    await settleRetries();
+    assert.equal(f.orchestrator.notices.length, 2);
+    assert.deepEqual(f.orchestrator.notices[1]!.message.kind === "delivery_hold_recovered" && f.orchestrator.notices[1]!.message.agentNames, ["agent-1"]);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("hold owner notice: 8 h offline neither ends the episode nor restarts its clock; a told one is not told again", async () => {
+  const told = holdOwnerNoticeFixture();
+  const untold = holdOwnerNoticeFixture();
+  try {
+    await told.heldFor(61);
+    await untold.heldFor(30);
+    for (const f of [told, untold]) {
+      (f.ws as { readyState: number }).readyState = 3;
+      for (let minute = 0; minute < 8 * 60; minute += 5) {
+        f.clock.advance(5 * 60_000);
+        await f.orchestrator.sweepDeliveryHoldOwnerNotices();
+      }
+      (f.ws as { readyState: number }).readyState = 1;
+    }
+    await told.heldFor(10);
+    assert.deepEqual(told.orchestrator.notices.map((notice) => notice.message.kind), ["delivery_held_long"], "no second notice after the reconnect");
+    await untold.heldFor(1);
+    assert.equal(untold.orchestrator.notices.length, 1, "30 min before + 8 h offline: over an hour, told at the reconnect");
+    assert.equal((await untold.store.deliveryHoldEpisodes.getEpisode("agent-1"))?.value?.firstSeenMs, 1_000, "the clock was not restarted");
+  } finally {
+    told.orchestrator.shutdown();
+    untold.orchestrator.shutdown();
+  }
+});
+
+test("hold owner notice: a restarted daemon's first frame without the hold, then held again: same episode, no recovered notice", async () => {
+  const f = holdOwnerNoticeFixture();
+  try {
+    await f.heldFor(61);
+    assert.equal(f.orchestrator.notices.length, 1);
+    await f.frame("agent-1", null);
+    f.clock.advance(60_000);
+    await f.heldFor(30);
+    assert.deepEqual(f.orchestrator.notices.map((notice) => notice.message.kind), ["delivery_held_long"]);
+    // Frames without the hold past the confirm time end it quietly: no evidence, no recovered notice.
+    for (let minute = 0; minute <= 5; minute += 1) {
+      f.online();
+      await f.frame("agent-1", null);
+      f.clock.advance(60_000);
+    }
+    assert.deepEqual(f.orchestrator.notices.map((notice) => notice.message.kind), ["delivery_held_long"]);
+    assert.notEqual((await f.store.deliveryHoldEpisodes.getEpisode("agent-1"))?.value?.quietSinceMs ?? null, null);
+    // Evidence after the quiet end: the agent's turn produced output. One recovered notice.
+    await f.turnCompleted("agent-1");
+    await f.turnCompleted("agent-1");
+    assert.deepEqual(f.orchestrator.notices.map((notice) => notice.message.kind), ["delivery_held_long", "delivery_hold_recovered"]);
+  } finally {
+    f.orchestrator.shutdown();
+  }
+});
+
+test("hold owner notice: told, then a daemon restart (ready clears the hold records) and 10 quiet minutes: no recovered notice; the hold restated later resumes the same episode", async () => {
+  const f = holdOwnerNoticeFixture();
+  try {
+    await f.holdFrame("agent-1");
+    await f.heldFor(61);
+    assert.equal(f.orchestrator.notices.length, 1);
+    await f.ready("daemon-b");
+    assert.equal((await f.store.getAgentDeliveryHold("agent-1"))?.hold ?? null, null, "the earlier instance's hold record is cleared");
+    // The restarted daemon has no live backoff: its frames state no hold, and nobody messages the agent.
+    await f.frame("agent-1", null);
+    for (let minute = 0; minute < 10; minute += 5) {
+      f.clock.advance(5 * 60_000);
+      await f.sweep();
+    }
+    assert.deepEqual(f.orchestrator.notices.map((notice) => notice.message.kind), ["delivery_held_long"], "no recovered notice without evidence");
+    const quiet = (await f.store.deliveryHoldEpisodes.getEpisode("agent-1"))?.value;
+    assert.notEqual(quiet?.quietSinceMs ?? null, null);
+    // Hours later a delivery fails on the full quota: the hold is stated again.
+    f.clock.advance(5 * 60 * 60_000);
+    await f.holdFrame("agent-1");
+    await f.heldFor(70);
+    assert.deepEqual(f.orchestrator.notices.map((notice) => notice.message.kind), ["delivery_held_long"], "no second long notice");
+    const resumed = (await f.store.deliveryHoldEpisodes.getEpisode("agent-1"))?.value;
+    assert.equal(resumed?.firstSeenMs, quiet?.firstSeenMs, "the original episode, its clock kept");
+    assert.equal(resumed?.notice?.atMs, quiet?.notice?.atMs);
+  } finally {
+    f.orchestrator.shutdown();
+  }
 });

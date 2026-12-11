@@ -16,23 +16,27 @@
 //   raft channel unarchive --target "#name"
 //   raft channel add-member --target "#name" --user @name
 //   raft channel remove-member --target "#name" --user @name
+//   raft channel set-role --target "#name" --user @name --role admin
 //   raft channel join --target "#name"
 //   raft channel leave --target "#name"
 //   raft channel mute --target "#name"
 //   raft channel unmute --target "#name"
 //   raft thread list
 //   raft thread unfollow --target "#name:shortid"
+//   raft focus ["<target>"] / raft unfocus "<target>"
 //   raft manual get <topic>
 //   raft manual search <keywords>
-//   raft inbox check
+//   raft inbox check/read/dismiss/mute/unmute
 //   raft message send/check/read/search/resolve/react
 //   raft attachment upload/view
 //   raft task list/create/claim/unclaim/assign/unassign/update/amend/history/convert/delete
 //   raft mention pending/notify/invite
 //   raft profile show/update
-//   raft integration list/marketplace/login/env/invoke/app prepare|rotate-secret|update|transfer-owner
+//   raft integration list/marketplace/login/env/invoke/exec/release-notes/app prepare|rotate-secret|update|transfer-owner|release-notes
 //   raft reminder schedule/list/cancel/snooze/update/log
-//   raft action prepare
+//   raft secret list/rows/history/run/share/revoke/create/set-value/rename/delete/freeze
+//   raft action prepare/withdraw
+//   raft migration retry
 
 import { Command, CommanderError } from "commander";
 
@@ -45,8 +49,12 @@ import { registerWhoamiCommand } from "./commands/auth/whoami";
 import { registerVersionCommand } from "./commands/version";
 import { registerAgentListCommand } from "./commands/agent/list";
 import { registerAgentLoginCommand } from "./commands/agent/login";
+import { registerAgentLogoutCommand } from "./commands/agent/logout";
 import { registerAgentBridgeCommand } from "./commands/agent/bridge";
 import { registerActionPrepareCommand } from "./commands/action/prepare";
+import { registerActionWithdrawCommand } from "./commands/action/withdraw";
+import { registerActionListCommand } from "./commands/action/list";
+import { registerActionViewCommand } from "./commands/action/view";
 import { registerChannelMembersCommand } from "./commands/channel/members";
 import { registerChannelInfoCommand } from "./commands/channel/info";
 import { registerChannelCreateCommand } from "./commands/channel/create";
@@ -54,6 +62,7 @@ import { registerChannelUpdateCommand } from "./commands/channel/update";
 import { registerChannelArchiveCommand, registerChannelUnarchiveCommand } from "./commands/channel/lifecycle";
 import { registerChannelAddMemberCommand } from "./commands/channel/add-member";
 import { registerChannelRemoveMemberCommand } from "./commands/channel/remove-member";
+import { registerChannelSetRoleCommand } from "./commands/channel/set-role";
 import { registerChannelJoinCommand } from "./commands/channel/join";
 import { registerChannelMuteCommand, registerChannelUnmuteCommand } from "./commands/channel/mute";
 import { registerServerInfoCommand } from "./commands/server/info";
@@ -62,18 +71,44 @@ import { registerUserInfoCommand } from "./commands/user/info";
 import { registerKnowledgeGetCommand } from "./commands/knowledge/get";
 import { registerKnowledgeSearchCommand } from "./commands/knowledge/search";
 import { registerInboxCheckCommand } from "./commands/inbox/check";
+import { registerInboxDismissCommand } from "./commands/inbox/dismiss";
+import { registerInboxMuteCommand } from "./commands/inbox/mute";
+import { registerInboxReadCommand } from "./commands/inbox/read";
+import { registerInboxUnmuteCommand } from "./commands/inbox/unmute";
 import { registerChannelLeaveCommand } from "./commands/channel/leave";
 import { registerThreadListCommand } from "./commands/thread/list";
+import { registerProcStartCommand } from "./commands/proc/start";
+import { registerProcListCommand } from "./commands/proc/list";
+import { registerProcLogsCommand } from "./commands/proc/logs";
+import { registerProcStopCommand } from "./commands/proc/stop";
+import { registerWorkerStartCommand } from "./commands/worker/start";
+import { registerWorkerListCommand } from "./commands/worker/list";
+import { registerWorkerRuntimesCommand } from "./commands/worker/runtimes";
+import { registerWorkerSendCommand } from "./commands/worker/send";
+import { registerWorkerStopCommand } from "./commands/worker/stop";
+import { registerWorkerReportCommand } from "./commands/worker/report";
+import { registerWorkerEndCommand } from "./commands/worker/end";
+import { registerWorkerFollowCommand } from "./commands/worker/follow";
+import { registerWorkerDelegateCommand } from "./commands/worker/delegate";
+import { registerWorkerUndelegateCommand } from "./commands/worker/undelegate";
+import { registerThreadFollowCommand } from "./commands/thread/follow";
 import { registerThreadUnfollowCommand } from "./commands/thread/unfollow";
+import { registerFocusCommands } from "./commands/focus/focus";
+import { registerContextSearchCommand } from "./commands/context/search";
+import { registerContextReadCommand } from "./commands/context/read";
 import { registerSendCommand } from "./commands/message/send";
 import { registerCheckCommand } from "./commands/message/check";
 import { registerReadCommand } from "./commands/message/read";
 import { registerSearchCommand } from "./commands/message/search";
 import { registerResolveCommand } from "./commands/message/resolve";
 import { registerReactCommand } from "./commands/message/react";
+import { registerForwardCommand } from "./commands/message/forward";
+import { registerUpdateCardCommand } from "./commands/message/updateCard";
 import { registerAttachmentUploadCommand } from "./commands/attachment/upload";
 import { registerAttachmentViewCommand } from "./commands/attachment/view";
 import { registerAttachmentCommentsCommand } from "./commands/attachment/comments";
+import { registerMigrationRetryCommand } from "./commands/migration/retry";
+import { registerArtifactsCommands } from "./apps/artifacts";
 import { registerTaskListCommand } from "./commands/task/list";
 import { registerTaskCreateCommand } from "./commands/task/create";
 import { registerTaskClaimCommand } from "./commands/task/claim";
@@ -87,6 +122,10 @@ import { registerTaskConvertCommand } from "./commands/task/convert";
 import { registerTaskAmendCommand } from "./commands/task/amend";
 import { registerTaskHistoryCommand } from "./commands/task/history";
 import { registerTaskShowCommand } from "./commands/task/show";
+import { registerTaskViewCommand } from "./commands/task/view";
+import { registerTaskReplyCommand } from "./commands/task/reply";
+import { registerTaskReadCommand } from "./commands/task/read";
+import { registerTaskFollowCommands } from "./commands/task/follow";
 import { registerMentionCommands } from "./commands/mention/index";
 import { registerProfileShowCommand } from "./commands/profile/show";
 import { registerProfileUpdateCommand } from "./commands/profile/update";
@@ -96,14 +135,20 @@ import { registerIntegrationTokenCommand } from "./commands/integration/token";
 import { registerIntegrationLoginCommand } from "./commands/integration/login";
 import { registerIntegrationEnvCommand } from "./commands/integration/env";
 import { registerIntegrationInvokeCommand } from "./commands/integration/invoke";
+import { registerIntegrationExecCommand } from "./commands/integration/exec";
 import { registerIntegrationAppCommands } from "./commands/integration/app";
+import { registerIntegrationReleaseNotesCommand } from "./commands/integration/releaseNotes";
 import { registerReminderScheduleCommand } from "./commands/reminder/schedule";
 import { registerReminderListCommand } from "./commands/reminder/list";
+import { registerReminderShowCommand } from "./commands/reminder/show";
 import { registerReminderCancelCommand } from "./commands/reminder/cancel";
 import { registerReminderSnoozeCommand } from "./commands/reminder/snooze";
 import { registerReminderUpdateCommand } from "./commands/reminder/update";
 import { registerReminderLogCommand } from "./commands/reminder/log";
+import { registerReminderTriggerCommand } from "./commands/reminder/trigger";
+import { registerSecretCommands } from "./commands/secret/secret";
 import { registerAppConfigCommand } from "./commands/app/config";
+import { registerContinueCommand } from "./commands/continuation/continue";
 
 export interface RaftProgramOptions extends CommandRuntimeOptions {
   /** Fixed help wrap width (tests); default: Commander's terminal detection. */
@@ -138,7 +183,7 @@ function commandHelpTarget(program: Command, userArgs: string[]): string {
   let cursor: Command = program;
   for (const arg of userArgs) {
     if (arg.startsWith("-")) break;
-    const child = cursor.commands.find((candidate) => candidate.name() === arg || candidate.alias() === arg);
+    const child = cursor.commands.find((candidate) => candidate.name() === arg || candidate.aliases().includes(arg));
     if (!child) break;
     path.push(child.name());
     cursor = child;
@@ -150,7 +195,7 @@ function visibleSubcommandList(program: Command, userArgs: string[]): string {
   let cursor: Command = program;
   for (const arg of userArgs) {
     if (arg.startsWith("-")) break;
-    const child = cursor.commands.find((candidate) => candidate.name() === arg || candidate.alias() === arg);
+    const child = cursor.commands.find((candidate) => candidate.name() === arg || candidate.aliases().includes(arg));
     if (!child) break;
     cursor = child;
   }
@@ -273,6 +318,7 @@ export function buildRaftProgram(runtime: RaftProgramOptions = {}): Command {
     .command("agent")
     .description("External agent onboarding (device-code login → sk_agent_* mint → local profile credential)");
   registerAgentLoginCommand(agentCmd, runtimeOptions);
+  registerAgentLogoutCommand(agentCmd, runtimeOptions);
   registerAgentListCommand(agentCmd, runtimeOptions);
   registerAgentBridgeCommand(agentCmd, runtimeOptions);
 
@@ -285,6 +331,7 @@ export function buildRaftProgram(runtime: RaftProgramOptions = {}): Command {
   registerChannelUnarchiveCommand(channelCmd, runtimeOptions);
   registerChannelAddMemberCommand(channelCmd, runtimeOptions);
   registerChannelRemoveMemberCommand(channelCmd, runtimeOptions);
+  registerChannelSetRoleCommand(channelCmd, runtimeOptions);
   registerChannelJoinCommand(channelCmd, runtimeOptions);
   registerChannelLeaveCommand(channelCmd, runtimeOptions);
   registerChannelMuteCommand(channelCmd, runtimeOptions);
@@ -292,7 +339,11 @@ export function buildRaftProgram(runtime: RaftProgramOptions = {}): Command {
 
   const threadCmd = program.command("thread").description("Thread attention operations");
   registerThreadListCommand(threadCmd, runtimeOptions);
+  registerThreadFollowCommand(threadCmd, runtimeOptions);
   registerThreadUnfollowCommand(threadCmd, runtimeOptions);
+
+  // Focus (Server flag agent_focus_v0): `raft focus [target]`, `raft unfocus <target>`.
+  registerFocusCommands(program, runtimeOptions);
 
   const serverCmd = program.command("server").description("Server / workspace introspection");
   registerServerInfoCommand(serverCmd, runtimeOptions);
@@ -309,7 +360,7 @@ export function buildRaftProgram(runtime: RaftProgramOptions = {}): Command {
       "\nCommon agent flows:\n"
         + "  raft manual get index --intent \"Learn available Raft workflows\" --reason \"Need the topic catalog before answering\"\n"
         + "  raft manual get recipes/seeded --intent \"Choose a safe Raft workflow\" --reason \"Need the core recipe map now\"\n"
-        + "  raft manual search \"preview before merge\" --scope recipes --intent \"Safely preview a change before merge\" --reason \"Need the recommended preview workflow now\"\n"
+        + "  raft manual search \"verify my own results\" --scope recipes --intent \"Check my own change before asking for review\" --reason \"Need ways to verify the result myself\"\n"
         + "\nUse `raft manual get --help` and `raft manual search --help` for options.\n",
     );
   registerKnowledgeGetCommand(manualCmd, runtimeOptions);
@@ -319,8 +370,16 @@ export function buildRaftProgram(runtime: RaftProgramOptions = {}): Command {
   registerKnowledgeGetCommand(knowledgeCmd, runtimeOptions);
   registerKnowledgeSearchCommand(knowledgeCmd, runtimeOptions);
 
+  const contextCmd = program.command("context").description("Search and read the context behind a message: what the model was given when it wrote it");
+  registerContextSearchCommand(contextCmd, runtimeOptions);
+  registerContextReadCommand(contextCmd, runtimeOptions);
+
   const inboxCmd = program.command("inbox").description("Inbox target summary operations");
   registerInboxCheckCommand(inboxCmd, runtimeOptions);
+  registerInboxReadCommand(inboxCmd, runtimeOptions);
+  registerInboxDismissCommand(inboxCmd, runtimeOptions);
+  registerInboxMuteCommand(inboxCmd, runtimeOptions);
+  registerInboxUnmuteCommand(inboxCmd, runtimeOptions);
 
   const messageCmd = program.command("message").description("Message operations");
   registerSendCommand(messageCmd, runtimeOptions);
@@ -329,11 +388,15 @@ export function buildRaftProgram(runtime: RaftProgramOptions = {}): Command {
   registerSearchCommand(messageCmd, runtimeOptions);
   registerResolveCommand(messageCmd, runtimeOptions);
   registerReactCommand(messageCmd, runtimeOptions);
+  registerForwardCommand(messageCmd, runtimeOptions);
+  registerUpdateCardCommand(messageCmd, runtimeOptions);
 
   const attachmentCmd = program.command("attachment").description("Attachment operations");
   registerAttachmentUploadCommand(attachmentCmd, runtimeOptions);
   registerAttachmentViewCommand(attachmentCmd, runtimeOptions);
   registerAttachmentCommentsCommand(attachmentCmd, runtimeOptions);
+
+  registerArtifactsCommands(program, runtimeOptions);
 
   const taskCmd = program.command("task").description("Task board operations");
   registerTaskListCommand(taskCmd, runtimeOptions);
@@ -349,6 +412,10 @@ export function buildRaftProgram(runtime: RaftProgramOptions = {}): Command {
   registerTaskAmendCommand(taskCmd, runtimeOptions);
   registerTaskHistoryCommand(taskCmd, runtimeOptions);
   registerTaskShowCommand(taskCmd, runtimeOptions);
+  registerTaskViewCommand(taskCmd, runtimeOptions);
+  registerTaskReplyCommand(taskCmd, runtimeOptions);
+  registerTaskReadCommand(taskCmd, runtimeOptions);
+  registerTaskFollowCommands(taskCmd, runtimeOptions);
 
   const mentionCmd = program.command("mention").description("Sender-side mention action operations");
   registerMentionCommands(mentionCmd, runtimeOptions);
@@ -364,21 +431,55 @@ export function buildRaftProgram(runtime: RaftProgramOptions = {}): Command {
   registerIntegrationTokenCommand(integrationCmd, runtimeOptions);
   registerIntegrationEnvCommand(integrationCmd, runtimeOptions);
   registerIntegrationInvokeCommand(integrationCmd, runtimeOptions);
+  registerIntegrationExecCommand(integrationCmd, runtimeOptions);
   registerIntegrationAppCommands(integrationCmd, runtimeOptions);
+  registerIntegrationReleaseNotesCommand(integrationCmd, runtimeOptions);
 
   const reminderCmd = program.command("reminder").description("Reminder operations");
   registerReminderScheduleCommand(reminderCmd, runtimeOptions);
   registerReminderListCommand(reminderCmd, runtimeOptions);
+  registerReminderShowCommand(reminderCmd, runtimeOptions);
   registerReminderCancelCommand(reminderCmd, runtimeOptions);
   registerReminderSnoozeCommand(reminderCmd, runtimeOptions);
   registerReminderUpdateCommand(reminderCmd, runtimeOptions);
   registerReminderLogCommand(reminderCmd, runtimeOptions);
+  registerReminderTriggerCommand(reminderCmd, runtimeOptions);
+
+  registerSecretCommands(program, runtimeOptions);
+
+  const migrationCmd = program.command("migration").description("Your own moves to another Computer");
+  registerMigrationRetryCommand(migrationCmd, runtimeOptions);
+
+  const procCmd = program.command("proc").description("Background jobs the Computer runs for this agent");
+  registerProcStartCommand(procCmd, runtimeOptions);
+  registerProcListCommand(procCmd, runtimeOptions);
+  registerProcLogsCommand(procCmd, runtimeOptions);
+  registerProcStopCommand(procCmd, runtimeOptions);
+
+  // Worker v1: the parent's start/delegate/undelegate/list/runtimes/send/stop (#22: delegate, undelegate), a Worker's report/end/follow (the daemon answers each).
+  const workerCmd = program.command("worker").description("Hand threads and task conversations to Workers on this Computer, and a Worker's own report, end and follow");
+  registerWorkerStartCommand(workerCmd, runtimeOptions);
+  registerWorkerDelegateCommand(workerCmd, runtimeOptions);
+  registerWorkerUndelegateCommand(workerCmd, runtimeOptions);
+  registerWorkerListCommand(workerCmd, runtimeOptions);
+  registerWorkerRuntimesCommand(workerCmd, runtimeOptions);
+  registerWorkerSendCommand(workerCmd, runtimeOptions);
+  registerWorkerStopCommand(workerCmd, runtimeOptions);
+  registerWorkerReportCommand(workerCmd, runtimeOptions);
+  registerWorkerEndCommand(workerCmd, runtimeOptions);
+  registerWorkerFollowCommand(workerCmd, runtimeOptions);
 
   const appCmd = program.command("app").description("Built-in RAP App operations");
   registerAppConfigCommand(appCmd, runtimeOptions);
 
   const actionCmd = program.command("action").description("Action card operations (B-mode quick-commit shortcuts)");
   registerActionPrepareCommand(actionCmd, runtimeOptions);
+  registerActionWithdrawCommand(actionCmd, runtimeOptions);
+  registerActionListCommand(actionCmd, runtimeOptions);
+  registerActionViewCommand(actionCmd, runtimeOptions);
+
+  // Hidden: `cont <id> [choice]` (the daemon's wrapper) answers a command that paused.
+  registerContinueCommand(program, runtimeOptions);
 
   return program;
 }

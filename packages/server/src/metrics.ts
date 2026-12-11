@@ -1,15 +1,46 @@
 import { Registry, Counter, Gauge, Histogram, collectDefaultMetrics } from "prom-client";
 import express from "express";
 import type { TraceDeploymentIdentity } from "./tracing/traceDeploymentIdentity";
-import { readBuildIdentityStatus, type BuildIdentityStatus } from "./version";
+import { readBuildIdentityStatus, SERVER_VERSION, type BuildIdentityStatus } from "./version";
 
 // Dedicated registry (avoids polluting the global default)
 export const register = new Registry();
-register.setDefaultLabels({ app: "slock-server" });
+
+const INITIAL_BUILD_IDENTITY = readBuildIdentityStatus();
+
+/**
+ * `service_version` label value: on `release/v*` and `candidate/v*` branches
+ * (where `release-candidate.yml` stamps `package.json`), emit the exact semver
+ * (`1.30.0`). On non-release branches such as `staging` (where `package.json`
+ * is not stamped per commit), emit `<branch>-<sha8>` (e.g. `staging-2a583382`)
+ * so staging metrics do not stay stuck on an old `package.json` version and
+ * side-by-side deploy panels distinguish consecutive staging builds. Falls back
+ * to `serverVersion` when build identity env vars are absent (local dev/tests).
+ */
+export function serviceVersionLabel(
+  status: BuildIdentityStatus,
+  serverVersion: string = SERVER_VERSION,
+): string {
+  if (!status.ok) return serverVersion;
+  const { branch, sha } = status.identity;
+  if (/^(?:release|candidate)\/v\d+\.\d+\.\d+/i.test(branch)) {
+    return serverVersion;
+  }
+  const safeBranch = branch.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "dev";
+  return `${safeBranch}-${sha.slice(0, 8)}`;
+}
+
+// One value per process, so it adds no series: each task already has its own
+// `service_instance_id`.
+const BASE_DEFAULT_LABELS = {
+  app: "slock-server",
+  service_version: serviceVersionLabel(INITIAL_BUILD_IDENTITY),
+};
+register.setDefaultLabels(BASE_DEFAULT_LABELS);
 
 export function configureMetricsDeploymentIdentity(identity: TraceDeploymentIdentity) {
   register.setDefaultLabels({
-    app: "slock-server",
+    ...BASE_DEFAULT_LABELS,
     service_instance_id: identity.serviceInstanceId,
     deployment_instance_source: identity.deploymentInstanceSource,
     deployment_identity_state: identity.deploymentIdentityState,
@@ -40,9 +71,102 @@ export const appMetricsInfo = new Gauge({
   labelNames: ["git_sha"] as const,
   registers: [register],
 });
-appMetricsInfo.set({ git_sha: releaseShaLabel(readBuildIdentityStatus()) }, 1);
+appMetricsInfo.set({ git_sha: releaseShaLabel(INITIAL_BUILD_IDENTITY) }, 1);
 
 // Labels never include caller-supplied service names or Agent/token identifiers.
+// First-party apps' operations (platform/tracing countAppOperation): `app`
+// is the app's id, `operation` and `outcome` fixed strings in its code, so
+// the series stay bounded.
+export const appOperationsTotal = new Counter({
+  name: "slock_app_operations_total",
+  help: "First-party app operations by app, operation and outcome",
+  labelNames: ["app", "operation", "outcome"] as const,
+  registers: [register],
+});
+
+// App events' wake decisions (#proj-apps:#101, RFC 081 §15.5, §15.9): one per
+// new event from POST /api/oauth/agent-events. `flag`: whether
+// app_notification_wake_rules_v0 decided it (`on`) or its own `delivery` did
+// (`off`, `rule` "delivery"). `outcome`: what happened (wake, inbox, hidden).
+// `shadow_outcome` / `shadow_rule`: what step 3's rules would decide, recorded
+// either way, so the step-3 date comes from would-wake vs actual. Read the
+// step-3 date from `flag="on"` only: Topics are followed automatically only
+// where the flag is on, so where it is off no Topic is ever followed and the
+// shadow result leans to inbox (an e becomes an f). All fixed sets; never
+// the App's name (per-App data is on the event rows).
+export const appEventWakeDecisionsTotal = new Counter({
+  name: "slock_app_event_wake_decisions_total",
+  help: "App agent events by wake decision: actual outcome and rule, and the shadow step-3 outcome and rule",
+  labelNames: ["flag", "outcome", "rule", "shadow_outcome", "shadow_rule"] as const,
+  registers: [register],
+});
+
+// Wakes that got past an agent's choices or the App's declaration and were
+// held to the inbox by the 20-an-hour cap (D25), and Topics followed again by
+// rule a's exception. `mode`: applied (flag on) or only in the shadow result.
+export const appEventWakeCappedTotal = new Counter({
+  name: "slock_app_event_wake_capped_total",
+  help: "App agent events held to the inbox by the per-App, per-agent hourly cap on wakes past the agent's choices",
+  labelNames: ["mode"] as const,
+  registers: [register],
+});
+export const appEventTopicRefollowsTotal = new Counter({
+  name: "slock_app_event_topic_refollows_total",
+  help: "App Topics an agent had unfollowed, followed again by an event that mentioned, assigned or asked it to review",
+  labelNames: ["mode"] as const,
+  registers: [register],
+});
+
+// New App events warned that step 3 (§15.9) will add them to the inbox
+// without a wake: `code` relation_missing (none sent) or relation_unknown (one
+// Raft doesn't know). Per-App counts are in the ingest span's
+// `relation_warning`, never a label here.
+export const appEventRelationWarningsTotal = new Counter({
+  name: "slock_app_event_relation_warnings_total",
+  help: "New App agent events warned that a coming release adds waking events without a relation to the inbox, by code",
+  labelNames: ["code"] as const,
+  registers: [register],
+});
+
+// App permission update notices (services/appPermissionUpdateNotices.ts): one
+// per Server pass after a permission-updates:changed, by outcome (`none`:
+// nothing waits, `sent`: rows inserted, `duplicate`: every row was already
+// sent, `capped`: nothing sent and at least one notice held back by the
+// 24-hour cap, `failed`: the pass threw; logged, the write it followed stands).
+export const appPermissionUpdateNoticePassesTotal = new Counter({
+  name: "slock_app_permission_update_notice_passes_total",
+  help: "App permission update notice passes by outcome",
+  labelNames: ["outcome"] as const,
+  registers: [register],
+});
+
+// Each notice (one installation, one person) the 24-hour cap held back. Not
+// lost: the Server's next pass after the window tells what still waits.
+export const appPermissionUpdateNoticesCappedTotal = new Counter({
+  name: "slock_app_permission_update_notices_capped_total",
+  help: "App permission update notices held back by the per-installation, per-person 24-hour cap",
+  registers: [register],
+});
+
+// Object files (services/objectFiles.ts): each deleted row's bytes, deleted
+// (`deleted`) or left for the hourly sweep to try again (`failed`), by who
+// tried (`after_commit`: the app's delete, `sweep`).
+export const objectFileByteDeletesTotal = new Counter({
+  name: "slock_object_file_byte_deletes_total",
+  help: "Object file byte deletes by outcome and caller",
+  labelNames: ["outcome", "caller"] as const,
+  registers: [register],
+});
+
+// A Server the platform reviewed for "Require SSO" verified a domain for the first time
+// (services/sso/ssoDomains.ts): an operator re-checks it. No labels, so it exists at 0 from start
+// and the first increase is visible; which Server and domain is in the audit log.
+export const ssoReviewedDomainVerifiedTotal = new Counter({
+  name: "slock_sso_reviewed_domain_verified_total",
+  help: "Domains verified for the first time by Servers whose Require SSO the platform reviewed",
+  registers: [register],
+});
+
 export const agentJwtIssuanceCounter = new Counter({
   name: "slock_agent_jwt_issuance_total",
   help: "Agent audience JWT issuance outcomes by registered App and finite reason",
@@ -59,6 +183,15 @@ export const agentCredentialVerifyTotal = new Counter({
   name: "slock_agent_credential_verify_total",
   help: "sk_agent_* key verifications by verifier path and outcome",
   labelNames: ["path", "outcome"] as const,
+  registers: [register],
+});
+
+// #wg-rbac:#79: claims of a Computer's key's first use
+// (claimAgentCredentialFirstUse): `won` once per key across replicas.
+export const agentCredentialFirstUseClaimTotal = new Counter({
+  name: "slock_agent_credential_first_use_claim_total",
+  help: "First-use claims of Computer-minted sk_agent_* keys by result",
+  labelNames: ["result"] as const,
   registers: [register],
 });
 
@@ -91,11 +224,103 @@ export const socketDisconnects = new Counter({
   registers: [register],
 });
 
+/**
+ * Notification retractions sent (a conversation was read): `transport` socket
+ * (one per conversation, to every client socket of the reader), apns or fcm
+ * (background push to a phone it alerted on), with the push `outcome`.
+ */
+export const notificationRetractsTotal = new Counter({
+  name: "slock_notification_retracts_total",
+  help: "Notification retractions sent, by transport and outcome",
+  labelNames: ["transport", "outcome"] as const,
+  registers: [register],
+});
+
+/**
+ * A read left a user's phone badge stale (contract §7, read retraction):
+ * the read lowered the badge below the last value the user's phones were
+ * sent, the user has at least one phone, and no phone push carried the new
+ * badge. `reason`: `not_shown` (none of the read conversations alerted on the
+ * phone, so the 3-day shown-set rule sent no background push), `no_badge`
+ * (the badge could not be read), `push_failed` (every retract push failed).
+ */
+export const notificationPhoneBadgeStaleTotal = new Counter({
+  name: "slock_notification_phone_badge_stale_total",
+  help: "Reads that left a phone badge stale (no phone push carried the lower badge), by reason",
+  labelNames: ["reason"] as const,
+  registers: [register],
+});
+
+/**
+ * Android FCM reachability probes (`POST /api/push/registrations/:installationId/probe`,
+ * docs/contracts/notifications.md §3.1): `status` is `sent` or `not_sent`, `reason` is
+ * `none` on `sent` or the closed FcmProbeNotSentReason (`provider_not_configured`,
+ * `rate_limited`, `token_unregistered`, `timeout`, `provider_error`). Closed sets only;
+ * never device tokens or installation ids.
+ */
+export const fcmReachabilityProbesTotal = new Counter({
+  name: "slock_fcm_reachability_probes_total",
+  help: "Android FCM reachability probes by status and reason",
+  labelNames: ["status", "reason"] as const,
+  registers: [register],
+});
+
 /** Total sync:resume attempts and their outcomes */
 export const syncResumeTotal = new Counter({
   name: "slock_socketio_sync_resume_total",
   help: "Total sync:resume requests",
   labelNames: ["outcome"] as const, // ok, error, has_more
+  registers: [register],
+});
+
+/**
+ * Messages one successful `sync:resume` response replayed (socket/syncResume.ts).
+ * kind="page": seq above the client's lastSeq (at most RESUME_LIMIT, 500);
+ * kind="late": at or below lastSeq but committed after the client's
+ * sinceHorizon (at most SYNC_LATE_CAP, 500). Observed for both kinds on every
+ * successful response, 0 included, so _count is responses served.
+ */
+export const syncResumeReplayedMessages = new Histogram({
+  name: "slock_socketio_resume_replayed_messages",
+  help: "Messages replayed by one sync:resume response, by kind",
+  labelNames: ["kind"] as const, // page, late
+  buckets: [0, 1, 5, 10, 25, 50, 100, 250, 500],
+  registers: [register],
+});
+
+/**
+ * `sync:resume` responses with `horizonReset: true`: more late messages
+ * qualified than SYNC_LATE_CAP, so none were sent and the client must refetch
+ * its visible scope instead of gap-filling.
+ */
+export const syncResumeHorizonResetTotal = new Counter({
+  name: "slock_socketio_resume_horizon_reset_total",
+  help: "sync:resume responses that could not gap-fill and told the client to refetch",
+  registers: [register],
+});
+
+/**
+ * slock_socketio_resume_replayed_messages{kind} and
+ * slock_socketio_resume_horizon_reset_total for one successful sync:resume
+ * response (socket/syncResume.ts). Never throws into the resume.
+ */
+export function observeSyncResumeReplay(input: { pageCount: number; lateCount: number; horizonReset: boolean }): void {
+  observeMetricSafely(() => {
+    syncResumeReplayedMessages.observe({ kind: "page" }, Math.max(0, input.pageCount));
+    syncResumeReplayedMessages.observe({ kind: "late" }, Math.max(0, input.lateCount));
+    if (input.horizonReset) syncResumeHorizonResetTotal.inc();
+  });
+}
+
+/**
+ * GET /api/sync/changes responses that told the client to reload its
+ * snapshots instead of applying changes, by the closed SyncResetReason
+ * (too_old, too_many, forced; packages/shared/src/syncChanges.ts).
+ */
+export const syncChangesResetTotal = new Counter({
+  name: "slock_sync_changes_reset_total",
+  help: "GET /api/sync/changes responses that required a snapshot reload, by reason",
+  labelNames: ["reason"] as const,
   registers: [register],
 });
 
@@ -139,6 +364,19 @@ export const httpRequestsTotal = new Counter({
   name: "slock_http_requests_total",
   help: "Total HTTP requests handled by the main app",
   labelNames: ["route_pattern", "method", "status_bucket"] as const,
+  registers: [register],
+});
+
+/**
+ * HTTP requests by the way they came in (lib/requestIngress.ts): `cloudfront`
+ * (carried our CloudFront's origin secret), `ga` (the Global Accelerator port)
+ * or `direct`. Three values, nothing else: shows whether traffic bypasses
+ * CloudFront and whether the secret reaches the server after a rotation.
+ */
+export const httpRequestsByIngressTotal = new Counter({
+  name: "slock_http_requests_by_ingress_total",
+  help: "HTTP requests handled by the main app, by ingress (cloudfront, direct, ga)",
+  labelNames: ["ingress"] as const,
   registers: [register],
 });
 
@@ -241,7 +479,11 @@ export const agentDeliveryAckSeconds = new Histogram({
  * converted_to_wake (daemon rejected delivery, server started the agent),
  * replica_shutdown, parked_expired (machine stayed offline past the parked
  * max age, 30 min), held_expired (a mention that reached the daemon was not
- * settled within 30 min; its arrival already counted), acked_after_gave_up
+ * settled within 30 min; its arrival already counted), held_returned (a
+ * Computer's delivery hold sent it where it waits instead: an app event back
+ * to its queue, an ephemeral message dropped), held_overflow (handed back
+ * past the hold's memory cap: dropped from memory, the durable inbox has it),
+ * acked_after_gave_up
  * (the ack arrived within 10 min after this replica gave up: the daemon did
  * get it, so real non-delivery is gave_up minus acked_after_gave_up; an extra
  * event on an already-ended record, so leave it out of sums over outcomes).
@@ -294,6 +536,136 @@ export const agentDeliveryPending = new Gauge({
     }
   },
 });
+
+// ---------------------------------------------------------------------------
+// Message push latency and agent delivery segments
+// (docs/observability/aws-prod-app-metrics-amp.md#message-push-latency)
+// ---------------------------------------------------------------------------
+
+/** Buckets shared by the push-latency histograms below (seconds). */
+export const PUSH_LATENCY_BUCKETS_SECONDS = [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60];
+
+/**
+ * Receiver classes of slock_message_push_lag_seconds. `web`: the first
+ * Socket.IO `message:new` emit of a persisted or system message; `agent`: the
+ * first agent:deliver frame written to the daemon socket for a delivery
+ * record; `desktop`: the `notification:desktop` emit; `web_push` and
+ * `mobile_push` (APNs/FCM): the first provider send that succeeded for a
+ * notification row. Closed set; never ids.
+ */
+export type MessagePushReceiver = "web" | "agent" | "mobile_push" | "desktop" | "web_push";
+
+/**
+ * Message createdAt to the server sending it to a receiver class, once per
+ * message per receiver class (per delivery record for agents). createdAt is
+ * the row's insert time, not its commit time, so a long transaction makes the
+ * lag read slightly low.
+ */
+export const messagePushLagSeconds = new Histogram({
+  name: "slock_message_push_lag_seconds",
+  help: "Time from message createdAt to the server sending it to a receiver class",
+  labelNames: ["receiver"] as const,
+  buckets: PUSH_LATENCY_BUCKETS_SECONDS,
+  registers: [register],
+});
+
+/**
+ * Agent delivery queue segment: the delivery entering the ack-retry path on
+ * this replica (sendAgentDeliveryWithAckRetry, or the routed command on the
+ * owning replica) to its first agent:deliver frame written to the daemon
+ * socket. Offline, parked and version-held time is in here. Observed once per
+ * delivery record; a record never sent from this replica is not observed.
+ */
+export const agentDeliveryQueueSeconds = new Histogram({
+  name: "slock_agent_delivery_queue_seconds",
+  help: "Time from an agent delivery entering the send path to its first send to the daemon",
+  labelNames: ["online_at_first_attempt", "delivery_kind"] as const,
+  buckets: PUSH_LATENCY_BUCKETS_SECONDS,
+  registers: [register],
+});
+
+/**
+ * Agent delivery end to end: the message's createdAt to its arrival at the
+ * daemon, at the same points and with the same once-per-record rule as
+ * slock_agent_delivery_ack_seconds (the ack, or `daemon_pending` for a
+ * tracked mention).
+ */
+export const agentDeliveryE2eSeconds = new Histogram({
+  name: "slock_agent_delivery_e2e_seconds",
+  help: "Time from message createdAt to the daemon ack of its agent delivery",
+  labelNames: ["online_at_first_attempt", "delivery_kind"] as const,
+  buckets: PUSH_LATENCY_BUCKETS_SECONDS,
+  registers: [register],
+});
+
+/**
+ * Agent start dispatch: the first agent:start frame written to the daemon
+ * socket to the dispatch ending. outcome is the closed
+ * AgentStartDispatchTerminalReason (acked, stopped, superseded,
+ * machine_reassigned, retry_exhausted, stale_dispatch, computer_version_refused);
+ * read outcome="acked"
+ * for start-to-ack latency. human_start: the start was a person's explicit
+ * start (agent:start `humanStart`), not an automatic wake. A dispatch never
+ * sent from this replica, or handed to another replica, is not observed.
+ */
+export const agentWakeStartSeconds = new Histogram({
+  name: "slock_agent_wake_start_seconds",
+  help: "Time from the first agent:start send to the daemon ack (or other end) of the start dispatch",
+  labelNames: ["outcome", "human_start"] as const,
+  buckets: PUSH_LATENCY_BUCKETS_SECONDS,
+  registers: [register],
+});
+
+/**
+ * Seconds from `createdAt` to `nowMs`, or null when createdAt is missing or
+ * unparseable (the observation is skipped). A createdAt in the future (clock
+ * skew between the database and this replica) is clamped to 0 so the event is
+ * still counted.
+ */
+export function secondsSince(createdAt: Date | string | number | null | undefined, nowMs: number): number | null {
+  if (createdAt === null || createdAt === undefined || createdAt === "") return null;
+  const ms = createdAt instanceof Date ? createdAt.getTime() : typeof createdAt === "number" ? createdAt : Date.parse(createdAt);
+  if (!Number.isFinite(ms) || !Number.isFinite(nowMs)) return null;
+  return Math.max(0, (nowMs - ms) / 1000);
+}
+
+/** Runs a metric observation; a metric must never throw into or change the path it measures. */
+export function observeMetricSafely(observe: () => void): void {
+  try {
+    observe();
+  } catch (error) {
+    console.warn("[Metrics] observation failed:", error instanceof Error ? error.message : String(error));
+  }
+}
+
+/** Observes slock_message_push_lag_seconds; skips a missing createdAt, never throws. */
+export function observeMessagePushLag(
+  receiver: MessagePushReceiver,
+  createdAt: Date | string | number | null | undefined,
+  nowMs: number = Date.now(),
+): void {
+  observeMetricSafely(() => {
+    const seconds = secondsSince(createdAt, nowMs);
+    if (seconds !== null) messagePushLagSeconds.observe({ receiver }, seconds);
+  });
+}
+
+/**
+ * A function that observes the push lag the first time it is called and does
+ * nothing afterwards: one observation per message per receiver class however
+ * many rooms or devices the send fans out to.
+ */
+export function oncePushLagObserver(
+  receiver: MessagePushReceiver,
+  createdAt: Date | string | number | null | undefined,
+): () => void {
+  let observed = false;
+  return () => {
+    if (observed) return;
+    observed = true;
+    observeMessagePushLag(receiver, createdAt);
+  };
+}
 
 /**
  * `daemon_version` label value: the version the daemon reported, "unknown"
@@ -360,8 +732,9 @@ export const machineDuplicateConnectionsTotal = new Counter({
 
 /**
  * Task #374 enforcement (behind SLOCK_MACHINE_DUPLICATE_CONNECTION_ENFORCEMENT):
- * `closed_older` when the refused older socket is closed, `refused_held` when a
- * new connection is refused because the winner still holds the key. A refused
+ * `closed_older` when the refused older socket is closed, and `refused_held`
+ * when a new connection is closed after opening because the winner still
+ * holds the key. A refused
  * connection has not sent `ready`, so `daemon_version` on `refused_held` is the
  * version of the connection that was closed as the duplicate (nearly always
  * the one reconnecting).
@@ -377,6 +750,32 @@ export const machineConnectionsRefusedTotal = new Counter({
   name: "slock_machine_connections_refused_total",
   help: "Machine websocket connections refused by this replica",
   labelNames: ["reason", "daemon_version"] as const,
+  registers: [register],
+});
+
+/**
+ * Ready admission, observe only (services/readyAdmission.ts): readies whose
+ * daemonInstanceId is missing or malformed, from Computers that pass the
+ * version floor. Accepted as before; an enforcing gate would refuse them (4005).
+ * Once per such ready (a refused machine reconnects): distinct machines are
+ * read off the `server.machine.ready.admission` events' machine_id.
+ */
+export const machineReadyInstanceIdInvalidTotal = new Counter({
+  name: "slock_machine_ready_instance_id_invalid_total",
+  help: "Supported-version machine readies with a missing or malformed daemonInstanceId",
+  labelNames: ["problem", "daemon_version"] as const,
+  registers: [register],
+});
+
+/**
+ * Ready admission: inbound frames on a connection whose ready is not accepted
+ * yet, by frame type. `disposition`: `allowed` (on the pre-ready list) or
+ * `would_drop` (an enforcing gate would drop it). Both are handled as before.
+ */
+export const machinePreReadyFramesTotal = new Counter({
+  name: "slock_machine_pre_ready_frames_total",
+  help: "Inbound machine frames received before the connection's ready was accepted",
+  labelNames: ["message_type", "disposition"] as const,
   registers: [register],
 });
 
@@ -438,6 +837,116 @@ export const slackBridgeIngressObservationsTotal = new Counter({
   name: "slock_slack_bridge_ingress_observations_total",
   help: "Slack Events API ingress observations by closed stage, outcome, and retry-header presence",
   labelNames: ["stage", "outcome", "delivery"] as const,
+  registers: [register],
+});
+
+// Slack Bridge queues (services/slackBridgeQueueMetrics.ts). Every process
+// samples the database once a minute, so read them with max() across
+// instances. A pair is one Raft channel and Slack channel, summed over its
+// binding generations. Pair status: idle | flowing | waiting (pair-level
+// block, e.g. app not in the channel) | stalled (head needs a retry or skip)
+// | paused (binding or installation not active, or master switch off).
+export const slackBridgeOutboundPairs = new Gauge({
+  name: "slock_slack_bridge_outbound_pairs",
+  help: "Slack Bridge channel pairs by outbound queue status",
+  labelNames: ["status"] as const,
+  registers: [register],
+});
+
+export const slackBridgeOutboundPendingMessages = new Gauge({
+  name: "slock_slack_bridge_outbound_pending_messages",
+  help: "Raft messages queued for Slack and not yet sent or skipped, by pair status",
+  labelNames: ["status"] as const,
+  registers: [register],
+});
+
+export const slackBridgeOutboundOldestPendingAgeSeconds = new Gauge({
+  name: "slock_slack_bridge_outbound_oldest_pending_age_seconds",
+  help: "Age of the oldest Raft message queued for Slack, by pair status",
+  labelNames: ["status"] as const,
+  registers: [register],
+});
+
+// Per pair only for pairs that are waiting, stalled or paused with work, or
+// flowing with a head older than five minutes; at most 50 pairs (oldest first).
+export const slackBridgeOutboundPairPendingMessages = new Gauge({
+  name: "slock_slack_bridge_outbound_pair_pending_messages",
+  help: "Raft messages queued for Slack on one unhealthy or slow pair",
+  labelNames: ["binding_id", "status"] as const,
+  registers: [register],
+});
+
+export const slackBridgeOutboundPairOldestPendingAgeSeconds = new Gauge({
+  name: "slock_slack_bridge_outbound_pair_oldest_pending_age_seconds",
+  help: "Age of the oldest Raft message queued for Slack on one unhealthy or slow pair",
+  labelNames: ["binding_id", "status"] as const,
+  registers: [register],
+});
+
+// Inbound events not yet committed (status: queued | processing), and events
+// received in the last 24 hours that ended without a Raft message
+// (status: dead | revoked | quarantined).
+export const slackBridgeInboundPendingEvents = new Gauge({
+  name: "slock_slack_bridge_inbound_pending_events",
+  help: "Slack events stored for Raft and not yet committed, by status",
+  labelNames: ["status"] as const,
+  registers: [register],
+});
+
+export const slackBridgeInboundOldestPendingAgeSeconds = new Gauge({
+  name: "slock_slack_bridge_inbound_oldest_pending_age_seconds",
+  help: "Age of the oldest Slack event stored for Raft and not yet committed, by status",
+  labelNames: ["status"] as const,
+  registers: [register],
+});
+
+// Parser-held raw receipts retain encrypted bodies for replay, but do not
+// block subsequent messages in the same conversation.
+export const slackBridgeInboundHeldEvents = new Gauge({
+  name: "slock_slack_bridge_inbound_held_events",
+  help: "Slack ingress events held for a future parser replay",
+  registers: [register],
+});
+export const slackBridgeInboundOldestHeldAgeSeconds = new Gauge({
+  name: "slock_slack_bridge_inbound_oldest_held_age_seconds",
+  help: "Age since the first parse failure of the oldest held Slack event",
+  registers: [register],
+});
+
+export const slackBridgeInboundFailedEvents24h = new Gauge({
+  name: "slock_slack_bridge_inbound_failed_events_24h",
+  help: "Slack events received in the last 24 hours that ended without a Raft message, by status",
+  labelNames: ["status"] as const,
+  registers: [register],
+});
+
+// Worker outcomes per processed head/event. Outbound result: attempted |
+// skipped | cursor_recovered | authority_blocked | blocked | lease_reclaimed;
+// state is the delivery state after an attempt, the recovered state, the
+// authority severity ("control_wait" for an intentional pause or master
+// switch), or "none". A drop is result="skipped" or
+// result="cursor_recovered",state="skipped". Inbound worker: event |
+// attachment; result is the worker's closed result kind.
+export const slackBridgeOutboundWorkerResultsTotal = new Counter({
+  name: "slock_slack_bridge_outbound_worker_results_total",
+  help: "Slack Bridge outbound worker results by closed result and state",
+  labelNames: ["result", "state"] as const,
+  registers: [register],
+});
+
+export const slackBridgeInboundWorkerResultsTotal = new Counter({
+  name: "slock_slack_bridge_inbound_worker_results_total",
+  help: "Slack Bridge inbound worker results by worker and closed result",
+  labelNames: ["worker", "result"] as const,
+  registers: [register],
+});
+
+// One observation per binding per lifecycle pass: the projected health state
+// and closed reason (e.g. backlog_backpressure), "none" when connected.
+export const slackBridgeLifecycleHealthObservationsTotal = new Counter({
+  name: "slock_slack_bridge_lifecycle_health_observations_total",
+  help: "Slack Bridge lifecycle health projections by state and closed reason",
+  labelNames: ["state", "reason"] as const,
   registers: [register],
 });
 
@@ -503,6 +1012,59 @@ export const dbProbeErrorsTotal = new Counter({
   name: "slock_db_probe_errors_total",
   help: "Background SELECT 1 probes that failed other than by timeout, by endpoint",
   labelNames: ["endpoint"] as const,
+  registers: [register],
+});
+
+// Replication slots on the primary (db/replicationSlotMonitor.ts), read once
+// a minute. Every task reports the same slots, so rules use max by (slot_name).
+// slot_name is set by operators (RisingWave CDC sources), so it stays bounded.
+export const dbReplicationSlotRetainedWalBytes = new Gauge({
+  name: "slock_db_replication_slot_retained_wal_bytes",
+  help: "WAL the primary keeps for a replication slot (current WAL LSN minus the slot's restart_lsn), in bytes",
+  labelNames: ["slot_name", "slot_type"] as const,
+  registers: [register],
+});
+
+export const dbReplicationSlotActive = new Gauge({
+  name: "slock_db_replication_slot_active",
+  help: "1 if a consumer is attached to the replication slot, 0 if not",
+  labelNames: ["slot_name", "slot_type"] as const,
+  registers: [register],
+});
+
+// State set: one series per slot with value 1 for its current wal_status
+// (reserved, extended, unreserved, lost, or unknown when NULL).
+export const dbReplicationSlotWalStatus = new Gauge({
+  name: "slock_db_replication_slot_wal_status",
+  help: "Current wal_status of the replication slot (value 1 on the series whose wal_status label applies)",
+  labelNames: ["slot_name", "slot_type", "wal_status"] as const,
+  registers: [register],
+});
+
+export const dbReplicationSlotCheckErrorsTotal = new Counter({
+  name: "slock_db_replication_slot_check_errors_total",
+  help: "Replication slot checks that failed; the slot gauges keep their last values meanwhile",
+  registers: [register],
+});
+
+// Active transactions and heavyweight lock waits on the primary
+// (db/pgActivityMonitor.ts), read every 30 s. Every task reads the same
+// database, so rules take max() across tasks.
+export const dbOldestXactAgeSeconds = new Gauge({
+  name: "slock_db_oldest_xact_age_seconds",
+  help: "Age in seconds of the oldest non-idle client transaction on the primary (0 when none)",
+  registers: [register],
+});
+
+export const dbLockWaitingBackends = new Gauge({
+  name: "slock_db_lock_waiting_backends",
+  help: "Active client backends on the primary waiting on a heavyweight lock (wait_event_type=Lock) for over 5 s",
+  registers: [register],
+});
+
+export const dbActivityCheckErrorsTotal = new Counter({
+  name: "slock_db_activity_check_errors_total",
+  help: "pg_stat_activity checks that failed; the activity gauges keep their last values meanwhile",
   registers: [register],
 });
 
@@ -632,7 +1194,20 @@ export const scopeDbTraceSinkRowsExportedTotal = new Counter({
 export const scopeDbTraceSinkRowsDroppedTotal = new Counter({
   name: "slock_scopedb_trace_sink_rows_dropped_total",
   help: "Typed trace rows dropped by the direct ScopeDB sink",
-  labelNames: ["reason"] as const, // queue_full, export_error
+  labelNames: ["reason"] as const, // queue_full, export_error, encode_error, shutdown
+  registers: [register],
+});
+
+/**
+ * Live schema checks the direct ScopeDB sink skipped because the catalog
+ * could not be read (unauthorized: 401/403, e.g. a write-only key;
+ * catalog_error: timeout/5xx/network). Rows are still written; Append rejects
+ * a real mismatch. Counted once per skip window, not per batch.
+ */
+export const scopeDbTraceSinkSchemaCheckSkippedTotal = new Counter({
+  name: "slock_scopedb_trace_sink_schema_check_skipped_total",
+  help: "Live schema checks skipped by the direct ScopeDB sink because the catalog could not be read",
+  labelNames: ["reason"] as const, // unauthorized, catalog_error
   registers: [register],
 });
 
@@ -678,6 +1253,44 @@ export const machineHeartbeatAgeSeconds = new Gauge({
   labelNames: ["machine_id"] as const,
   registers: [register],
 });
+
+// marketplace_review_outbox (services/marketplaceReviewOutbox.ts): what a
+// marketplace review decision still has to tell clients. Every task reads the
+// same table every 5 s, so take max() across tasks. The age keeps growing
+// from the last oldest row read while reads fail, so a stuck worker or a
+// failing read both show as a growing age (alert: docs/raft-app/README.md).
+export const marketplaceReviewOutboxOldestUndeliveredAgeSeconds = new Gauge({
+  name: "slock_marketplace_review_outbox_oldest_undelivered_age_seconds",
+  help: "Age in seconds of the oldest marketplace review side effect not delivered yet (0 when none)",
+  registers: [register],
+});
+
+export const marketplaceReviewOutboxUndeliveredRows = new Gauge({
+  name: "slock_marketplace_review_outbox_undelivered_rows",
+  help: "Marketplace review side effects not delivered yet, at the last successful read",
+  registers: [register],
+});
+
+// The hourly App Admin review digest (services/appAdminReviewDigest.ts): what
+// each maintenance cycle's check decided, and what became of each
+// recipient's email. Retries and give-ups are the durable task kind
+// app_admin.review_digest_email in slock_durable_tasks_total.
+export const appAdminReviewDigestChecksTotal = new Counter({
+  name: "slock_app_admin_review_digest_checks_total",
+  help: "App Admin review digest checks by closed outcome (queued, disabled, locked, recent, nothing_waiting, nothing_new, no_recipients)",
+  labelNames: ["outcome"] as const,
+  registers: [register],
+});
+
+export const appAdminReviewDigestEmailsTotal = new Counter({
+  name: "slock_app_admin_review_digest_emails_total",
+  help: "App Admin review digest emails by closed outcome (sent, rejected, skipped_flag_off, skipped_not_decider)",
+  labelNames: ["outcome"] as const,
+  registers: [register],
+});
+// Present at 0 from start-up, so increase() sees a task's first refusal (a
+// series that appears at 1 has no earlier sample to increase from).
+appAdminReviewDigestEmailsTotal.inc({ outcome: "rejected" }, 0);
 
 export const s3SocketPoolSocketsInUse = new Gauge({
   name: "slock_s3_socket_pool_sockets_in_use",
@@ -765,5 +1378,74 @@ export const durableTasksOpenGauge = new Gauge({
   name: "slock_durable_tasks_open",
   help: "Open durable tasks per kind by lease status",
   labelNames: ["kind", "lease"] as const, // lease: active | overdue
+  registers: [register],
+});
+
+/**
+ * Durable tasks in needs_attention per kind, at the last observe (every
+ * recovery pass, about a minute). Such rows stay until someone handles them,
+ * so this is a level an alert can hold on (an App Admin review digest marker
+ * here: docs/observability/aws-prod-app-metrics-amp.md#alerts-not-provisioned);
+ * kinds with none have no series.
+ */
+export const durableTasksNeedsAttentionGauge = new Gauge({
+  name: "slock_durable_tasks_needs_attention",
+  help: "Durable tasks in needs_attention per kind",
+  labelNames: ["kind"] as const,
+  registers: [register],
+});
+
+// Interactive link cards (RFC 076 §5.2): an installation's open operations
+// (sent, accepted, unknown, needs_reconciliation), set at admission once it
+// passes half its cap of 1,000 and removed again below that, so monitoring
+// catches a broken App before it is locked out (AndyLok owns the alert rule).
+// Only installations past 500 ever get a series.
+export const linkCardOpenOperations = new Gauge({
+  name: "slock_link_card_open_operations",
+  help: "Open interactive link card operations of an installation past half its cap (link_card.open_operations)",
+  labelNames: ["installation_key"] as const,
+  registers: [register],
+});
+
+// Object Activity (S6; services/objectInboxStates.ts, services/objectActivity.ts).
+// The per-(person, object) rows live in Postgres, written with each object
+// event and read by one index range per person. Move them into RisingWave
+// (an object arm of the inbox chain) when either outgrows Postgres: P99
+// fan-out above 1,000 rows per event, or P99 rows per person above 2,000.
+// Fan-out is the event's people among its recipients: those it mentions and
+// those who follow the object (explicit follows, or by publishing or
+// commenting), never everyone who can see it.
+
+/** Activity rows written per object event: its people recipients (agents get none). */
+export const objectActivityFanout = new Histogram({
+  name: "slock_object_activity_fanout_rows",
+  help: "Object Activity rows created or moved per recorded object event (people among its recipients)",
+  labelNames: ["object_kind"] as const,
+  buckets: [0, 1, 2, 5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000],
+  registers: [register],
+});
+
+/** One person's Activity rows that a read went over (the list: the server's; the badge: every server asked). */
+export const objectActivityRowsPerUser = new Histogram({
+  name: "slock_object_activity_rows_per_user",
+  help: "Object Activity rows of one person read by the Activity list or the unread badge",
+  labelNames: ["surface"] as const, // surface: list | badge
+  buckets: [0, 1, 5, 10, 25, 50, 100, 250, 500, 1_000, 2_000, 5_000],
+  registers: [register],
+});
+
+/** Synchronous main-thread latency of continuous CPU profiler `pprof.time.stop(true)` window cuts. */
+export const cpuProfileCutDurationSeconds = new Histogram({
+  name: "slock_cpu_profile_cut_duration_seconds",
+  help: "Synchronous main-thread duration of continuous CPU profile window cuts",
+  buckets: [0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1],
+  registers: [register],
+});
+
+/** Continuous CPU profile R2 upload outcomes (`ok`, `skipped`, `error`). */
+export const cpuProfileUploadsTotal = new Counter({
+  name: "slock_cpu_profile_uploads_total",
+  help: "Continuous CPU profile upload attempts by outcome",
+  labelNames: ["outcome"] as const,
   registers: [register],
 });

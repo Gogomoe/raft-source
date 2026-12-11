@@ -1,3 +1,4 @@
+import type { AgentGatedWriteAction } from "@botiverse/raft-shared";
 import {
   buildApmFreshnessDecisionProducerFactId,
   projectApmHeldFreshnessEnvelope,
@@ -5,7 +6,7 @@ import {
   type ApmHeldFreshnessEnvelopeBody,
 } from "./apmStateMachine";
 
-export type AgentInboxStateMachineAction = "send" | "task_claim" | "task_update" | "task_amend";
+export type AgentInboxStateMachineAction = AgentGatedWriteAction;
 
 export type AgentInboxStateMachineMessage = {
   seq?: number;
@@ -19,13 +20,18 @@ export type AgentInboxStateMachineMessage = {
   channel_name?: string;
   parent_channel_type?: string;
   parent_channel_name?: string;
+  /** Agent Lounge: the lounge's agent's name; the target is then `lounge:@<name>…`. */
+  lounge_agent_name?: string | null;
   sender_type?: string;
   sender_name?: string;
   sender_description?: string | null;
+  /** Where an outside sender is from (shared AgentSenderOrigin); read through parseAgentSenderOrigin. */
+  sender_origin?: unknown;
   sender_timezone?: string | null;
   senderType?: string;
   senderName?: string;
   senderDescription?: string | null;
+  senderOrigin?: unknown;
   senderTimezone?: string | null;
   content?: string;
   timestamp?: string;
@@ -148,8 +154,8 @@ export function planAgentInboxSideEffect(input: AgentInboxSideEffectPlanInput): 
   }
 
   if (input.pendingMessages.length > 0) {
-    appendTrace(trace, "pending_messages_found", { pendingCount: input.pendingMessages.length });
-    const pending = sortInboxMessagesBySeq(normalizeInboxVisibleMessages(input.pendingMessages, input.target));
+    const pending = sortInboxMessagesBySeq(dedupeInboxVisibleMessages(normalizeInboxVisibleMessages(input.pendingMessages, input.target)));
+    appendTrace(trace, "pending_messages_found", { pendingCount: pending.length });
     const boundary = resolveFreshnessBoundary(pending);
     if (!boundary.ok) {
       appendTrace(trace, "pending_context_missing_boundary");
@@ -221,7 +227,7 @@ export function planAgentInboxSideEffect(input: AgentInboxSideEffectPlanInput): 
           target: input.target,
           inboxTrustState: "trusted",
           reason: "exact_target_pending",
-          pendingCount: input.pendingMessages.length,
+          pendingCount: pending.length,
           pendingMaxSeq: heldBoundary.seenUpToSeq,
           modelSeenSeq: input.modelSeenSeq,
           heldMessageCount: context.shownMessageCount,
@@ -284,6 +290,7 @@ export function normalizeInboxVisibleMessage(
     sender_type: message.sender_type ?? message.senderType,
     sender_name: message.sender_name ?? message.senderName,
     sender_description: message.sender_description ?? message.senderDescription ?? null,
+    ...((message.sender_origin ?? message.senderOrigin) != null && { sender_origin: message.sender_origin ?? message.senderOrigin }),
     sender_timezone: message.sender_timezone ?? message.senderTimezone ?? null,
   };
   const senderId = messageSenderId(message);
@@ -342,7 +349,7 @@ function planFirstTouchRecentContext(
   heldContextLimit: number,
   trace: AgentInboxStateMachineTraceStep[],
 ): AgentInboxSideEffectPlan {
-  const recent = sortInboxMessagesBySeq(normalizeInboxVisibleMessages(input.recentMessages, input.target));
+  const recent = sortInboxMessagesBySeq(dedupeInboxVisibleMessages(normalizeInboxVisibleMessages(input.recentMessages, input.target)));
   const unconsumedMessages = recent.filter((message) => !isMessageModelSeen(input, message));
   appendTrace(trace, "recent_context_loaded", {
     recentCount: recent.length,
@@ -538,11 +545,59 @@ function resolveFreshnessBoundary(messages: AgentInboxStateMachineMessage[]): Fr
     : { ok: false, reason: "missing_seq_boundary" };
 }
 
+function inboxVisibleMessageId(message: AgentInboxStateMachineMessage): string | undefined {
+  if (typeof message.message_id === "string" && message.message_id.length > 0) return message.message_id;
+  if (typeof message.id === "string" && message.id.length > 0) return message.id;
+  return undefined;
+}
+
+function mergeDuplicateInboxVisibleMessage(
+  existing: AgentInboxStateMachineMessage,
+  incoming: AgentInboxStateMachineMessage,
+): AgentInboxStateMachineMessage {
+  const existingSeq = Math.floor(messageSeq(existing));
+  const incomingSeq = Math.floor(messageSeq(incoming));
+  const existingHasSeq = Number.isFinite(existingSeq) && existingSeq > 0;
+  const incomingHasSeq = Number.isFinite(incomingSeq) && incomingSeq > 0;
+  const existingId = inboxVisibleMessageId(existing);
+  const incomingId = inboxVisibleMessageId(incoming);
+  if (existingHasSeq && existingId) return existing;
+  return {
+    ...incoming,
+    ...existing,
+    ...(!existingId && incomingId ? { message_id: incomingId, ...(incoming.id ? { id: incoming.id } : {}) } : {}),
+    ...(!existingHasSeq && incomingHasSeq ? { seq: incoming.seq } : {}),
+  };
+}
+
+function dedupeInboxVisibleMessages(
+  messages: AgentInboxStateMachineMessage[],
+): AgentInboxStateMachineMessage[] {
+  const deduped: AgentInboxStateMachineMessage[] = [];
+  for (const message of messages) {
+    const id = inboxVisibleMessageId(message);
+    const seq = Math.floor(messageSeq(message));
+    const hasSeq = Number.isFinite(seq) && seq > 0;
+    const matchIndex = deduped.findIndex((existing) => {
+      const existingId = inboxVisibleMessageId(existing);
+      if (id && existingId) return id === existingId;
+      const existingSeq = Math.floor(messageSeq(existing));
+      return hasSeq && Number.isFinite(existingSeq) && existingSeq > 0 && seq === existingSeq;
+    });
+    if (matchIndex >= 0) {
+      deduped[matchIndex] = mergeDuplicateInboxVisibleMessage(deduped[matchIndex]!, message);
+    } else {
+      deduped.push(message);
+    }
+  }
+  return deduped;
+}
+
 function latestVisibleMessages(
   messages: AgentInboxStateMachineMessage[],
   limit: number,
 ): AgentInboxStateMachineMessage[] {
-  const sorted = sortInboxMessagesBySeq(messages);
+  const sorted = sortInboxMessagesBySeq(dedupeInboxVisibleMessages(messages));
   return sorted.slice(Math.max(0, sorted.length - limit));
 }
 
@@ -587,6 +642,24 @@ function compactTraceData(
 }
 
 function parseTargetFields(target: string): Partial<AgentInboxStateMachineMessage> {
+  // `lounge:@agent[:short]`: the lounge channel's own `#name` is not in the
+  // target, so the agent's name stands in for it; lounge_agent_name makes
+  // every formatter print the lounge address, never that stand-in.
+  if (target.startsWith("lounge:@")) {
+    const rest = target.slice("lounge:@".length);
+    const [agent, threadId] = rest.split(":", 2);
+    if (!agent) return {};
+    if (threadId) {
+      return {
+        channel_type: "thread",
+        channel_name: threadId,
+        parent_channel_type: "channel",
+        parent_channel_name: agent,
+        lounge_agent_name: agent,
+      };
+    }
+    return { channel_type: "channel", channel_name: agent, lounge_agent_name: agent };
+  }
   if (target.startsWith("dm:@")) {
     const rest = target.slice("dm:@".length);
     const [peer, threadId] = rest.split(":", 2);

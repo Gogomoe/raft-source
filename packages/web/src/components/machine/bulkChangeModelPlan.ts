@@ -1,11 +1,11 @@
-import { getModelLabel, getRuntimeDisplayName } from "@botiverse/raft-shared";
+import { allModelsUsageAccount, defaultRuntimeUsageAccount, getRuntimeDisplayName, runtimeConfigCodexAccess } from "@botiverse/raft-shared";
+import { getModelLabel, runtimeConfigModelValue } from "@botiverse/raft-shared/src/runtimeConfigEngine";
 import type { ReasoningEffort, RuntimeAccountUsageSnapshot, RuntimeConfig } from "@botiverse/raft-shared";
 import {
   buildRuntimeConfig,
-  runtimeConfigFastMode,
-  runtimeIgnoresModel,
   supportsRuntimeFastMode,
 } from "../../utils/runtimeConfigForm";
+import { usageOnCredits } from "./runtimeUsageCredits";
 
 /**
  * Bulk "Change model" planner (task #1287, designs from task #1285).
@@ -15,9 +15,11 @@ import {
  * requests they describe, so every product rule lives here and is unit-tested.
  *
  * Contract (kept identical to the single-agent editor):
- * - Each agent is saved through the same `PATCH /agents/:id`; the server saves
- *   first and then restarts a running agent (forcing a session reset when the
- *   runtime or a Codex model changes). Stopped agents are only saved.
+ * - Each agent is saved through the same `PATCH /agents/:id`. By default it
+ *   carries no restart: a running agent switches at its next idle point
+ *   (reconciler step 11c). With "Restart running agents now" the server saves
+ *   first and then restarts it (forcing a session reset when the runtime or a
+ *   Codex model changes). Stopped agents are only saved.
  * - Only settings this flow can rebuild safely are changed. Agents whose
  *   runtime config carries anything we would otherwise drop (custom provider,
  *   custom command, custom model name, schema-backed or provider-catalog
@@ -43,7 +45,7 @@ export interface BulkPlanAgentInput {
   runtimeConfig?: RuntimeConfig | null;
   envVars?: Record<string, string> | null;
   external?: boolean;
-  /** Agent is running now, so applying will restart it. */
+  /** Agent is running now: applying restarts it, or it switches when next idle. */
   running: boolean;
   /** From the agent's runtime-options read; `false` = this agent may not select
    *  the target runtime. `undefined` = not known yet / not needed. */
@@ -59,7 +61,7 @@ export type BulkPlanRow =
       agentId: string;
       kind: "change";
       runtimeChanges: boolean;
-      /** Whether the PATCH carries a restart (the agent is running). */
+      /** Whether the PATCH carries a restart (the agent is running and "restart now" is chosen). */
       restarts: boolean;
     }
   | {
@@ -77,15 +79,17 @@ export interface BulkPlan {
   rows: BulkPlanRow[];
   /** Agents that will receive a request. */
   applyCount: number;
-  /** Running agents among them (drives the single "N running agents will restart." line). */
+  /** Agents restarted now ("N running agents will restart."). */
   restartCount: number;
+  /** Running agents among the changes (applying immediately, restarting if busy). */
+  runningChangeCount: number;
 }
 
 /** Runtimes whose model list does not depend on per-agent provider state. */
-const BULK_UNSUPPORTED_RUNTIMES = new Set(["builtin", "pi", "kimi-sdk"]);
+const BULK_UNSUPPORTED_RUNTIMES = new Set(["builtin", "pi", "pi-sdk", "kimi-sdk"]);
 
 export function isBulkSelectableRuntime(runtime: string): boolean {
-  return !BULK_UNSUPPORTED_RUNTIMES.has(runtime) && !runtimeIgnoresModel(runtime);
+  return !BULK_UNSUPPORTED_RUNTIMES.has(runtime);
 }
 
 /**
@@ -113,7 +117,8 @@ function sameTarget(agent: BulkPlanAgentInput, target: BulkModelTarget): boolean
     && (agent.reasoningEffort ?? null) === (target.reasoningEffort ?? null);
 }
 
-export function planBulkModelChange(agents: readonly BulkPlanAgentInput[], target: BulkModelTarget): BulkPlan {
+/** `restartNow` (default false): running agents apply immediately (stopping silently if idle, or restarting immediately if busy). */
+export function planBulkModelChange(agents: readonly BulkPlanAgentInput[], target: BulkModelTarget, { restartNow = false }: { restartNow?: boolean } = {}): BulkPlan {
   const rows: BulkPlanRow[] = agents.map((agent) => {
     if (agent.phase === "restart_pending" && sameTarget(agent, target)) {
       return { agentId: agent.id, kind: "restartOnly", restarts: true };
@@ -128,13 +133,15 @@ export function planBulkModelChange(agents: readonly BulkPlanAgentInput[], targe
     if (sameTarget(agent, target)) {
       return { agentId: agent.id, kind: "skip", reason: "noChange" };
     }
-    return { agentId: agent.id, kind: "change", runtimeChanges, restarts: agent.running };
+    return { agentId: agent.id, kind: "change", runtimeChanges, restarts: agent.running && restartNow };
   });
   const applying = rows.filter((row) => row.kind !== "skip");
+  const runningIds = new Set(agents.filter((agent) => agent.running).map((agent) => agent.id));
   return {
     rows,
     applyCount: applying.length,
     restartCount: applying.filter((row) => row.restarts).length,
+    runningChangeCount: applying.filter((row) => row.kind === "change" && runningIds.has(row.agentId)).length,
   };
 }
 
@@ -152,13 +159,26 @@ export function buildBulkAgentUpdate(agent: BulkPlanAgentInput, target: BulkMode
   const keepFast = agent.runtime === target.runtime
     && supportsRuntimeFastMode(target.runtime)
     && !!agent.runtimeConfig
-    && runtimeConfigFastMode(agent.runtimeConfig);
+    // The saved choice, not the effective one: moving off a model that no
+    // longer runs fast keeps fast mode, and buildRuntimeConfig drops it for a
+    // target model that does not run fast.
+    && agent.runtimeConfig.mode.kind === "fast";
   const envVars = agent.runtimeConfig?.envVars ?? agent.envVars ?? null;
+  // A Codex speed tier is per model (#wg-runtime-form:#27): kept only when the
+  // model stays (an effort-only change); another model starts at plain fast.
+  const savedTier = keepFast && agent.runtimeConfig?.mode.kind === "fast" ? agent.runtimeConfig.mode.serviceTier : undefined;
+  const keepTier = savedTier && runtimeConfigModelValue(agent.runtimeConfig!) === target.model ? savedTier : undefined;
+  // Task #113: a Codex agent staying on Codex keeps how Codex runs for it.
+  const codexAccess = agent.runtime === "codex" && target.runtime === "codex"
+    ? runtimeConfigCodexAccess(agent.runtimeConfig)
+    : undefined;
   const runtimeConfig = buildRuntimeConfig({
     runtime: target.runtime,
     model: target.model,
     customModelMode: false,
     fastMode: keepFast,
+    ...(codexAccess ? { codexAccess } : {}),
+    ...(keepTier ? { serviceTier: keepTier } : {}),
     reasoningEffort: target.reasoningEffort,
     envVars,
   });
@@ -194,25 +214,54 @@ export function formatBulkModelLabel(runtime: string, model: string, withRuntime
 
 /**
  * One-line usage state for a runtime option in the bulk dialog (task #1292,
- * design #1285 step 3: "Max · 42% used" / "Plus · limit reached, resets …").
+ * design #1285 step 3: "Max · 42% used" / "Plus · Used up · back …";
+ * what is used of the tightest window: usage shows what is used, stdrc
+ * 2026-10-29).
  * Read-only decision support: it never changes what the flow applies.
  * Returns null when there is nothing trustworthy to say.
  */
 export type BulkRuntimeUsageSummary =
   | { kind: "limit"; plan: string | null; resetsAt: string | null }
+  /** A window used up, but the account keeps running on credits (Codex, `usageOnCredits`): not used up. */
+  | { kind: "credits"; plan: string | null; resetsAt: string | null }
   | { kind: "used"; plan: string | null; percent: number }
   | { kind: "attention"; plan: string | null };
 
 export function summarizeRuntimeUsage(snapshot: RuntimeAccountUsageSnapshot | null): BulkRuntimeUsageSummary | null {
-  const account = snapshot?.accounts[0];
-  if (!account) return null;
+  // The Computer's default account, never an agent's own folder's (`agentIds`).
+  const first = defaultRuntimeUsageAccount(snapshot);
+  if (!first) return null;
+  const { account } = allModelsUsageAccount(first);
   const plan = account.planLabel ?? null;
-  const limited = account.windows.find((window) => window.status === "limit_reached");
-  if (limited) return { kind: "limit", plan, resetsAt: limited.resetsAt ?? null };
+  const limited = account.windows.filter((window) => window.status === "limit_reached");
+  if (limited.length > 0) {
+    const resetsAt = usableAgainAt(limited.map((window) => window.resetsAt ?? null));
+    return { kind: usageOnCredits(account) ? "credits" : "limit", plan, resetsAt };
+  }
   if (account.health !== "ok") return { kind: "attention", plan };
   const ratios = account.windows
     .filter((window) => window.status === "ok" && typeof window.usedRatio === "number")
     .map((window) => window.usedRatio as number);
   if (ratios.length === 0) return null;
-  return { kind: "used", plan, percent: Math.round(Math.max(...ratios) * 100) };
+  return { kind: "used", plan, percent: runtimeUsagePercentUsed(Math.max(...ratios)) };
+}
+
+/**
+ * When an account whose windows are at their limit can be used again: the
+ * latest of their resets (with the weekly limit still reached, the 5-hour
+ * reset frees nothing). Null when any of them doesn't say when it resets.
+ */
+function usableAgainAt(resets: readonly (string | null)[]): string | null {
+  let latest: string | null = null;
+  for (const reset of resets) {
+    const ms = reset ? Date.parse(reset) : Number.NaN;
+    if (!reset || Number.isNaN(ms)) return null;
+    if (latest === null || ms > Date.parse(latest)) latest = reset;
+  }
+  return latest;
+}
+
+/** What is used of a window, in whole percent, from its used ratio (0–1). */
+export function runtimeUsagePercentUsed(usedRatio: number): number {
+  return Math.round(usedRatio * 100);
 }

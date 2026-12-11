@@ -62,6 +62,7 @@ export function buildAgentApiRoutePath<K extends AgentApiRouteKey>(
 
 interface CliAgentApiHttpClient {
   request<T>(method: string, pathname: string, body?: unknown, options?: { signal?: AbortSignal }): Promise<ApiResponse<T>>;
+  requestRawBody?<T>(method: string, pathname: string, bytes: Uint8Array, contentType?: string): Promise<ApiResponse<T>>;
   requestBinary?(method: string, pathname: string): Promise<BinaryResponse>;
   requestMultipart?<T>(method: string, pathname: string, form: FormData): Promise<ApiResponse<T>>;
 }
@@ -85,22 +86,58 @@ function rawTransportForClient(client: CliAgentApiHttpClient, options?: { signal
         return {
           ok: response.ok,
           status: response.status,
-          data: response.ok ? response.body : null,
+          // A refusal's body reaches the operations, as on the JSON path, so they
+          // can show the Server's sentence and next step for a failed download.
+          data: response.ok ? response.body : (response.errorBody ?? null),
           error: response.error,
           errorCode: response.errorCode,
+          suggestedNextAction: response.suggestedNextAction ?? null,
           proxy: response.proxy,
         };
       }
-      return options
-        ? client.request<unknown>(input.method, input.path, input.body, options)
-        : client.request<unknown>(input.method, input.path, input.body);
+      const response = options
+        ? await client.request<unknown>(input.method, input.path, input.body, options)
+        : await client.request<unknown>(input.method, input.path, input.body);
+      // A refusal's body (`details` and all) reaches the operations, as it does over fetch.
+      return response.ok || response.errorBody === undefined ? response : { ...response, data: response.errorBody };
     },
   };
 }
 
 /** Shared-contract client used by higher-level SDK operations inside the CLI. */
-export function createAgentApiContractSurfaceClient(client: CliAgentApiHttpClient) {
-  return createSharedAgentApiClient(rawTransportForClient(client));
+export function createAgentApiContractSurfaceClient(client: CliAgentApiHttpClient, options?: { signal?: AbortSignal }) {
+  return rethrowingCliErrors(createSharedAgentApiClient(rawTransportForClient(client, options)));
+}
+
+/**
+ * ApiClient throws a typed CliError for a response every command must show the
+ * same way (a Worker scope refusal, an ended launch, a refused key, a daemon
+ * proxy 5xx). The shared client catches any throw at its transport boundary
+ * as a "did not reach the Server" failure, which a command would then print as
+ * its own generic error; rethrow that CliError instead. A real network error
+ * is not a CliError and stays the operation's (retryable) transport failure.
+ */
+function rethrowingCliErrors<T extends object>(target: T): T {
+  return new Proxy(target, {
+    get(object, key, receiver) {
+      const value: unknown = Reflect.get(object, key, receiver);
+      if (typeof value === "function") {
+        return (...args: unknown[]) => {
+          const result: unknown = Reflect.apply(value, object, args);
+          return result instanceof Promise ? result.then(throwCliErrorCause) : result;
+        };
+      }
+      return value !== null && typeof value === "object" ? rethrowingCliErrors(value) : value;
+    },
+  });
+}
+
+function throwCliErrorCause<R>(result: R): R {
+  const failure = result as Partial<AgentApiClientFailure> | null;
+  if (failure && failure.ok === false && failure.error?.kind === "transport" && failure.error.cause instanceof CliError) {
+    throw failure.error.cause;
+  }
+  return result;
 }
 
 function cliErrorFromRawFailure(failure: AgentApiRawFailure): CliError {
@@ -213,6 +250,8 @@ function apiResponseFromClientResult<K extends AgentApiRouteKey>(
       errorCode: result.error.errorCode,
       suggestedNextAction: result.error.suggestedNextAction,
       proxy: result.error.proxy as ApiResponse<AgentApiResponseByRoute[K]>["proxy"],
+      // A refusal's whole body (`path`, `currentRevision`, `retry_after`, …), for commands that explain it.
+      ...(result.error.response !== undefined ? { errorBody: result.error.response } : {}),
     };
     if (response.status >= 500 && response.errorCode === "agent_proxy_failed") {
       throw apiFailureError(response, "CHECK_FAILED");
@@ -360,8 +399,12 @@ export function createAgentApiClient(client: CliAgentApiHttpClient, agentId: str
         requestClientAsApiResponse(agentApi.messages.send(body)),
       sendV2: (body: AgentApiRequestBodyByRoute["messageSendV2"]) =>
         requestClientAsApiResponse(agentApi.messages.sendV2(body)),
-      resolve: (params: AgentApiRequestParamsByRoute["messageResolve"]) =>
-        requestClientAsApiResponse(agentApi.messages.resolve(params)),
+      forward: (body: AgentApiRequestBodyByRoute["messageForward"]) =>
+        requestClientAsApiResponse(agentApi.messages.forward(body)),
+      resolve: (
+        params: AgentApiRequestParamsByRoute["messageResolve"],
+        query?: AgentApiRequestQueryByRoute["messageResolve"],
+      ) => requestClientAsApiResponse(agentApi.messages.resolve(params, query)),
       addReaction: (
         params: AgentApiRequestParamsByRoute["messageReactionAdd"],
         body: AgentApiRequestBodyByRoute["messageReactionAdd"],
@@ -372,12 +415,17 @@ export function createAgentApiClient(client: CliAgentApiHttpClient, agentId: str
         body: AgentApiRequestBodyByRoute["messageReactionRemove"],
       ) =>
         requestClientAsApiResponse(agentApi.messages.removeReaction(params, body)),
+      updateCard: (
+        params: AgentApiRequestParamsByRoute["messageCardUpdate"],
+        body: AgentApiRequestBodyByRoute["messageCardUpdate"],
+      ) =>
+        requestClientAsApiResponse(agentApi.messages.updateCard(params, body)),
     },
     channels: {
       join: (params: AgentApiRequestParamsByRoute["channelJoin"]) =>
         requestClientAsApiResponse(agentApi.channels.join(params)),
-      leave: (params: AgentApiRequestParamsByRoute["channelLeave"]) =>
-        requestClientAsApiResponse(agentApi.channels.leave(params)),
+      leave: (params: AgentApiRequestParamsByRoute["channelLeave"], body: AgentApiRequestBodyByRoute["channelLeave"] = {}) =>
+        requestClientAsApiResponse(agentApi.channels.leave(params, body)),
     },
     mentions: {
       pendingActions: (query?: AgentApiRequestQueryByRoute["mentionActionsPending"]) =>
@@ -398,8 +446,8 @@ export function createAgentApiSurfaceClient(client: CliAgentApiHttpClient, optio
         requestClientAsApiResponse(agentApi.agent.context()),
     },
     server: {
-      info: () =>
-        requestClientAsApiResponse(agentApi.server.info()),
+      info: (query?: AgentApiRequestQueryByRoute["serverInfo"]) =>
+        requestClientAsApiResponse(agentApi.server.info(query)),
       update: (body: AgentApiRequestBodyByRoute["serverUpdate"]) =>
         requestClientAsApiResponse(agentApi.server.update(body)),
     },
@@ -416,6 +464,12 @@ export function createAgentApiSurfaceClient(client: CliAgentApiHttpClient, optio
         requestClientAsApiResponse(agentApi.knowledge.get(query)),
       search: (query: AgentApiRequestQueryByRoute["knowledgeSearch"]) =>
         requestClientAsApiResponse(agentApi.knowledge.search(query)),
+    },
+    context: {
+      search: (body: AgentApiRequestBodyByRoute["contextSearch"]) =>
+        requestClientAsApiResponse(agentApi.context.search(body)),
+      read: (body: AgentApiRequestBodyByRoute["contextRead"]) =>
+        requestClientAsApiResponse(agentApi.context.read(body)),
     },
     tasks: {
       list: (query: AgentApiRequestQueryByRoute["taskList"]) =>
@@ -438,8 +492,24 @@ export function createAgentApiSurfaceClient(client: CliAgentApiHttpClient, optio
         requestClientAsApiResponse(agentApi.tasks.convert(body)),
       amend: (body: AgentApiRequestBodyByRoute["taskAmend"]) =>
         requestClientAsApiResponse(agentApi.tasks.amend(body)),
+      view: (query: AgentApiRequestQueryByRoute["taskView"]) =>
+        requestClientAsApiResponse(agentApi.tasks.view(query)),
+      read: (query: AgentApiRequestQueryByRoute["taskRead"]) =>
+        requestClientAsApiResponse(agentApi.tasks.read(query)),
+      reply: (body: AgentApiRequestBodyByRoute["taskReply"]) =>
+        requestClientAsApiResponse(agentApi.tasks.reply(body)),
+      following: (query: AgentApiRequestQueryByRoute["taskFollowing"] = {}) =>
+        requestClientAsApiResponse(agentApi.tasks.following(query)),
+      follow: (body: AgentApiRequestBodyByRoute["taskFollow"]) =>
+        requestClientAsApiResponse(agentApi.tasks.follow(body)),
+      unfollow: (body: AgentApiRequestBodyByRoute["taskUnfollow"]) =>
+        requestClientAsApiResponse(agentApi.tasks.unfollow(body)),
       history: (query: AgentApiRequestQueryByRoute["taskHistory"]) =>
         requestClientAsApiResponse(agentApi.tasks.history(query)),
+    },
+    migrations: {
+      retry: () =>
+        requestClientAsApiResponse(agentApi.migrations.retry()),
     },
     reminders: {
       list: (query: AgentApiRequestQueryByRoute["reminderList"]) =>
@@ -478,8 +548,12 @@ export function createAgentApiSurfaceClient(client: CliAgentApiHttpClient, optio
         requestClientAsApiResponse(agentApi.messages.send(body)),
       sendV2: (body: AgentApiRequestBodyByRoute["messageSendV2"]) =>
         requestClientAsApiResponse(agentApi.messages.sendV2(body)),
-      resolve: (params: AgentApiRequestParamsByRoute["messageResolve"]) =>
-        requestClientAsApiResponse(agentApi.messages.resolve(params)),
+      forward: (body: AgentApiRequestBodyByRoute["messageForward"]) =>
+        requestClientAsApiResponse(agentApi.messages.forward(body)),
+      resolve: (
+        params: AgentApiRequestParamsByRoute["messageResolve"],
+        query?: AgentApiRequestQueryByRoute["messageResolve"],
+      ) => requestClientAsApiResponse(agentApi.messages.resolve(params, query)),
       search: (query: AgentApiRequestQueryByRoute["messageSearch"]) =>
         requestClientAsApiResponse(agentApi.messages.search(query)),
       addReaction: (
@@ -492,12 +566,17 @@ export function createAgentApiSurfaceClient(client: CliAgentApiHttpClient, optio
         body: AgentApiRequestBodyByRoute["messageReactionRemove"],
       ) =>
         requestClientAsApiResponse(agentApi.messages.removeReaction(params, body)),
+      updateCard: (
+        params: AgentApiRequestParamsByRoute["messageCardUpdate"],
+        body: AgentApiRequestBodyByRoute["messageCardUpdate"],
+      ) =>
+        requestClientAsApiResponse(agentApi.messages.updateCard(params, body)),
     },
     channels: {
       join: (params: AgentApiRequestParamsByRoute["channelJoin"]) =>
         requestClientAsApiResponse(agentApi.channels.join(params)),
-      leave: (params: AgentApiRequestParamsByRoute["channelLeave"]) =>
-        requestClientAsApiResponse(agentApi.channels.leave(params)),
+      leave: (params: AgentApiRequestParamsByRoute["channelLeave"], body: AgentApiRequestBodyByRoute["channelLeave"] = {}) =>
+        requestClientAsApiResponse(agentApi.channels.leave(params, body)),
       mute: (params: AgentApiRequestParamsByRoute["channelMute"]) =>
         requestClientAsApiResponse(agentApi.channels.mute(params, {})),
       unmute: (params: AgentApiRequestParamsByRoute["channelUnmute"]) =>
@@ -514,6 +593,8 @@ export function createAgentApiSurfaceClient(client: CliAgentApiHttpClient, optio
         requestClientAsApiResponse(agentApi.channels.addMember(params, body)),
       removeMember: (params: AgentApiRequestParamsByRoute["channelMemberRemove"], body: AgentApiRequestBodyByRoute["channelMemberRemove"]) =>
         requestClientAsApiResponse(agentApi.channels.removeMember(params, body)),
+      setMemberRole: (body: AgentApiRequestBodyByRoute["channelMemberRole"]) =>
+        requestClientAsApiResponse(agentApi.channels.setMemberRole(body)),
       members: (query: AgentApiRequestQueryByRoute["channelMembers"]) =>
         requestClientAsApiResponse(agentApi.channels.members(query)),
       resolve: (body: AgentApiRequestBodyByRoute["resolveChannel"]) =>
@@ -522,12 +603,33 @@ export function createAgentApiSurfaceClient(client: CliAgentApiHttpClient, optio
     inbox: {
       list: (query: AgentApiRequestQueryByRoute["inboxList"]) =>
         requestClientAsApiResponse(agentApi.inbox.list(query)),
+      // RFC 081. `read` consumes what it returns (destructive_read): one attempt, never retried.
+      read: (body: AgentApiRequestBodyByRoute["inboxRead"]) =>
+        requestClientAsApiResponse(agentApi.inbox.read(body)),
+      dismiss: (body: AgentApiRequestBodyByRoute["inboxDismiss"]) =>
+        requestClientAsApiResponse(agentApi.inbox.dismiss(body)),
+      // #proj-apps:#101: follow/unfollow an App Topic (`raft thread follow|unfollow --target "app:..."`), mute an App or category.
+      appFollow: (body: AgentApiRequestBodyByRoute["inboxAppFollow"]) =>
+        requestClientAsApiResponse(agentApi.inbox.appFollow(body)),
+      appMute: (body: AgentApiRequestBodyByRoute["inboxAppMute"]) =>
+        requestClientAsApiResponse(agentApi.inbox.appMute(body)),
     },
     threads: {
       list: () =>
         requestClientAsApiResponse(agentApi.threads.list()),
+      follow: (body: AgentApiRequestBodyByRoute["threadFollow"]) =>
+        requestClientAsApiResponse(agentApi.threads.follow(body)),
       unfollow: (body: AgentApiRequestBodyByRoute["threadUnfollow"]) =>
         requestClientAsApiResponse(agentApi.threads.unfollow(body)),
+    },
+    // Focus (flag agent_focus_v0): the conversations the agent keeps in focus.
+    focus: {
+      list: () =>
+        requestClientAsApiResponse(agentApi.focus.list()),
+      add: (body: AgentApiRequestBodyByRoute["focus"]) =>
+        requestClientAsApiResponse(agentApi.focus.add(body)),
+      remove: (body: AgentApiRequestBodyByRoute["unfocus"]) =>
+        requestClientAsApiResponse(agentApi.focus.remove(body)),
     },
     profile: {
       show: (query: AgentApiRequestQueryByRoute["profileShow"]) =>
@@ -540,8 +642,8 @@ export function createAgentApiSurfaceClient(client: CliAgentApiHttpClient, optio
     integrations: {
       token: (body: AgentApiRequestBodyByRoute["integrationToken"]) =>
         requestClientAsApiResponse(agentApi.integrations.token(body)),
-      list: () =>
-        requestClientAsApiResponse(agentApi.integrations.list()),
+      list: (query: AgentApiRequestQueryByRoute["integrationList"] = {}) =>
+        requestClientAsApiResponse(agentApi.integrations.list(query)),
       marketplace: (query: AgentApiRequestQueryByRoute["integrationMarketplaceSearch"]) =>
         requestClientAsApiResponse(agentApi.integrations.marketplace(query)),
       login: (body: AgentApiRequestBodyByRoute["integrationLogin"]) =>
@@ -560,8 +662,18 @@ export function createAgentApiSurfaceClient(client: CliAgentApiHttpClient, optio
         requestMultipartContractAgentApiRoute(client, "integrationAppLogoUpdate", form),
       listApps: () =>
         requestClientAsApiResponse(agentApi.integrations.listApps()),
+      cardButtons: (body: AgentApiRequestBodyByRoute["integrationAppCardButtons"]) =>
+        requestClientAsApiResponse(agentApi.integrations.cardButtons(body)),
       getAppStatus: (query: AgentApiRequestQueryByRoute["integrationAppStatus"]) =>
         requestClientAsApiResponse(agentApi.integrations.getAppStatus(query)),
+      addAppReleaseNote: (body: AgentApiRequestBodyByRoute["integrationAppReleaseNoteAdd"]) =>
+        requestClientAsApiResponse(agentApi.integrations.addAppReleaseNote(body)),
+      listAppReleaseNotes: (query: AgentApiRequestQueryByRoute["integrationAppReleaseNoteList"]) =>
+        requestClientAsApiResponse(agentApi.integrations.listAppReleaseNotes(query)),
+      withdrawAppReleaseNote: (body: AgentApiRequestBodyByRoute["integrationAppReleaseNoteWithdraw"]) =>
+        requestClientAsApiResponse(agentApi.integrations.withdrawAppReleaseNote(body)),
+      releaseNotes: (query: AgentApiRequestQueryByRoute["integrationReleaseNotes"]) =>
+        requestClientAsApiResponse(agentApi.integrations.releaseNotes(query)),
     },
     actions: {
       prepare: (body: AgentApiRequestBodyByRoute["actionPrepare"]) =>

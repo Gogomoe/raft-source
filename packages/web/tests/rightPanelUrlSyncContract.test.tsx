@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import type { Message } from "../src/store/messageStore";
 
 const {
   beginRightPanelSearchTransition,
+  dropRetiredThreadFocusFromUrl,
   hasRightPanelThreadAnchorChanged,
   isCurrentRightPanelSearchSnapshot,
   openThreadParentMessageRoute,
   subscribeRightPanelThreadAnchor,
+  subscribeRightPanelThreadFocusRetired,
   syncRightPanelStoresFromSearch,
   syncRightPanelUrlFromStores,
   transitionThreadToParentMessage,
@@ -582,6 +585,139 @@ test("ordinary thread retarget keeps replace semantics", () => {
   });
 
   assert.equal(navigations[0]?.options.replace, true);
+});
+
+function syncedSearch(): string | null {
+  let written: string | null = null;
+  syncRightPanelUrlFromStores({
+    fallback: { pathname: "/s/acme/channel/stale", search: "" },
+    navigate: (to) => {
+      written = to.search;
+    },
+  });
+  return written;
+}
+
+/**
+ * Thread A open (focus `focus`, the channel's window `channelRows`) at
+ * `search`; `change` moves the store; returns the URL written through the
+ * anchor subscription, as MainLayout's sync runs it.
+ */
+function searchAfterThreadChange(
+  search: string,
+  change: () => void,
+  { focus = null, channelRows = [] }: { focus?: string | null; channelRows?: string[] } = {},
+): string | null {
+  installWindowLocation("/s/acme/channel/channel-1", search);
+  useThreadStore.setState({ openParentChannelId: "channel-1", openParentMessageId: "parent-a", openThreadChannelId: "thread-a", openIntent: "thread", focusedMessageId: focus });
+  useMessageStore.setState({ channelMessages: { "channel-1": channelRows.map((id) => ({ id, channelId: "channel-1" }) as Message) } });
+  let written: string | null = null;
+  const unsubscribe = subscribeRightPanelThreadAnchor(() => {
+    written = syncedSearch();
+  });
+  try {
+    change();
+  } finally {
+    unsubscribe();
+  }
+  return written;
+}
+
+const toThreadB = () => useThreadStore.setState({ openParentMessageId: "parent-b", openThreadChannelId: "thread-b", focusedMessageId: null });
+const closeA = () => useThreadStore.setState({ openParentChannelId: null, openParentMessageId: null, openThreadChannelId: null, focusedMessageId: null });
+
+test("a thread retarget keeps only the new thread's parent or focus as msg: a refresh would focus anything else in it (#triage:#555)", () => {
+  resetStores();
+  // The old thread's reply, its parent, and a channel message left beside it.
+  assert.equal(searchAfterThreadChange("?msg=reply-a&thread=channel-1:parent-a", toThreadB, { focus: "reply-a" }), "?thread=channel-1%3Aparent-b");
+  assert.equal(searchAfterThreadChange("?msg=parent-a&thread=channel-1:parent-a", toThreadB, { channelRows: ["parent-a"] }), "?thread=channel-1%3Aparent-b");
+  assert.equal(searchAfterThreadChange("?msg=m&thread=channel-1:parent-a", toThreadB, { channelRows: ["m"] }), "?thread=channel-1%3Aparent-b");
+
+  assert.equal(searchAfterThreadChange("?msg=parent-b&thread=channel-1:parent-a", toThreadB), "?msg=parent-b&thread=channel-1%3Aparent-b");
+  const toThreadBFocused = () => useThreadStore.setState({ openParentMessageId: "parent-b", openThreadChannelId: "thread-b", focusedMessageId: "reply-b" });
+  assert.equal(searchAfterThreadChange("?msg=reply-b&thread=channel-1:parent-a", toThreadBFocused), "?msg=reply-b&thread=channel-1%3Aparent-b");
+});
+
+test("closing a thread drops its reply msg, keeps a channel message: its parent, or one in the channel's window", () => {
+  resetStores();
+  // Closed before its focus retired: the reply is in no channel window.
+  assert.equal(searchAfterThreadChange("?msg=reply-a&thread=channel-1:parent-a", closeA, { focus: "reply-a" }), "");
+  assert.equal(searchAfterThreadChange("?msg=parent-a&thread=channel-1:parent-a", closeA), "?msg=parent-a");
+  // ?msg=M on the channel (or a slot's open=channel&msg=M), then an unrelated thread opened over it.
+  assert.equal(searchAfterThreadChange("?msg=m&thread=channel-1:parent-a", closeA, { channelRows: ["m"] }), "?msg=m");
+  assert.equal(searchAfterThreadChange("?open=channel:channel-1&msg=m&thread=channel-1:parent-a", closeA, { channelRows: ["m"] }), "?open=channel%3Achannel-1&msg=m");
+});
+
+/** Thread A open, focused on `focus`, at `search`; the focus retires as ThreadPanel's consumeFocusedMessage retires it. */
+function searchAfterFocusRetires(search: string, focus: string): string | null {
+  installWindowLocation("/s/acme/channel/channel-1", search);
+  useThreadStore.setState({ openParentChannelId: "channel-1", openParentMessageId: "parent-a", openThreadChannelId: "thread-a", openIntent: "thread", focusedMessageId: focus });
+  let written: string | null = null;
+  const unsubscribe = subscribeRightPanelThreadFocusRetired((messageId) => {
+    dropRetiredThreadFocusFromUrl({
+      messageId,
+      fallback: { pathname: "/s/acme/channel/stale", search: "" },
+      navigate: (to, options) => {
+        assert.equal(options.replace, true);
+        written = to.search;
+      },
+    });
+  });
+  try {
+    useThreadStore.getState().clearFocusedMessage();
+  } finally {
+    unsubscribe();
+  }
+  return written;
+}
+
+test("a thread reply's msg leaves the URL once its focus retires, so a later close, switch or refresh never asks for it elsewhere", () => {
+  resetStores();
+  assert.equal(searchAfterFocusRetires("?msg=reply-a&thread=channel-1:parent-a", "reply-a"), "?thread=channel-1%3Aparent-a");
+  // Not the parent's msg (a channel message), not another msg, not a Search/Activity slot's row.
+  assert.equal(searchAfterFocusRetires("?msg=parent-a&thread=channel-1:parent-a", "parent-a"), null);
+  assert.equal(searchAfterFocusRetires("?msg=m&thread=channel-1:parent-a", "reply-a"), null);
+  assert.equal(searchAfterFocusRetires("?open=thread:thread-a&msg=reply-a&thread=channel-1:parent-a", "reply-a"), null);
+  // A retarget's focus change is the anchor sync's, not a retire.
+  installWindowLocation("/s/acme/channel/channel-1", "?msg=reply-a&thread=channel-1:parent-a");
+  useThreadStore.setState({ openParentMessageId: "parent-a", focusedMessageId: "reply-a" });
+  const retired: string[] = [];
+  const unsubscribe = subscribeRightPanelThreadFocusRetired((id) => retired.push(id));
+  toThreadB();
+  unsubscribe();
+  assert.deepEqual(retired, []);
+});
+
+test("a permalink to a thread reply keeps its msg: the URL already names the thread the store opened", () => {
+  resetStores();
+  installWindowLocation("/s/acme/channel/channel-1", "?msg=reply-a&thread=channel-1:parent-a");
+  useThreadStore.setState({ openParentChannelId: "channel-1", openParentMessageId: "parent-a", openThreadChannelId: "thread-a", openIntent: "thread" });
+  // Only re-encoded (`:` as %3A), as every write does: the reply stays the thread's focus.
+  assert.equal(syncedSearch(), "?msg=reply-a&thread=channel-1%3Aparent-a");
+});
+
+test("following a reply permalink from another open thread keeps the reply's msg through the store's write-back", () => {
+  resetStores();
+  useThreadStore.setState({ openParentChannelId: "channel-1", openParentMessageId: "parent-other", openThreadChannelId: "thread-other", openIntent: "thread" });
+  installWindowLocation("/s/acme/channel/channel-1", "?msg=reply-a&thread=channel-1:parent-a");
+  const written: Array<string | null> = [];
+  useThreadStore.setState({
+    openThread: async (request) => {
+      useThreadStore.setState({ openParentChannelId: request.parentChannelId, openParentMessageId: request.parentMessageId, focusedMessageId: request.focusedMessageId ?? null });
+      written.push(syncedSearch());
+    },
+  });
+
+  syncRightPanelStoresFromSearch("?msg=reply-a&thread=channel-1:parent-a");
+
+  assert.deepEqual(written, ["?msg=reply-a&thread=channel-1%3Aparent-a"]);
+  assert.equal(useThreadStore.getState().focusedMessageId, "reply-a");
+});
+
+test("a channel msg with no thread involved is left alone", () => {
+  resetStores();
+  installWindowLocation("/s/acme/channel/channel-1", "?msg=channel-message");
+  assert.equal(syncedSearch(), null);
 });
 
 test("right-panel explicit same-agent reopen clears agentTab", () => {
@@ -1182,4 +1318,73 @@ test("external mention profile URL restores with parent channelId in a thread", 
 
   assert.equal(useProfileStore.getState().profileType, "external");
   assert.equal(useProfileStore.getState().externalProfileChannelId, "parent-channel-1");
+});
+
+// Hands 52c09462: View in channel to the message the URL already anchors
+// (`?msg=` unchanged: the thread was opened from a link to it, from Activity,
+// or after an earlier View in channel) doesn't reload the channel, so nothing
+// located the message again. The jump itself asks for the highlight.
+test("View in channel to the same ?msg= anchor locates the parent again", () => {
+  resetStores();
+  installWindowLocation("/s/acme/channel/channel-1", "?msg=parent-1&thread=channel-1%3Aparent-1");
+  useMessageStore.setState({ highlightedMessageId: null, channelMessages: { "channel-1": [{ id: "parent-1", channelId: "channel-1" } as never] } });
+  const nonceBefore = useMessageStore.getState().highlightNonce;
+  openThreadParentMessageRoute({
+    isDesktop: true,
+    parentRouteKind: "channel",
+    parentChannelId: "channel-1",
+    parentMessageId: "parent-1",
+    serverSlug: "acme",
+    // As BrowserRouter does: the URL changes at once, so the anchor must be read before navigating.
+    navigate: (to) => {
+      const [path, search] = to.split("?");
+      installWindowLocation(path, `?${search}`);
+    },
+    recordMobileBackNavigation: () => {},
+  });
+  assert.equal(useMessageStore.getState().highlightedMessageId, "parent-1");
+  assert.equal(useMessageStore.getState().highlightNonce, nonceBefore + 1, "a new jump, so it lights again");
+});
+
+test("View in channel to a new ?msg= anchor leaves the highlight to the channel's load", () => {
+  resetStores();
+  installWindowLocation("/s/acme/channel/channel-1", "?thread=channel-1%3Aparent-1");
+  useMessageStore.setState({ highlightedMessageId: null, channelMessages: { "channel-1": [{ id: "parent-1", channelId: "channel-1" } as never] } });
+  const nonceBefore = useMessageStore.getState().highlightNonce;
+  openThreadParentMessageRoute({
+    isDesktop: true,
+    parentRouteKind: "channel",
+    parentChannelId: "channel-1",
+    parentMessageId: "parent-1",
+    serverSlug: "acme",
+    navigate: (to) => {
+      const [path, search] = to.split("?");
+      installWindowLocation(path, `?${search}`);
+    },
+    recordMobileBackNavigation: () => {},
+  });
+  assert.equal(useMessageStore.getState().highlightedMessageId, null);
+  assert.equal(useMessageStore.getState().highlightNonce, nonceBefore);
+});
+
+test("View in channel to the same anchor, parent not loaded: loads its window instead of a highlight with nothing to show", () => {
+  resetStores();
+  installWindowLocation("/s/acme/channel/channel-1", "?msg=parent-1&thread=channel-1%3Aparent-1");
+  const loads: string[] = [];
+  useMessageStore.setState({
+    highlightedMessageId: null,
+    channelMessages: { "channel-1": [{ id: "other", channelId: "channel-1" } as never] },
+    loadMessageContext: async (channelId: string, messageId: string) => { loads.push(`${channelId}:${messageId}`); },
+  });
+  openThreadParentMessageRoute({
+    isDesktop: true,
+    parentRouteKind: "channel",
+    parentChannelId: "channel-1",
+    parentMessageId: "parent-1",
+    serverSlug: "acme",
+    navigate: () => {},
+    recordMobileBackNavigation: () => {},
+  });
+  assert.deepEqual(loads, ["channel-1:parent-1"]);
+  assert.equal(useMessageStore.getState().highlightedMessageId, null, "the context load highlights it once loaded");
 });

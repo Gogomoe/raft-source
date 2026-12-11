@@ -1,15 +1,14 @@
+import { isRuntimeRetired } from "@botiverse/raft-shared";
 import type { RuntimeDriver } from "./types";
 import { ClaudeDriver } from "./claude";
 import { CodexDriver } from "./codex";
 import { GrokDriver } from "./grok";
-import { AntigravityDriver } from "./antigravity.deprecated";
-import { CopilotDriver } from "./copilot";
+import { AntigravityDriver } from "./antigravity";
 import { CursorDriver } from "./cursor";
-import { GeminiDriver } from "./gemini";
-import { KimiDriver } from "./kimi";
 import { KimiSdkDriver } from "./kimi-sdk";
 import { OpenCodeDriver } from "./opencode";
-import { BuiltInDriver, PiDriver } from "./pi";
+import { BuiltInDriver, PiDriver, PiSdkDriver } from "./pi";
+import { OarOnlyDriver } from "./oarOnly";
 
 export type {
   RuntimeDriver,
@@ -21,15 +20,19 @@ export type {
   RuntimeExitInfo,
   RuntimeSendResult,
   RuntimeSessionDescriptor,
+  RuntimeSessionRotationHold,
+  RuntimeProviderCallSnapshot,
   RuntimeTurnAttribution,
+  RuntimeStopOptions,
 } from "./types";
-export { createChildProcessRuntimeSession, ChildProcessRuntimeSession } from "./runtimeSession";
+export { createChildProcessRuntimeSession, ChildProcessRuntimeSession, RUNTIME_OOM_SCORE_ADJ } from "./runtimeSession";
 export {
   allowedTranscriptRootsForRuntime,
   ensureRuntimeHomeDir,
   resolveRuntimeHomeDir,
   resolveRuntimeSessionRef,
   resolveRuntimeSessionRefDetailed,
+  runtimeTranscriptHomesForConfig,
   writeRuntimeLifecycleDiagnosticRecord,
   writeRuntimeTerminalCauseRecord,
   type RuntimeLifecycleDiagnosticEvent,
@@ -37,6 +40,7 @@ export {
   type RuntimeSessionRefResolution,
   type RuntimeSessionResolution,
   type RuntimeTerminalCausePhase,
+  type RuntimeTranscriptHomes,
 } from "./runtimeArtifacts";
 export {
   projectCompactionInterruptionTraceAttrs,
@@ -44,31 +48,67 @@ export {
   formatCompactionInterruption,
   projectStructuredRuntimeTerminalFailure,
 } from "../runtimeCompactionProjection";
-export { resolveClaudeCommand } from "./claude";
-export { buildCodexAppServerArgs, parseCodexJsonRpcLine, resolveCodexSpawn } from "./codex";
+export {
+  assertClaudeStartupPayloadWithinBudget,
+  CLAUDE_CODE_ENTRYPOINT,
+  CLAUDE_CUSTOM_PROVIDER_HOST_ENV_KEYS,
+  CLAUDE_DISALLOWED_TOOLS,
+  claudeSideQuestionProviderEnv,
+  isClaudeCustomProviderConfig,
+  LEGACY_CLAUDE_PROVIDER_CONFIG_DIR,
+  prepareClaudeCliTransport,
+  readClaudeInstallationAsync,
+  resolveClaudeCommand,
+  resolveClaudeLaunchCommandAsync,
+  shouldWarnLegacyClaudeProviderConfigDir,
+  startClaudeSideQuestion,
+} from "./claude";
+export { buildCodexAppServerArgs, buildCodexInstructionShapeAttrs, buildCodexInstructionShapeStaticAttrs, type CodexInstructionObservationPhase, type CodexThreadRequestMethod, codexBlankFinalAnswerDiagnostic, codexCandidateTraceAttrs, codexMcpToolName, codexNotificationDiagnostics, parseCodexTelemetryEvent, CODEX_MANAGED_MCP_TOKEN_ENV, CODEX_SHELL_ENV_POLICY_SET_KEYS, codexShellEnvPolicyLaunchArgs, codexThreadFields, parseCodexJsonRpcLine, prepareCodexLaunch, resolveCodexSpawn, type CodexLaunchPreparation, type CodexThreadFields } from "./codex";
+export { ANTIGRAVITY_ENV_OVERRIDES, excludeFromWorkspaceGit, prepareAntigravityEnvironment, resolveAntigravitySpawn } from "./antigravity";
+export {
+  isGrokNpmWindowsWrapper,
+  lookupGrokCommandOnPathAsync,
+  prepareGrokLaunch,
+  prepareGrokLaunchEnvironment,
+  readEnvCaseInsensitive,
+  resolveUnpackedGrokNpmExe,
+  resolveWindowsGrokHomeFromEnv,
+  type GrokLaunchEnvironment,
+  type GrokLaunchPlan,
+} from "./grok";
+export { buildPiSessionDir, buildPiSpawnEnv } from "./pi";
+export {
+  decideOpenCodeSessionResume,
+  ensureOpenCodeSessionRecordWritable,
+  openCodeMajor,
+  openCodeWorkspaceProcessEnv,
+  openCodeSessionRecordPath,
+  prepareOpenCodeOarEnvironment,
+  readOpenCodeInstallation,
+  readOpenCodeSessionRecord,
+  writeOpenCodeSessionRecord,
+  type OpenCodeSessionResumeDecision,
+} from "./opencode";
+export { isOarOnlyRuntimeId, OAR_ONLY_RUNTIMES, isOarInstallationSetupProblem, oarOnlyInstallation, prepareOarOnlyLaunchEnv, type OarOnlyRuntimeId } from "./oarOnly";
 
 const driverFactories: Record<string, () => RuntimeDriver> = {
   builtin: () => new BuiltInDriver(),
   claude: () => new ClaudeDriver(),
   codex: () => new CodexDriver(),
   grok: () => new GrokDriver(),
-  // Deprecated: retain for existing agents to run/resume. Shared availability
-  // and server admission prohibit creating agents or switching into this runtime.
   antigravity: () => new AntigravityDriver(),
-  // Deprecated: retain for existing agents to run/resume. Shared availability
-  // and server admission prohibit creating agents or switching into this runtime.
-  copilot: () => new CopilotDriver(),
   cursor: () => new CursorDriver(),
-  gemini: () => new GeminiDriver(),
-  // Two separate Kimi runtimes (per #proj-runtime:cc818e65 6/16 consensus):
-  //   - `kimi`     = legacy kimi-cli child-process driver. Backward-compat for
-  //                  existing `runtime=kimi` agents. Frontend marks deprecated.
-  //   - `kimi-sdk` = canonical in-process SDK driver. Frontend label "Kimi Code".
-  // No alias / no auto-migration; explicit pick at agent-create time.
-  kimi: () => new KimiDriver(),
+  // Kimi Code (`kimi-sdk`) is the supported Kimi runtime. Legacy `kimi`,
+  // `gemini`, and `copilot` drivers are retired and refused by the server (#16830).
   "kimi-sdk": () => new KimiSdkDriver(),
   opencode: () => new OpenCodeDriver(),
   pi: () => new PiDriver(),
+  // #proj-runtime:#124: deprecated in-process Pi SDK fallback for migrated legacy `pi` agents.
+  "pi-sdk": () => new PiSdkDriver(),
+  // Run only on the OAR host (drivers/oarOnly.ts): no legacy driver exists.
+  qwen: () => new OarOnlyDriver("qwen"),
+  qoder: () => new OarOnlyDriver("qoder"),
+  dsh: () => new OarOnlyDriver("dsh"),
 };
 
 /** Every runtime id `getDriver` accepts. */
@@ -76,15 +116,30 @@ export function registeredRuntimeIds(): string[] {
   return Object.keys(driverFactories);
 }
 
-/** Get the driver for a runtime ID. Throws if unknown. */
-export function getDriver(runtimeId: string): RuntimeDriver {
+/** The runtimes that are part of the Computer itself (`RuntimeDriver.shipsWithComputer`). */
+export function runtimeIdsShippedWithComputer(): Set<string> {
+  return new Set(registeredRuntimeIds().filter((id) => getDriver(id).shipsWithComputer === true));
+}
+
+/** Get the driver for a runtime ID, or null if unknown or retired. */
+export function tryGetDriver(runtimeId: string): RuntimeDriver | null {
   const createDriver = driverFactories[runtimeId];
-  const driver = createDriver?.();
+  return createDriver ? createDriver() : null;
+}
+
+/** Get the driver for a runtime ID. Throws if unknown or retired. */
+export function getDriver(runtimeId: string): RuntimeDriver {
+  const driver = tryGetDriver(runtimeId);
   if (!driver) {
+    if (isRuntimeRetired(runtimeId)) {
+      throw new Error(`Runtime "${runtimeId}" is no longer supported. Switch this agent to a supported runtime in its settings.`);
+    }
     throw new Error(`Unknown runtime: ${runtimeId}. Available: ${Object.keys(driverFactories).join(", ")}`);
   }
   return driver;
 }
 
 // The release smoke loads the kimi SDK the way a launch does (computer native build).
-export { verifyBundledKimiSdk } from "./kimi-sdk";
+export { loadKimiSdk, verifyBundledKimiSdk } from "./kimi-sdk";
+// The web sign-in and OAR launch for Kimi Code share the same SDK home, identity, and CLI transport env.
+export { kimiCodeHostIdentity, prepareKimiCliTransport, resolveKimiHome } from "./kimi-sdk";

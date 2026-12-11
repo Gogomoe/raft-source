@@ -1,5 +1,5 @@
-import { validateAnnouncementPresentation, validateAnnouncementAudience, type AnnouncementAudience } from "@botiverse/raft-shared";
-import { and, asc, desc, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { validateAnnouncementPresentation, validateAnnouncementAudience, matchesAnnouncementRules, matchesAnnouncementDevices, announcementRuleFlagKeys, announcementRulesNeedComputers, ANNOUNCEMENT_COMPUTER_ACTIVE_DAYS, type AnnouncementAudience, type AnnouncementClient, type AnnouncementRuleContext, type AnnouncementRulePlatform } from "@botiverse/raft-shared";
+import { and, asc, desc, eq, gt, isNull, lt, lte, or, sql, type SQL } from "drizzle-orm";
 import {
   currentDate,
   DISPLAY_LOCALES,
@@ -11,7 +11,17 @@ import {
   type DisplayLocale,
   type ServerId,
 } from "@botiverse/raft-shared";
+import {
+  announcementSeriesKey,
+  effectiveAnnouncementStatus as computeEffectiveAnnouncementStatus,
+  findAnnouncementReplacement,
+  groupAnnouncementsBySeries,
+  type AnnouncementEffectiveStatus as SharedAnnouncementEffectiveStatus,
+  type AnnouncementLifecycleStatus,
+  type AnnouncementReplacement,
+} from "@botiverse/raft-shared/announcement-version-rules";
 import { getDb } from "../db/index";
+import { evaluateFeatureFlags } from "./featureFlagService";
 import {
   announcementAuditEvents,
   announcements,
@@ -19,6 +29,7 @@ import {
   users,
   servers,
   serverMembers,
+  machines,
 } from "../db/schema";
 
 export type {
@@ -29,17 +40,20 @@ export type {
   DisplayLocale,
 };
 
-export type AnnouncementStatus = "draft" | "published" | "expired";
-export type AnnouncementEffectiveStatus = AnnouncementStatus | "scheduled";
+export type AnnouncementStatus = AnnouncementLifecycleStatus;
+export type AnnouncementEffectiveStatus = SharedAnnouncementEffectiveStatus;
 export type AnnouncementAuditAction =
+  | "deleted"
   | "created"
   | "updated"
+  | "priority_updated"
   | "published"
   | "scheduled"
   | "schedule_updated"
   | "schedule_cancelled"
   | "activated"
-  | "expired";
+  | "expired"
+  | "version_created";
 
 export interface AnnouncementDraftInput {
   defaultLocale: DisplayLocale;
@@ -111,7 +125,7 @@ export function validateLocalizedContent(
   rawContent: AnnouncementContentByLocale,
 ): AnnouncementContentByLocale {
   if (!DISPLAY_LOCALES.includes(defaultLocale)) {
-    throw new Error("defaultLocale must be en or zh-cn");
+    throw new Error(`defaultLocale must be one of ${DISPLAY_LOCALES.join(", ")}`);
   }
   if (!rawContent || typeof rawContent !== "object" || Array.isArray(rawContent)) {
     throw new Error("content must be an object keyed by locale");
@@ -135,6 +149,9 @@ export function validateLocalizedContent(
   const pageCount = fallback.pages.length;
   for (const locale of DISPLAY_LOCALES) {
     const entry = content[locale];
+    if (entry && (entry.displayMode ?? "modal") !== (fallback.displayMode ?? "modal")) {
+      throw new Error("all localized content must use the same display mode");
+    }
     if (entry && entry.pages.length !== pageCount) {
       throw new Error("all localized content must use the same page count and order");
     }
@@ -200,20 +217,22 @@ function toAnnouncement(row: AnnouncementRow, preferredLocale?: string | null, s
 export function effectiveAnnouncementStatus(
   row: Pick<AnnouncementRow, "status" | "startsAt" | "endsAt">,
   now = currentDate(),
+  replacedBy: AnnouncementReplacement | null = null,
 ): AnnouncementEffectiveStatus {
-  if (row.status !== "published") return row.status;
-  if (row.startsAt && row.startsAt.getTime() > now.getTime()) return "scheduled";
-  if (row.endsAt && row.endsAt.getTime() <= now.getTime()) return "expired";
-  return "published";
+  return computeEffectiveAnnouncementStatus(row, now, replacedBy);
 }
 
-function toAdminAnnouncement(row: AnnouncementRow, now = currentDate()): AdminAnnouncement {
+function toAdminAnnouncement(
+  row: AnnouncementRow,
+  now = currentDate(),
+  replacedBy: AnnouncementReplacement | null = null,
+): AdminAnnouncement {
   return {
     id: row.id,
     defaultLocale: row.defaultLocale,
     content: storedContent(row),
     status: row.status,
-    effectiveStatus: effectiveAnnouncementStatus(row, now),
+    effectiveStatus: effectiveAnnouncementStatus(row, now, replacedBy),
     audience: row.audience,
     deliveryVersion: row.deliveryVersion,
     startsAt: row.startsAt?.toISOString() ?? null,
@@ -257,6 +276,7 @@ async function recordActivationIfNeeded(
       .where(and(
         eq(announcements.id, announcementId),
         eq(announcements.status, "published"),
+        isNull(announcements.deletedAt),
         lte(announcements.startsAt, now),
         isNull(announcements.activatedAt),
       ))
@@ -317,14 +337,129 @@ async function recordActivationIfNeeded(
  * @cindyz decided on 2026-08-07 that a user should instead work through every
  * live announcement they have not read, oldest first, so an older unread row now
  * DOES surface after a newer one. That is the intended product behaviour, not a
- * regression. (A `priority` column may later join the ordering; not implemented.)
+ * regression. Admin-managed priority now sorts first, descending; equal priorities
+ * retain this oldest-first order. Existing rows default to priority 0.
  *
  * Dismissal participates in SELECTION rather than being checked afterwards: a
  * post-check would make "the oldest row is already read" collapse to "no
  * announcement", which is the old defect facing the other way.
  */
+/**
+ * `audience.clients` narrows any audience to native App builds named by the
+ * request's User-Agent (parseRaftAppClient). It is part of selection for the
+ * same reason as membership: a client-filtered older row must not hide a newer
+ * row this client may see. A constraint the request does not state (no build
+ * number, no build type, no App at all) excludes it.
+ */
+function clientEligibility(client: AnnouncementClient | null | undefined) {
+  if (!client) return sql`not (${announcements.audience} ? 'clients')`;
+  return sql`(not (${announcements.audience} ? 'clients') or exists (
+    select 1 from jsonb_array_elements(case when jsonb_typeof(${announcements.audience}->'clients') = 'array' then ${announcements.audience}->'clients' else '[]'::jsonb end) c
+    where c->>'platform' = ${client.platform}
+      and (not (c ? 'buildTypes') or (${client.buildType ?? null}::text is not null and c->'buildTypes' @> to_jsonb(${client.buildType ?? null}::text)))
+      and (not (c ? 'minBuild') or (${client.buildNumber ?? null}::bigint is not null and (c->>'minBuild')::bigint <= ${client.buildNumber ?? null}::bigint))
+      and (not (c ? 'maxBuild') or (${client.buildNumber ?? null}::bigint is not null and (c->>'maxBuild')::bigint >= ${client.buildNumber ?? null}::bigint))
+  ))`;
+}
+
+/**
+ * `audience.appMinBuilds` (#raft-operations:#17): a request from a named App
+ * must state a build at or above that platform's floor; every other request
+ * (web, desktop, unrecognised client, an App not named) passes. Mirrors
+ * matchesAnnouncementAppMinBuilds.
+ */
+function appMinBuildEligibility(client: AnnouncementClient | null | undefined) {
+  if (!client) return sql`true`;
+  return sql`(not coalesce(${announcements.audience}->'appMinBuilds' ? ${client.platform}, false)
+    or (${client.buildNumber ?? null}::bigint is not null and (${announcements.audience}->'appMinBuilds'->>${client.platform})::bigint <= ${client.buildNumber ?? null}::bigint))`;
+}
+
+/**
+ * Versions (task #38, #14892). A row is replaced once a later published or
+ * expired, undeleted version of its series has started; the replacement takes
+ * over in the same request, so there is never a gap or two versions at once.
+ * Expiring the later version does not bring an earlier one back.
+ *
+ * Mirrors `@botiverse/raft-shared/announcement-version-rules` (`findAnnouncementReplacement`
+ * / `isAnnouncementVersionActive`); pinned against the shared TypeScript predicates
+ * in `announcementVersions.test.ts`.
+ */
+function notReplaced(now: Date) {
+  return sql`not exists (
+    select 1 from announcements later
+    where coalesce(later.series_id, later.id) = coalesce(${announcements.seriesId}, ${announcements.id})
+      and later.version > ${announcements.version}
+      and later.status in ('published', 'expired')
+      and later.deleted_at is null
+      and later.starts_at <= ${now.toISOString()}::timestamptz
+  )`;
+}
+
+/**
+ * SQL predicate for whether an `announcements` row is the currently active/displayed
+ * version of its series at `now`. Shared by `listUndismissedForUser`
+ * and the SQL-vs-shared-TS equivalence test in `announcementVersions.test.ts`.
+ */
+export function announcementActiveVersionSql(now: Date): SQL {
+  return and(
+    eq(announcements.status, "published"),
+    isNull(announcements.deletedAt),
+    lte(announcements.startsAt, now),
+    or(isNull(announcements.endsAt), gt(announcements.endsAt, now)),
+    notReplaced(now),
+  )!;
+}
+
+/**
+ * SQL predicate for whether an `announcements` row can be dismissed at `now`:
+ * the active-version window without `notReplaced`. A client that loaded a
+ * version before a later one replaced it still shows the old one until it
+ * refetches; dismissing it there must be recorded so the series'
+ * `dismissal_floor_version` rule can carry it to the replacing version.
+ */
+function announcementDismissibleSql(now: Date): SQL {
+  return and(
+    eq(announcements.status, "published"),
+    isNull(announcements.deletedAt),
+    lte(announcements.startsAt, now),
+    or(isNull(announcements.endsAt), gt(announcements.endsAt, now)),
+  )!;
+}
+
+/**
+ * A dismissal of an earlier version counts for this one from its
+ * `dismissal_floor_version` on: a version published "show again" has its own
+ * number as the floor, otherwise it inherits the previous version's floor.
+ *
+ * Mirrors `isAnnouncementDismissedBySeries` in
+ * `@botiverse/raft-shared/announcement-version-rules`; pinned in
+ * `announcementVersions.test.ts`.
+ */
+function notDismissedEarlierVersion(userId: string) {
+  return sql`(${announcements.dismissalFloorVersion} >= ${announcements.version} or not exists (
+    select 1 from ${userAnnouncementDismissals} d
+    join announcements earlier on earlier.id = d.announcement_id
+    where d.user_id = ${userId}
+      and coalesce(earlier.series_id, earlier.id) = coalesce(${announcements.seriesId}, ${announcements.id})
+      and earlier.version >= ${announcements.dismissalFloorVersion}
+      and earlier.version < ${announcements.version}
+  ))`;
+}
+
+/**
+ * SQL predicate for whether `userId` has NOT dismissed `announcements` either
+ * directly (via the `user_announcement_dismissals` left join on `(announcement_id, user_id)`)
+ * or via an earlier version at or above `dismissal_floor_version`.
+ */
+export function announcementUndismissedBySeriesSql(userId: string): SQL {
+  return and(
+    isNull(userAnnouncementDismissals.userId),
+    notDismissedEarlierVersion(userId),
+  )!;
+}
+
 /** Apply targeting before oldest-first selection; context alone never grants membership. */
-function audienceEligibility(userId: string, serverId?: ServerId) {
+function audienceEligibility(userId: string, serverId?: ServerId, client?: AnnouncementClient | null) {
   const currentMember = serverId ? sql`exists (
     select 1 from ${serverMembers} join ${servers} on ${servers.id} = ${serverMembers.serverId}
     where ${serverMembers.userId} = ${userId} and ${serverMembers.serverId} = ${serverId}
@@ -349,7 +484,7 @@ function audienceEligibility(userId: string, serverId?: ServerId) {
     where ${serverMembers.userId} = ${userId} and ${serverMembers.role} <> 'guest'
       and ${servers.deletedAt} is null and ${servers.kind} <> 'joint_storage'
   ))`;
-  return sql`(not ${guestInServer} and not ${guestOnly}) and (
+  return sql`(not ${guestInServer} and not ${guestOnly}) and ${clientEligibility(client)} and ${appMinBuildEligibility(client)} and (
     ${announcements.audience}->>'type' = 'all'
     or (${announcements.audience}->>'type' = 'users' and ${announcements.audience}->'userIds' @> ${JSON.stringify([userId])}::jsonb)
     or (${currentMember} and (
@@ -362,12 +497,129 @@ function audienceEligibility(userId: string, serverId?: ServerId) {
   )`;
 }
 
+/** The client platform as audience rules name it; `unknown` (older clients, no header) is null. */
+export function announcementRulePlatform(platform: string | null | undefined): AnnouncementRulePlatform | null {
+  switch (platform) {
+    case "web": case "pwa": return "web";
+    case "mobile_web": return "mobile_web";
+    case "desktop_app": return "desktop";
+    case "ios": case "android": case "harmonyos": return platform;
+    default: return null;
+  }
+}
+
+/**
+ * `audience.rules` (task #31) need facts SQL alone cannot cheaply give (feature
+ * flags, the request's platform), so they are checked here, after the SQL
+ * eligibility above and in the same priority/oldest-first order. The facts are
+ * read once per request, and only when a candidate row carries rules.
+ */
+/**
+ * A Server's in-use Computer versions, for the computer_version condition. Every
+ * user of a Server asks on every load, so the answer is kept per Server for a
+ * few minutes (Tenny, #raft-operations:431aa0ae); an upgrade shows up within that.
+ */
+const COMPUTER_VERSIONS_TTL_MS = 5 * 60_000;
+const COMPUTER_VERSIONS_MAX_SERVERS = 10_000;
+const computerVersionsCache = new Map<string, { at: number; versions: Array<string | null> }>();
+
+export function resetAnnouncementComputerVersionsCacheForTest(): void {
+  computerVersionsCache.clear();
+}
+
+async function serverComputerVersions(serverId: ServerId, now: Date): Promise<Array<string | null>> {
+  const cached = computerVersionsCache.get(serverId);
+  if (cached && now.getTime() - cached.at < COMPUTER_VERSIONS_TTL_MS && now.getTime() >= cached.at) return cached.versions;
+  const since = new Date(now.getTime() - ANNOUNCEMENT_COMPUTER_ACTIVE_DAYS * 24 * 60 * 60_000);
+  // A Computer that never connected has no last_heartbeat and is not "in use";
+  // a deleted Computer has no row.
+  const rows = await getDb()
+    .select({ version: machines.computerVersion })
+    .from(machines)
+    .where(and(eq(machines.serverId, serverId), sql`${machines.lastHeartbeat} >= ${since}`));
+  const versions = rows.map((row) => row.version);
+  if (computerVersionsCache.size >= COMPUTER_VERSIONS_MAX_SERVERS) computerVersionsCache.clear();
+  computerVersionsCache.set(serverId, { at: now.getTime(), versions });
+  return versions;
+}
+
+async function loadRuleContext(
+  userId: string,
+  serverId: ServerId | undefined,
+  platform: AnnouncementRulePlatform | null,
+  now: Date,
+  flagKeys: string[],
+  needComputers = false,
+): Promise<AnnouncementRuleContext | null> {
+  const db = getDb();
+  const [user] = await db
+    .select({ createdAt: users.createdAt, displayLanguage: users.displayLanguage })
+    .from(users)
+    .where(eq(users.id, userId))
+    .limit(1);
+  if (!user) return null;
+  const [server] = serverId
+    ? await db
+        .select({ createdAt: servers.createdAt, plan: servers.plan, role: serverMembers.role })
+        .from(serverMembers)
+        .innerJoin(servers, eq(servers.id, serverMembers.serverId))
+        .where(and(
+          eq(serverMembers.userId, userId),
+          eq(serverMembers.serverId, serverId),
+          isNull(servers.deletedAt),
+          sql`${serverMembers.role} <> 'guest'`,
+        ))
+        .limit(1)
+    : [];
+  const evaluations = flagKeys.length === 0
+    ? []
+    : await evaluateFeatureFlags(flagKeys.map((key) => ({ key, userId, serverId: serverId ?? null })));
+  const locale = DISPLAY_LOCALES.includes(user.displayLanguage as DisplayLocale) ? user.displayLanguage as DisplayLocale : null;
+  return {
+    now,
+    accountCreatedAt: user.createdAt,
+    locale,
+    platform,
+    server: server
+      ? {
+          createdAt: server.createdAt,
+          plan: server.plan,
+          role: server.role,
+          ...(needComputers && serverId ? { computerVersions: await serverComputerVersions(serverId, now) } : {}),
+        }
+      : null,
+    flags: new Map(evaluations.map((evaluation) => [evaluation.key, evaluation.enabled])),
+  };
+}
+
+/** How many SQL-eligible rows one request inspects for rules. Live announcements are few. */
+const RULE_SCAN_LIMIT = 100;
+
+async function filterByRules<T extends { audience: AnnouncementAudience }>(
+  rows: T[],
+  userId: string,
+  serverId: ServerId | undefined,
+  platform: AnnouncementRulePlatform | null,
+  now: Date,
+): Promise<T[]> {
+  const onDevice = rows.filter((row) => matchesAnnouncementDevices(row.audience.devices, platform));
+  if (!onDevice.some((row) => row.audience.rules)) return onDevice;
+  const flagKeys = [...new Set(onDevice.flatMap((row) => announcementRuleFlagKeys(row.audience.rules)))];
+  const needComputers = onDevice.some((row) => announcementRulesNeedComputers(row.audience.rules));
+  const ctx = await loadRuleContext(userId, serverId, platform, now, flagKeys, needComputers);
+  if (!ctx) return [];
+  return onDevice.filter((row) => matchesAnnouncementRules(row.audience.rules, ctx));
+}
+
 export async function listUndismissedForUser(
   userId: string,
   sessionFamilyId?: string,
   now = currentDate(),
   afterAnnouncementId?: string,
   serverId?: ServerId,
+  client?: AnnouncementClient | null,
+  sidebarLimit = 1,
+  platform: AnnouncementRulePlatform | null = null,
 ): Promise<Announcement[]> {
   const db = getDb();
   const [user] = await db
@@ -387,12 +639,13 @@ export async function listUndismissedForUser(
     ? await db
         .select({
           id: announcements.id,
+          priority: announcements.priority,
           startsAt: announcements.startsAt,
           publishedAt: announcements.publishedAt,
           createdAt: announcements.createdAt,
         })
         .from(announcements)
-        .where(eq(announcements.id, afterAnnouncementId))
+        .where(and(eq(announcements.id, afterAnnouncementId), isNull(announcements.deletedAt)))
         .limit(1)
     : [];
   if (afterAnnouncementId && (!afterRow || !afterRow.startsAt)) return [];
@@ -400,7 +653,7 @@ export async function listUndismissedForUser(
     ? afterRow.publishedAt ?? afterRow.startsAt ?? afterRow.createdAt
     : undefined;
   const publishedOrder = sql<Date>`coalesce(${announcements.publishedAt}, ${announcements.startsAt}, ${announcements.createdAt})`;
-  const afterCondition = afterRow && afterPublishedAt
+  const afterTimeCondition = afterRow && afterPublishedAt
     ? or(
         gt(announcements.startsAt, afterRow.startsAt!),
         and(
@@ -421,7 +674,22 @@ export async function listUndismissedForUser(
       )
     : undefined;
 
-  const [oldestUnread] = await db
+  const afterCondition = afterRow
+    ? or(lt(announcements.priority, afterRow.priority), and(eq(announcements.priority, afterRow.priority), afterTimeCondition))
+    : undefined;
+
+  // Sidebar cards and the dialog are exclusive per entry (@cindyz, 2026-10-29,
+  // task #26). The head of the queue decides: a dialog head is returned alone,
+  // exactly as before; a sidebar head brings up to `sidebarLimit` sidebar rows
+  // that follow it in the same order, skipping dialog rows. The client shows
+  // them one at a time and records each as read only when the reader moves on.
+  const eligible = and(
+    announcementActiveVersionSql(now),
+    announcementUndismissedBySeriesSql(userId),
+    audienceEligibility(userId, serverId, client),
+    afterCondition,
+  );
+  const selectUnread = (where: SQL | undefined, limit: number) => db
     .select({ announcement: announcements })
     .from(announcements)
     // The user-id predicate belongs in the JOIN condition, never in WHERE: in
@@ -434,26 +702,44 @@ export async function listUndismissedForUser(
         eq(userAnnouncementDismissals.userId, userId),
       ),
     )
-    .where(and(
-      eq(announcements.status, "published"),
-      lte(announcements.startsAt, now),
-      or(isNull(announcements.endsAt), gt(announcements.endsAt, now)),
-      isNull(userAnnouncementDismissals.userId),
-      audienceEligibility(userId, serverId),
-      afterCondition,
-    ))
+    .where(where)
     .orderBy(
+      desc(announcements.priority),
       asc(announcements.startsAt),
       asc(publishedOrder),
       asc(announcements.createdAt),
       asc(announcements.id),
     )
-    .limit(1);
+    .limit(limit);
 
-  const row = oldestUnread?.announcement;
+  // Rows carrying audience rules or devices are judged after SQL, so the scan reads a
+  // bounded run of eligible rows and the first rule-matching one is the head.
+  // The common case reads one row: a head without rules that is a dialog (or
+  // asked alone) needs nothing more.
+  const [first] = (await selectUnread(eligible, 1)).map((item) => item.announcement);
+  if (!first) return [];
+  const firstIsAlone = !first.audience.rules && matchesAnnouncementDevices(first.audience.devices, platform) && (sidebarLimit <= 1 || toAnnouncement(first, user.displayLanguage, serverId).displayMode !== "sidebar");
+  const candidates = firstIsAlone ? [first] : await filterByRules(
+    (await selectUnread(eligible, RULE_SCAN_LIMIT)).map((item) => item.announcement),
+    userId,
+    serverId,
+    platform,
+    now,
+  );
+  const row = candidates[0];
   if (!row) return [];
-  await recordActivationIfNeeded(row.id, now);
-  return [toAnnouncement(row, user.displayLanguage, serverId)];
+  const head = toAnnouncement(row, user.displayLanguage, serverId);
+  if (sidebarLimit <= 1 || head.displayMode !== "sidebar") {
+    await recordActivationIfNeeded(row.id, now);
+    return [head];
+  }
+  // A sidebar head brings the sidebar rows that follow it in the same order,
+  // skipping dialog rows. displayMode is the same in every locale
+  // (validateLocalizedContent), so the default locale's value decides.
+  const isSidebar = (item: typeof row) => (item.localizedContent as Record<string, { displayMode?: string } | undefined> | null)?.[item.defaultLocale]?.displayMode === "sidebar";
+  const stack = [row, ...candidates.slice(1).filter(isSidebar)].slice(0, sidebarLimit);
+  for (const item of stack) await recordActivationIfNeeded(item.id, now);
+  return stack.map((item) => item.id === row.id ? head : toAnnouncement(item, user.displayLanguage, serverId));
 }
 
 export async function dismiss(
@@ -461,19 +747,20 @@ export async function dismiss(
   announcementId: string,
   now = currentDate(),
   serverId?: ServerId,
+  client?: AnnouncementClient | null,
+  platform: AnnouncementRulePlatform | null = null,
 ): Promise<boolean> {
   const db = getDb();
-  const [exists] = await db
-    .select({ id: announcements.id })
+  const [found] = await db
+    .select({ id: announcements.id, audience: announcements.audience })
     .from(announcements)
     .where(and(
       eq(announcements.id, announcementId),
-      audienceEligibility(userId, serverId),
-      eq(announcements.status, "published"),
-      lte(announcements.startsAt, now),
-      or(isNull(announcements.endsAt), gt(announcements.endsAt, now)),
+      audienceEligibility(userId, serverId, client),
+      announcementDismissibleSql(now),
     ))
     .limit(1);
+  const [exists] = found ? await filterByRules([found], userId, serverId, platform, now) : [];
   if (!exists) return false;
   await db
     .insert(userAnnouncementDismissals)
@@ -554,7 +841,7 @@ export async function updateDraft(
     const [existing] = await tx
       .select()
       .from(announcements)
-      .where(eq(announcements.id, announcementId))
+      .where(and(eq(announcements.id, announcementId), isNull(announcements.deletedAt)))
       .limit(1);
     if (!existing) return null;
 
@@ -577,6 +864,7 @@ export async function updateDraft(
         .where(and(
           eq(announcements.id, announcementId),
           eq(announcements.status, "published"),
+          isNull(announcements.deletedAt),
         ))
         .returning();
       if (!row) return null;
@@ -597,7 +885,7 @@ export async function updateDraft(
         updatedByUserId: actorUserId,
         updatedAt: now,
       })
-      .where(and(eq(announcements.id, announcementId), eq(announcements.status, "draft")))
+      .where(and(eq(announcements.id, announcementId), isNull(announcements.deletedAt), eq(announcements.status, "draft")))
       .returning();
     if (!row) return null;
     await tx.insert(announcementAuditEvents).values({
@@ -619,7 +907,7 @@ export async function publishDraft(
     const [draft] = await tx
       .select()
       .from(announcements)
-      .where(and(eq(announcements.id, announcementId), eq(announcements.status, "draft")))
+      .where(and(eq(announcements.id, announcementId), isNull(announcements.deletedAt), eq(announcements.status, "draft")))
       .limit(1);
     if (!draft) return null;
 
@@ -640,7 +928,7 @@ export async function publishDraft(
         updatedByUserId: actorUserId,
         updatedAt: now,
       })
-      .where(and(eq(announcements.id, announcementId), eq(announcements.status, "draft")))
+      .where(and(eq(announcements.id, announcementId), isNull(announcements.deletedAt), eq(announcements.status, "draft")))
       .returning();
     if (!row) return null;
     if (startsAt.getTime() > now.getTime()) {
@@ -677,6 +965,7 @@ export async function cancelScheduledAnnouncement(
       .where(and(
         eq(announcements.id, announcementId),
         eq(announcements.status, "published"),
+        isNull(announcements.deletedAt),
       ))
       .limit(1);
     if (!existing?.startsAt || existing.startsAt.getTime() <= now.getTime()) return null;
@@ -694,6 +983,7 @@ export async function cancelScheduledAnnouncement(
       .where(and(
         eq(announcements.id, announcementId),
         eq(announcements.status, "published"),
+        isNull(announcements.deletedAt),
       ))
       .returning();
     if (!row) return null;
@@ -724,6 +1014,7 @@ export async function expireAnnouncement(
       .where(and(
         eq(announcements.id, announcementId),
         eq(announcements.status, "published"),
+        isNull(announcements.deletedAt),
         lte(announcements.startsAt, now),
       ))
       .returning();
@@ -744,6 +1035,7 @@ export async function listAdminAnnouncements(now = currentDate()): Promise<Admin
     .from(announcements)
     .where(and(
       eq(announcements.status, "published"),
+      isNull(announcements.deletedAt),
       lte(announcements.startsAt, now),
       isNull(announcements.activatedAt),
     ));
@@ -751,8 +1043,16 @@ export async function listAdminAnnouncements(now = currentDate()): Promise<Admin
   const rows = await db
     .select()
     .from(announcements)
+    .where(isNull(announcements.deletedAt))
     .orderBy(desc(announcements.createdAt));
-  return rows.map((row) => toAdminAnnouncement(row, now));
+  const bySeries = groupAnnouncementsBySeries(rows);
+  return rows.map((row) =>
+    toAdminAnnouncement(
+      row,
+      now,
+      findAnnouncementReplacement(row, bySeries.get(announcementSeriesKey(row)) ?? [row], now),
+    ),
+  );
 }
 
 export async function listAuditEvents(announcementId: string): Promise<Array<{
@@ -760,6 +1060,8 @@ export async function listAuditEvents(announcementId: string): Promise<Array<{
   announcementId: string;
   actorUserId: string | null;
   action: AnnouncementAuditAction;
+  oldPriority: number | null;
+  newPriority: number | null;
   createdAt: string;
 }>> {
   await recordActivationIfNeeded(announcementId);
@@ -774,6 +1076,8 @@ export async function listAuditEvents(announcementId: string): Promise<Array<{
     announcementId: row.announcementId,
     actorUserId: row.actorUserId,
     action: row.action,
+    oldPriority: row.oldPriority,
+    newPriority: row.newPriority,
     createdAt: row.createdAt.toISOString(),
   }));
 }
@@ -790,6 +1094,7 @@ export async function getById(
     .where(and(
       eq(announcements.id, id),
       eq(announcements.status, "published"),
+      isNull(announcements.deletedAt),
       lte(announcements.startsAt, now),
     ))
     .limit(1);
@@ -807,6 +1112,7 @@ export async function getLatest(
     .from(announcements)
     .where(and(
       eq(announcements.status, "published"),
+      isNull(announcements.deletedAt),
       lte(announcements.startsAt, now),
     ))
     .orderBy(desc(announcements.startsAt), desc(announcements.publishedAt))

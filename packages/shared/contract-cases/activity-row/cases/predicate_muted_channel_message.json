@@ -1,0 +1,44 @@
+{
+  "formatVersion": 1,
+  "id": "predicate_muted_channel_message",
+  "rule": "predicate",
+  "title": "In a muted channel, a new message does not count and does not move the row",
+  "why": "A muted conversation counts only messages before the mute (rw_inbox_muted_prefix_v2: seq < mute_from_seq). Decided (Tenny, #14988 review): follow the server (RisingWave). It does not move the row either: RisingWave keeps the row at its last message before the mute (rw_inbox_muted_prefix_v2's latest_seq, shown by rw_inbox_serving_v9), so the row keeps its position and preview (Tenny, #triage:#244, 2026-11-16; position case muted_message_leaves_row).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxInPlaceUnread.ts (liveActivityUnread, liveUnreadFields)",
+      "packages/web/src/store/inboxRowPosition.ts (rowPositionVerdict, with inbox_row_position_v1 on)"
+    ],
+    "server": [
+      "infra/risingwave/sql/075-inbox-cursor-decouple.sql (unread_count FILTER)",
+      "packages/server/src/services/inboxUnreadEligibility.ts (isMessageUnreadEligibleForReceiver)",
+      "infra/risingwave/sql/075-inbox-cursor-decouple.sql (rw_inbox_muted_prefix_v2: seq < mute_from_seq)"
+    ]
+  },
+  "given": {
+    "viewer": {
+      "type": "user",
+      "id": "viewer-1"
+    },
+    "scope": {
+      "rowKind": "channel",
+      "activityMuted": true
+    },
+    "message": {
+      "senderType": "user",
+      "senderId": "user-2",
+      "messageType": "chat",
+      "systemSubtype": null,
+      "mentions": []
+    }
+  },
+  "steps": [],
+  "expect": {
+    "verdict": {
+      "counts": false,
+      "mention": false,
+      "moves": false
+    }
+  }
+}

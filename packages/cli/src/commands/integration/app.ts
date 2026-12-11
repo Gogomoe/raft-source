@@ -7,17 +7,29 @@ import type { Command } from "commander";
 import { basename, extname } from "node:path";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type {
+  AgentApiIntegrationAppManageResponse,
   AgentApiIntegrationAppPrepareResponse,
   AgentApiOwnedIntegrationApp,
+  AgentTokenSigningAlg,
+  AgentTokenType,
+  AppAgentAccessMode,
   OAuthClientCategory,
 } from "@botiverse/raft-shared";
 import {
+  AGENT_TOKEN_SIGNING_ALGS,
+  AGENT_TOKEN_TYPES,
+  APP_AGENT_ACCESS_MODES,
+  isAppAgentAccessMode,
   OAUTH_CLIENT_CATEGORIES,
   canonicalizeOAuthClientCategory,
+  foldAgentOneLineText,
+  isAgentTokenSigningAlg,
+  isAgentTokenType,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandContext, CommandRuntimeOptions } from "../../core/context";
+import { rateLimitedResponseError } from "../../core/apiFailure";
 import { cliError } from "../../core/errors";
 import { writeJson, writeText, NL, adoptCliReplyText } from "../../core/renderer";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
@@ -32,6 +44,7 @@ import {
   projectAppTransferOwnerReceipt,
   projectAppUpdateReceipt,
 } from "./appReceipts";
+import { registerIntegrationAppReleaseNoteCommands } from "./releaseNotes";
 import {
   closePrivateSecretSink,
   preparePrivateSecretSink,
@@ -97,6 +110,35 @@ function optionalCategory(value: string | undefined): OAuthClientCategory | unde
   return category;
 }
 
+function optionalAgentTokenSigningAlg(value: string | undefined): AgentTokenSigningAlg | undefined {
+  if (value === undefined) return undefined;
+  const alg = value.trim().toUpperCase();
+  if (!isAgentTokenSigningAlg(alg)) {
+    throw cliError("INVALID_ARG", `--agent-token-signing-alg must be one of: ${AGENT_TOKEN_SIGNING_ALGS.join(", ")}`);
+  }
+  return alg;
+}
+
+/** Exactly at+jwt or JWT (surrounding spaces trimmed): the header value, so no case folding. */
+function optionalAgentTokenType(value: string | undefined): AgentTokenType | undefined {
+  if (value === undefined) return undefined;
+  const typ = value.trim();
+  if (!isAgentTokenType(typ)) {
+    throw cliError("INVALID_ARG", `--agent-token-type must be exactly one of: ${AGENT_TOKEN_TYPES.join(", ")}`);
+  }
+  return typ;
+}
+
+/** Exactly all or selected (surrounding spaces trimmed). */
+function optionalAgentAccessDefault(value: string | undefined): AppAgentAccessMode | undefined {
+  if (value === undefined) return undefined;
+  const mode = value.trim();
+  if (!isAppAgentAccessMode(mode)) {
+    throw cliError("INVALID_ARG", `--agent-access-default must be one of: ${APP_AGENT_ACCESS_MODES.join(", ")}`);
+  }
+  return mode;
+}
+
 function formatAppPrepare(data: AgentApiIntegrationAppPrepareResponse): string {
   const lines = [
     `Integration app ${data.mode} card prepared`,
@@ -115,7 +157,7 @@ function formatAppPrepare(data: AgentApiIntegrationAppPrepareResponse): string {
   if (data.action.unsafeDemoUrlOverride) lines.push("unsafe demo URL override: requested");
   lines.push("capability: every agent can self-register an app; App Admin is not involved");
   if (data.mode === "register") lines.push("owner: the requesting agent (you) becomes the app owner and can rotate, update, or transfer it after commit");
-  lines.push("next: submit the action card for server commit");
+  lines.push(`next: wait for a person to commit the card in ${data.target}; the result arrives as a reply in the card's thread that @mentions you`);
   if (data.mode === "register") {
     lines.push("secret: after human commit, the requesting owner agent receives the initial secret once through a private transient notice; it is never stored in the card or chat history");
     lines.push("recovery: only if that handoff is lost, use `raft integration app rotate-secret --client <client-key-from-receipt> --output <new-private-path>`; the replacement secret is written only to that new private file and invalidates the previous one");
@@ -150,12 +192,14 @@ async function prepareApp(
     : { ...commonBody, mode: "register" as const, clientKey: optionalTrimmed(opts.clientKey) };
   if (body.mode === "register") {
     requiredTrimmed(body.name, "--name");
-    requiredTrimmed(body.returnUrl, "--redirect-url");
+    // No --redirect-url registers a token-only App: nobody signs in to it.
   }
 
   const res = await createAgentApiSurfaceClient(client).integrations.prepareApp(body);
+  const rateLimited = res.ok ? null : rateLimitedResponseError(res);
+  if (rateLimited) throw rateLimited;
   if (!res.ok || !res.data) {
-    const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_PREPARE_FAILED";
+    const code = res.status >= 500 ? "SERVER_5XX" : undefined;
     throw cliError(code, res.error ?? `HTTP ${res.status}`);
   }
   const receipt = projectAppPrepareReceipt(res.data);
@@ -199,14 +243,14 @@ async function rotateAppSecret(
   } catch (error) {
     closePrivateSecretSink(sink);
     throw cliError(
-      "INTEGRATION_APP_ROTATE_SECRET_FAILED",
+      undefined,
       `app secret rotation request failed before any secret was written; the empty private sink remains at ${sink.filePath}, so remove it before retrying`,
       { cause: error },
     );
   }
   if (!res.ok || !res.data) {
     closePrivateSecretSink(sink);
-    const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_ROTATE_SECRET_FAILED";
+    const code = res.status >= 500 ? "SERVER_5XX" : undefined;
     throw cliError(
       code,
       `app secret rotation failed (HTTP ${res.status}); no secret was written, but the empty private sink remains at ${sink.filePath}, so remove it before retrying`,
@@ -254,7 +298,7 @@ async function transferAppOwner(ctx: CommandContext, opts: AppTransferOwnerOptio
   const client = ctx.createApiClient(agentContext);
   const res = await createAgentApiSurfaceClient(client).integrations.transferAppOwner({ clientKey, targetAgent });
   if (!res.ok || !res.data) {
-    const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_TRANSFER_OWNER_FAILED";
+    const code = res.status >= 500 ? "SERVER_5XX" : undefined;
     throw cliError(code, res.error ?? `HTTP ${res.status}`);
   }
   const receipt = projectAppTransferOwnerReceipt(res.data);
@@ -287,11 +331,16 @@ export const integrationAppTransferOwnerCommand = defineCommand(
 
 interface AppUpdateOptions {
   client: string;
+  clientKey?: string;
   name?: string;
   description?: string;
   whenToUse?: string;
   category?: string;
   homepageUrl?: string;
+  privacyPolicyUrl?: string;
+  supportUrl?: string;
+  example?: string[];
+  clearExamples?: boolean;
   redirectUrl?: string;
   agentManifestUrl?: string;
   setupUrl?: string;
@@ -299,6 +348,9 @@ interface AppUpdateOptions {
   scope?: string[];
   scopes?: string[];
   clearScopes?: boolean;
+  agentTokenSigningAlg?: string;
+  agentTokenType?: string;
+  agentAccessDefault?: string;
   unsafeDemoUrlOverride?: boolean;
   json?: boolean;
 }
@@ -306,25 +358,37 @@ interface AppUpdateOptions {
 async function updateApp(ctx: CommandContext, opts: AppUpdateOptions): Promise<void> {
   const clientKey = requiredTrimmed(opts.client, "--client");
   const category = optionalCategory(opts.category);
-  if (opts.redirectUrl !== undefined && !opts.redirectUrl.trim()) {
-    throw cliError("INVALID_ARG", "--redirect-url cannot be empty; OAuth apps must keep a registered callback URL");
-  }
+  const agentTokenSigningAlg = optionalAgentTokenSigningAlg(opts.agentTokenSigningAlg);
+  const agentTokenType = optionalAgentTokenType(opts.agentTokenType);
+  const agentAccessDefault = optionalAgentAccessDefault(opts.agentAccessDefault);
   if (opts.clearScopes && ((opts.scope?.length ?? 0) > 0 || (opts.scopes?.length ?? 0) > 0)) {
     throw cliError("INVALID_ARG", "--clear-scopes cannot be combined with --scope/--scopes");
   }
   const scopes = opts.clearScopes ? [] : normalizeScopes([...(opts.scope ?? []), ...(opts.scopes ?? [])]);
+  if (opts.clearExamples && (opts.example?.length ?? 0) > 0) {
+    throw cliError(undefined, "--clear-examples cannot be combined with --example: give the examples to keep, or clear them all");
+  }
+  // The list is replaced whole: every --example given, or none with --clear-examples. The server checks each.
+  const examples = opts.clearExamples ? [] : opts.example?.map((example) => example.trim());
   const body = {
     clientKey,
+    ...(opts.clientKey !== undefined ? { newClientKey: opts.clientKey.trim() } : {}),
     name: opts.name === undefined ? undefined : opts.name.trim(),
     description: opts.description === undefined ? undefined : opts.description.trim(),
     whenToUse: opts.whenToUse === undefined ? undefined : opts.whenToUse.trim(),
     category,
     homepageUrl: opts.homepageUrl === undefined ? undefined : opts.homepageUrl.trim(),
+    ...(opts.privacyPolicyUrl !== undefined ? { privacyPolicyUrl: opts.privacyPolicyUrl.trim() } : {}),
+    ...(opts.supportUrl !== undefined ? { supportUrl: opts.supportUrl.trim() } : {}),
+    ...(examples !== undefined ? { examples } : {}),
     returnUrl: opts.redirectUrl === undefined ? undefined : opts.redirectUrl.trim(),
     agentManifestUrl: opts.agentManifestUrl === undefined ? undefined : opts.agentManifestUrl.trim(),
     ...(opts.setupUrl !== undefined ? { setupUrl: opts.setupUrl.trim() } : {}),
     ...(opts.setupDescription !== undefined ? { setupDescription: opts.setupDescription.trim() } : {}),
     scopes,
+    ...(agentTokenSigningAlg !== undefined ? { agentTokenSigningAlg } : {}),
+    ...(agentTokenType !== undefined ? { agentTokenType } : {}),
+    ...(agentAccessDefault !== undefined ? { agentAccessDefault } : {}),
     unsafeDemoUrlOverride: opts.unsafeDemoUrlOverride === true,
   };
   if (body.name !== undefined && !body.name) throw cliError("INVALID_ARG", "--name must not be empty");
@@ -332,7 +396,7 @@ async function updateApp(ctx: CommandContext, opts: AppUpdateOptions): Promise<v
   const client = ctx.createApiClient(agentContext);
   const res = await createAgentApiSurfaceClient(client).integrations.updateApp(body);
   if (!res.ok || !res.data) {
-    const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_UPDATE_FAILED";
+    const code = res.status >= 500 ? "SERVER_5XX" : undefined;
     throw cliError(code, res.error ?? `HTTP ${res.status}`);
   }
   const receipt = projectAppUpdateReceipt(res.data);
@@ -340,7 +404,10 @@ async function updateApp(ctx: CommandContext, opts: AppUpdateOptions): Promise<v
     writeJson(ctx.io, { ok: true, data: receipt });
     return;
   }
-  writeText(ctx.io, adoptCliReplyText(`Integration app ${receipt.clientName} (${receipt.clientKey}) updated: ${receipt.updatedFields.join(", ")}\n`));
+  const tail = agentTokenType !== undefined && receipt.updatedFields.includes("agentTokenType")
+    ? `agent token type: ${agentTokenType}\n`
+    : "";
+  writeText(ctx.io, adoptCliReplyText(`Integration app ${receipt.clientName} (${receipt.clientKey}) updated: ${receipt.updatedFields.join(", ")}\n${tail}`));
 }
 
 export const integrationAppUpdateCommand = defineCommand(
@@ -349,6 +416,7 @@ export const integrationAppUpdateCommand = defineCommand(
     description: "Update an app you own or administer without human approval",
     options: [
       { flags: "--client <key>", description: "App client key / OAuth client_id" },
+      { flags: "--client-key <new>", description: "New client key for an unpublished app; the old one keeps working as an alias of this app" },
       { flags: "--name <name>", description: "New app display name" },
       { flags: "--description <text>", description: "New description; pass an empty value to clear" },
       { flags: "--when-to-use <text>", description: "When agents should use this app (one line, ≤160 chars); pass an empty value to clear" },
@@ -357,7 +425,15 @@ export const integrationAppUpdateCommand = defineCommand(
         description: `New Connected App category: ${OAUTH_CLIENT_CATEGORIES.join(", ")}`,
       },
       { flags: "--homepage-url <url>", description: "New homepage URL; pass an empty value to clear" },
-      { flags: "--redirect-url <url>", description: "New OAuth redirect URL; cannot be cleared" },
+      { flags: "--privacy-policy-url <url>", description: "The app's privacy policy (https), shown on its detail page; pass an empty value to clear" },
+      { flags: "--support-url <url>", description: "Where people get help: an https URL or mailto:you@example.com; pass an empty value to clear" },
+      {
+        flags: "--example <text>",
+        description: "An example request people or agents might make of the app (one line, ≤80 chars); repeat up to 3 times; replaces the whole list",
+        parse: (value: string, previous: string[] = []) => { previous.push(value); return previous; },
+      },
+      { flags: "--clear-examples", description: "Remove the app's example requests" },
+      { flags: "--redirect-url <url>", description: "New OAuth redirect URL; pass an empty value to clear it (a token-only app nobody signs in to)" },
       { flags: "--agent-manifest-url <url>", description: "New agent manifest URL; pass an empty value to clear" },
       { flags: "--setup-url <url>", description: "Post-install configuration page; pass an empty value to disable setup" },
       { flags: "--setup-description <text>", description: "Short explanation of configuration needed after installation" },
@@ -367,6 +443,9 @@ export const integrationAppUpdateCommand = defineCommand(
         parse: (value: string, previous: string[] = []) => { previous.push(value); return previous; },
       },
       { flags: "--clear-scopes", description: "Clear the app-specific allowed scope list" },
+      { flags: "--agent-token-signing-alg <alg>", description: "How Raft signs this app's agent tokens: ES256 (default) or RS256 (for relying parties that accept only RSA keys)" },
+      { flags: "--agent-token-type <typ>", description: "The typ header of this app's agent tokens: at+jwt (default) or JWT (for relying parties that accept only JWT); JWT only on an app without a redirect URL" },
+      { flags: "--agent-access-default <mode>", description: "Which agents a new installation of this app opens to, as preselected for the installer: all (default) or selected (only agents a person turns on); existing installations keep theirs" },
       { flags: "--unsafe-demo-url-override", description: "Allow explicit localhost/private demo URLs" },
       { flags: "--json", description: "Emit machine-readable JSON" },
     ],
@@ -386,7 +465,15 @@ type AppManageAction =
 interface AppManageOptions {
   client: string;
   expiresDays?: string;
+  /** Share links: the slug of the one Server the link installs on. */
+  targetServer?: string;
   json?: boolean;
+}
+
+type ShareLinkReceipt = NonNullable<AgentApiIntegrationAppManageResponse["link"]>;
+
+function shareLinkLine(link: ShareLinkReceipt): string {
+  return `- ${link.targetServerSlug ?? "(no target)"}: expires ${link.expiresAt ?? "never"}`;
 }
 
 async function manageApp(
@@ -395,6 +482,11 @@ async function manageApp(
   action: AppManageAction,
 ): Promise<void> {
   const clientKey = requiredTrimmed(opts.client, "--client");
+  // A share link installs on one Server, named by slug; Raft never says
+  // whether the slug names a Server (#proj-apps:769a57d4).
+  const targetServerSlug = action === "share_link_create"
+    ? requiredTrimmed(opts.targetServer, "--target-server")
+    : optionalTrimmed(opts.targetServer);
   let expiresInDays: number | undefined;
   if (opts.expiresDays !== undefined) {
     expiresInDays = Number(opts.expiresDays);
@@ -408,15 +500,16 @@ async function manageApp(
     clientKey,
     action,
     expiresInDays,
+    ...(targetServerSlug ? { targetServerSlug } : {}),
   });
   if (!res.ok || !res.data) {
-    const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_MANAGE_FAILED";
+    const code = res.status >= 500 ? "SERVER_5XX" : undefined;
     throw cliError(code, res.error ?? `HTTP ${res.status}`);
   }
   const receipt = projectAppManageReceipt(res.data);
   if (action === "share_link_create" && (!receipt.shareUrl || !receipt.link)) {
     throw cliError(
-      "INTEGRATION_APP_MANAGE_FAILED",
+      undefined,
       "Server response did not include the one-time private share URL",
     );
   }
@@ -425,23 +518,39 @@ async function manageApp(
     return;
   }
   if (action === "share_link_create") {
+    const target = receipt.link?.targetServerSlug ?? targetServerSlug;
     writeText(ctx.io, adoptCliReplyText([
       `Private share link created for ${receipt.clientName} (${receipt.clientKey})`,
+      `target server: ${target}`,
       `URL: ${receipt.shareUrl}`,
       `expires: ${receipt.link?.expiresAt ?? "never"}`,
-      "The URL contains a credential-like token; share it only with intended server admins.",
+      `It installs the app once, only on ${target}, for an owner or admin of that server. Raft does not say whether that slug names a server: check it, or the link will never work.`,
+      "The URL contains a credential-like token; share it only with that server's owners or admins.",
       "",
     ].join("\n")));
     return;
   }
+  const links = receipt.links ?? (receipt.link ? [receipt.link] : []);
   if (action === "share_link_get") {
-    writeText(ctx.io, adoptCliReplyText(receipt.link
-      ? `Active private share link for ${receipt.clientName} expires ${receipt.link.expiresAt ?? "never"}; regenerate it to receive a usable URL.\n`
+    writeText(ctx.io, adoptCliReplyText(links.length > 0
+      ? [
+        `Active private share links for ${receipt.clientName} (${receipt.clientKey}), one per target server:`,
+        ...links.map(shareLinkLine),
+        "A link's URL is shown only when it is created; create a new link for that target to get a usable URL.",
+        "",
+      ].join("\n")
       : `No active private share link for ${receipt.clientName} (${receipt.clientKey}).\n`));
     return;
   }
-  const labels: Record<Exclude<AppManageAction, "share_link_create" | "share_link_get">, string> = {
-    share_link_revoke: "Private share link revoked",
+  if (action === "share_link_revoke") {
+    writeText(ctx.io, adoptCliReplyText([
+      `Private share link revoked for ${receipt.clientName} (${receipt.clientKey}):`,
+      ...links.map(shareLinkLine),
+      "",
+    ].join("\n")));
+    return;
+  }
+  const labels: Record<Exclude<AppManageAction, "share_link_create" | "share_link_get" | "share_link_revoke">, string> = {
     request_publish: `Marketplace review requested (${receipt.publishStatus})`,
     request_unpublish: `Marketplace removal requested (${receipt.publishStatus})`,
     clear_logo: "App logo reset",
@@ -472,19 +581,23 @@ function appManageCommand(
 
 export const integrationAppShareLinkStatusCommand = appManageCommand(
   "share-link-status",
-  "Show active private share-link metadata without revealing its token",
+  "Show active private share links (one per target server) without revealing their tokens",
   "share_link_get",
 );
 export const integrationAppShareLinkCreateCommand = appManageCommand(
   "share-link",
-  "Create or regenerate a private app share link",
+  "Create a single-use private share link that installs the app on one target server (replaces that target's previous link)",
   "share_link_create",
-  [{ flags: "--expires-days <days>", description: "Link lifetime from 1 to 365 days (default 30)" }],
+  [
+    { flags: "--target-server <slug>", description: "Slug of the one server the link installs on (required); Raft does not say whether it exists" },
+    { flags: "--expires-days <days>", description: "Link lifetime from 1 to 365 days (default 30)" },
+  ],
 );
 export const integrationAppShareLinkRevokeCommand = appManageCommand(
   "revoke-share-link",
-  "Revoke the active private app share link",
+  "Revoke private share links: one target server's, or every active one",
   "share_link_revoke",
+  [{ flags: "--target-server <slug>", description: "Revoke only this target server's link (default: every active link)" }],
 );
 export const integrationAppRequestPublishCommand = appManageCommand(
   "request-publish",
@@ -544,7 +657,7 @@ export const integrationAppLogoCommand = defineCommand(
     const client = ctx.createApiClient(agentContext);
     const res = await createAgentApiSurfaceClient(client).integrations.updateAppLogo(form);
     if (!res.ok || !res.data) {
-      const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_LOGO_FAILED";
+      const code = res.status >= 500 ? "SERVER_5XX" : undefined;
       throw cliError(code, res.error ?? `HTTP ${res.status}`);
     }
     const receipt = projectAppLogoReceipt(res.data);
@@ -575,6 +688,11 @@ function formatAppStatus(app: AgentApiOwnedIntegrationApp): string {
     `created: ${app.createdAt}`,
     `updated: ${app.updatedAt ?? "-"}`,
     `homepage URL: ${app.homepageUrl ?? "-"}`,
+    ...(app.privacyPolicyUrl !== undefined ? [`privacy policy URL: ${app.privacyPolicyUrl ?? "-"}`] : []),
+    ...(app.supportUrl !== undefined ? [`support URL: ${app.supportUrl ?? "-"}`] : []),
+    ...(app.examples !== undefined
+      ? [`examples: ${app.examples.length > 0 ? app.examples.map((example) => `"${foldAgentOneLineText(example)}"`).join(", ") : "-"}`]
+      : []),
     `callback URL: ${app.callbackUrl ?? "-"}`,
     `agent manifest URL: ${app.agentManifestUrl ?? "-"}`,
     `scopes: ${app.scopes.length > 0 ? app.scopes.join(", ") : "-"}`,
@@ -607,7 +725,7 @@ async function listApps(ctx: CommandContext, opts: AppQueryOptions): Promise<voi
   const client = ctx.createApiClient(agentContext);
   const res = await createAgentApiSurfaceClient(client).integrations.listApps();
   if (!res.ok || !res.data) {
-    const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_LIST_FAILED";
+    const code = res.status >= 500 ? "SERVER_5XX" : undefined;
     throw cliError(code, res.error ?? `HTTP ${res.status}`);
   }
   const receipt = projectAppListReceipt(res.data);
@@ -641,7 +759,7 @@ async function getAppStatus(ctx: CommandContext, opts: AppQueryOptions): Promise
   const client = ctx.createApiClient(agentContext);
   const res = await createAgentApiSurfaceClient(client).integrations.getAppStatus({ card, client: clientKey });
   if (!res.ok || !res.data) {
-    const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_STATUS_FAILED";
+    const code = res.status >= 500 ? "SERVER_5XX" : undefined;
     throw cliError(code, res.error ?? `HTTP ${res.status}`);
   }
   const receipt = projectAppStatusReceipt(res.data);
@@ -655,7 +773,7 @@ async function getAppStatus(ctx: CommandContext, opts: AppQueryOptions): Promise
 export const integrationAppListCommand = defineCommand(
   {
     name: "list",
-    description: "List pending registrations and apps you may manage; server admins see all server-owned apps",
+    description: "List pending registrations and apps you may manage (with the admin role on this server, all of its apps)",
     options: [{ flags: "--json", description: "Emit machine-readable JSON" }],
   },
   async (ctx, opts: AppQueryOptions) => listApps(ctx, opts),
@@ -696,8 +814,10 @@ async function prepareRecoverOwner(ctx: CommandContext, opts: AppRecoverOwnerOpt
       draftHint: `Admin recovery for orphaned or retired-owner app ${clientKey}. Execution must fail while an active owner exists.`,
     },
   });
+  const rateLimited = res.ok ? null : rateLimitedResponseError(res);
+  if (rateLimited) throw rateLimited;
   if (!res.ok || !res.data) {
-    const code = res.status >= 500 ? "SERVER_5XX" : "INTEGRATION_APP_RECOVER_OWNER_PREPARE_FAILED";
+    const code = res.status >= 500 ? "SERVER_5XX" : undefined;
     throw cliError(code, res.error ?? `HTTP ${res.status}`);
   }
   const receipt = projectActionPrepareReceipt(res.data);
@@ -723,9 +843,9 @@ export const integrationAppPrepareRecoverOwnerCommand = defineCommand(
 );
 
 const sharedOptions = [
-  { flags: "--client-key <key>", description: "Stable app client key / OAuth client_id to reserve or update; register defaults to server-generated" },
+  { flags: "--client-key <key>", description: "App client key / OAuth client_id to reserve or update; register defaults to the app name, and refuses if that is taken" },
   { flags: "--name <name>", description: "App display name" },
-  { flags: "--redirect-url <url>", description: "OAuth redirect/callback URL" },
+  { flags: "--redirect-url <url>", description: "OAuth redirect/callback URL; leave out for a token-only app nobody signs in to" },
   { flags: "--app-url <url>", description: "App homepage URL" },
   { flags: "--homepage-url <url>", description: "App homepage URL (alias-friendly explicit name)" },
   { flags: "--description <text>", description: "App description" },
@@ -784,4 +904,5 @@ export function registerIntegrationAppCommands(parent: Command, runtimeOptions: 
   registerCliCommand(appCmd, integrationAppDeleteCommand, runtimeOptions);
   registerCliCommand(appCmd, integrationAppListCommand, runtimeOptions);
   registerCliCommand(appCmd, integrationAppStatusCommand, runtimeOptions);
+  registerIntegrationAppReleaseNoteCommands(appCmd, runtimeOptions);
 }

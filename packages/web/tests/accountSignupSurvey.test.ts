@@ -87,7 +87,7 @@ test("the survey is asked after Cindy is created and before the handoff", async 
   fireEvent.click(role);
   // Selected answer = yellow sticker (DS: yellow is what you selected), never
   // the pink of the one primary action below it.
-  assert.match(role.className, /(?:^|\s)bg-brand(?:\s|$)/);
+  assert.match(role.className, /(?:^|\s)bg-selected(?:\s|$)/);
   assert.doesNotMatch(role.className, /bg-attention|bg-palette-pink/);
   assert.equal(submit.disabled, true, "one answer cannot submit the survey");
 
@@ -105,6 +105,37 @@ test("the survey is asked after Cindy is created and before the handoff", async 
   }]);
   // The step frame is raft-ui's dialog frame (DialogSurface), not a restated copy.
   assert.equal(screen.getByTestId("server-setup-survey").getAttribute("data-slot"), "dialog-surface");
+});
+
+test("the referral options are shown in the display language; the answer stays the id", async () => {
+  const updates: unknown[] = [];
+  useAuthStore.setState({
+    loading: false,
+    updateProfile: async (patch: unknown) => {
+      updates.push(patch);
+    },
+  } as never);
+
+  render(createElement(
+    TestIntlProvider,
+    { locale: "zh-cn" },
+    createElement(ServerSetupSurveyStep, { agentName: "Cindy", onDone: () => {} }),
+  ));
+
+  // Hard-coded English from the shared list was what a Chinese reader saw before.
+  assert.equal(screen.getByTestId("signup-source-friend_colleague").textContent, "朋友或同事");
+  assert.equal(screen.getByTestId("signup-source-other").textContent, "其他");
+  assert.ok(screen.queryByText("A friend or colleague") === null, "no English option label");
+
+  fireEvent.click(screen.getByTestId(`signup-role-${SIGNUP_ROLES[0].id}`));
+  fireEvent.click(screen.getByTestId("signup-source-friend_colleague"));
+  fireEvent.click(screen.getByTestId("server-setup-survey-continue"));
+  await waitFor(() => assert.equal(updates.length, 1));
+  assert.deepEqual(updates[0], {
+    signupRole: SIGNUP_ROLES[0].id,
+    referralSource: "friend_colleague",
+    referralSourceOther: undefined,
+  });
 });
 
 test("the handoff screen is answered by the server alone, with no session-local memory", async () => {
@@ -125,7 +156,7 @@ test("the handoff screen is answered by the server alone, with no session-local 
     }),
   ));
   assert.match(screen.getByTestId("server-setup-handoff").textContent ?? "", /Cindy/);
-  fireEvent.click(screen.getByRole("button", { name: "Let's Go" }));
+  fireEvent.click(screen.getByRole("button", { name: "Let's go" }));
 
   await waitFor(() => assert.equal(done, 1));
   assert.deepEqual(requests, ["/servers/server-1/setup-handoff"]);
@@ -150,6 +181,6 @@ test("the handoff just says Let's Go, and is what briefs Cindy", async () => {
   ));
 
   assert.match(screen.getByTestId("server-setup-handoff").textContent ?? "", /Cindy/);
-  fireEvent.click(screen.getByRole("button", { name: "Let's Go" }));
+  fireEvent.click(screen.getByRole("button", { name: "Let's go" }));
   await waitFor(() => assert.deepEqual(requests, ["/servers/server-1/setup-handoff"]));
 });

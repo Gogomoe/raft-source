@@ -256,34 +256,32 @@ test.describe.serial("Settings › Server tab", () => {
         browser,
         seedState,
         memberLogin,
+        // The old Settings link opens the Apps page (#proj-apps task #22).
         `/s/${seedState.server.slug}/settings/applications`,
       );
       try {
+        await expect(page).toHaveURL(new RegExp(`/s/${seedState.server.slug}/apps$`));
         await expect(page.getByTestId("connected-apps-v3-section")).toBeVisible();
         await expect(page.getByText("Only server owners and admins can install, edit, or remove apps.")).toBeVisible();
-        await expect(page.getByRole("button", { name: "Register App" })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Add app" })).toHaveCount(0);
 
-        await page.getByTestId("connected-apps-tab-installed").click();
-        const installedTab = page.getByTestId("connected-apps-installed-tab");
-        await expect(installedTab.getByText(appName)).toBeVisible();
-        await expect(installedTab.getByRole("button", { name: "Edit" })).toHaveCount(0);
-        await expect(installedTab.getByRole("button", { name: "Uninstall" })).toHaveCount(0);
-
-        await page.getByTestId("connected-apps-tab-my-apps").click();
-        const myAppsTab = page.getByTestId("connected-apps-my-apps-tab");
-        const myAppsCollection = myAppsTab.getByTestId("connected-apps-my-apps-collection");
-        await expect(myAppsTab.getByText(appName)).toBeVisible();
-        await expect(myAppsCollection).toHaveAttribute("data-view", "grid");
-        await expect(myAppsTab.getByText("Visible to every active server member.")).toHaveCount(0);
-        await page
-          .getByTestId("connected-apps-view-toggle")
-          .getByRole("button", { name: "List view" })
-          .click();
-        await expect(myAppsCollection).toHaveAttribute("data-view", "list");
-        await expect(myAppsTab.getByText("Visible to every active server member.")).toBeVisible();
-        await expect(myAppsTab.getByRole("button", { name: "Edit" })).toHaveCount(0);
-        await expect(myAppsTab.getByRole("button", { name: "Request offline review" })).toHaveCount(0);
-        await expect(myAppsTab.getByRole("button", { name: "Delete" })).toHaveCount(0);
+        // Members have no Discover (R15): the page is Yours alone, with no scope switch to click.
+        await expect(page.getByTestId("connected-apps-tab-yours")).toHaveCount(0);
+        await expect(page.getByTestId("connected-apps-tab-discover")).toHaveCount(0);
+        // Yours lists every App this server has, a Raft App it builds and has not installed included.
+        const yoursTab = page.getByTestId("connected-apps-yours-tab");
+        const yoursCollection = yoursTab.getByTestId("connected-apps-yours-collection");
+        await expect(yoursTab.getByText(appName)).toBeVisible();
+        // Cards, each with its description; a member's card has no button.
+        await expect(yoursCollection.getByText("Visible to every active server member.")).toBeVisible();
+        await expect(yoursTab.getByRole("button", { name: "Edit" })).toHaveCount(0);
+        await expect(yoursTab.getByRole("button", { name: "Uninstall" })).toHaveCount(0);
+        // A member opens no editor: the card of an App that is not installed here is not a button.
+        await expect(yoursTab.getByRole("button", { name: appName })).toHaveCount(0);
+        // Cards only: no view switch.
+        await expect(page.getByTestId("connected-apps-view-toggle")).toHaveCount(0);
+        await expect(yoursTab.getByRole("button", { name: "Request offline review" })).toHaveCount(0);
+        await expect(yoursTab.getByRole("button", { name: "Delete" })).toHaveCount(0);
       } finally {
         await context.close();
       }
@@ -298,43 +296,26 @@ test.describe.serial("Settings › Server tab", () => {
     }
   });
 
-  test("owner: Connected Apps filter controls keep matching row height", async ({ page }) => {
+  test("owner: the Apps toolbar's search and filter buttons share one row, with no view switch", async ({ page }) => {
     const seedState = await waitForSeedState();
 
-    await page.goto(`/s/${seedState.server.slug}/settings/applications`);
+    await page.goto(`/s/${seedState.server.slug}/apps`);
     await expect(page.getByTestId("connected-apps-v3-section")).toBeVisible();
 
+    // Raft DS › Tabs › A tab's own controls: search, then the filter buttons,
+    // in one row under the tabs on a desktop, centred on one line.
     const search = page.getByRole("searchbox", { name: "Search connected apps" });
-    const category = page.getByRole("combobox", { name: "Filter connected apps by category" });
-    const viewToggle = page.getByTestId("connected-apps-view-toggle");
-
-    // The #7444 decision was row alignment, not the absolute 40px: the filter
-    // row must read as one row with no dangling gap. Post-RUI the search input
-    // and category select are full-height fields that must share height and
-    // bottom edge; the view toggle is a compact (h-8) ToggleGroup that the app
-    // deliberately centers inside its h-10 slot, so pin symmetric centering
-    // instead of equal height.
+    // Yours has one filter, where the App came from (Discover has Category).
+    const origin = page.getByTestId("apps-filter-origin");
     const searchBox = await search.boundingBox();
-    const categoryBox = await category.boundingBox();
-    const toggleBox = await viewToggle.boundingBox();
+    const originBox = await origin.boundingBox();
     expect(searchBox).not.toBeNull();
-    expect(categoryBox).not.toBeNull();
-    expect(toggleBox).not.toBeNull();
-
-    // The two full-height fields share a height and an aligned bottom edge.
-    expect(Math.round(searchBox!.height)).toBe(Math.round(categoryBox!.height));
-    expect(Math.round(searchBox!.y + searchBox!.height)).toBe(
-      Math.round(categoryBox!.y + categoryBox!.height),
-    );
-
-    // The compact toggle is centered within the fields' vertical span, leaving
-    // no dangling gap at either edge.
-    const fieldTop = searchBox!.y;
-    const fieldBottom = searchBox!.y + searchBox!.height;
-    const topGap = toggleBox!.y - fieldTop;
-    const bottomGap = fieldBottom - (toggleBox!.y + toggleBox!.height);
-    expect(Math.abs(topGap - bottomGap)).toBeLessThanOrEqual(1);
-    expect(topGap).toBeGreaterThanOrEqual(0);
+    expect(originBox).not.toBeNull();
+    const searchMid = searchBox!.y + searchBox!.height / 2;
+    const originMid = originBox!.y + originBox!.height / 2;
+    expect(Math.abs(searchMid - originMid)).toBeLessThanOrEqual(1);
+    // Apps are cards only: the grid/list switch is gone.
+    await expect(page.getByTestId("connected-apps-view-toggle")).toHaveCount(0);
   });
 
   test("owner: delete dialog gates submit on exact slug match", async ({ page, request }) => {

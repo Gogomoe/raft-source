@@ -85,6 +85,11 @@ export async function verifyConversionResources(tx: DatabaseExecutor, sourceScop
   }
 }
 
+/** The table a resource family lives in. */
+export function conversionResourceTable(family: keyof typeof CONVERSION_RESOURCE_TABLES) {
+  return CONVERSION_RESOURCE_TABLES[family];
+}
+
 export async function restoreConversionResources(tx: DatabaseExecutor, fromChannelId: string, toChannelId: string): Promise<void> {
   for (const descriptor of CONVERSION_RESOURCE_DESCRIPTORS) {
     const table = CONVERSION_RESOURCE_TABLES[descriptor.family];
@@ -95,7 +100,13 @@ export async function restoreConversionResources(tx: DatabaseExecutor, fromChann
   }
 }
 
-/** One projection mapping defines local/canonical thread scope across phases. */
+/**
+ * One projection mapping defines local/canonical sub-conversation scope across
+ * phases: the host's thread projections (canonical thread under a message of
+ * the canonical channel) and, task v2, its task conversation projections
+ * (canonical task conversation of a task stored in the canonical channel). No
+ * task conversation exists with task v2 off, so the second arm is empty there.
+ */
 export function conversionThreadMapping(serverId: string, canonicalChannelId: string): SQL {
   return sql`SELECT projection.local_channel_id AS local_id, authority.canonical_channel_id AS canonical_id
     FROM ${jointChannelServers} projection
@@ -103,5 +114,21 @@ export function conversionThreadMapping(serverId: string, canonicalChannelId: st
     JOIN ${channels} thread ON thread.id = authority.canonical_channel_id AND thread.type = 'thread'
     JOIN ${messages} parent ON parent.id = thread.parent_message_id
     WHERE projection.server_id = ${serverId} AND projection.status = 'active'
-      AND projection.role = 'host' AND parent.channel_id = ${canonicalChannelId}`;
+      AND projection.role = 'host' AND parent.channel_id = ${canonicalChannelId}
+    UNION ALL
+    SELECT projection.local_channel_id AS local_id, authority.canonical_channel_id AS canonical_id
+    FROM (
+      -- The canonical channel's tasks first (OFFSET 0 keeps the planner from
+      -- flattening this): then each conversation by key. Started from the
+      -- conversations instead, the planner walked every task channel of the
+      -- database (Ray, replica plan of #15909, statement 50).
+      SELECT channel_task.id, channel_task.conversation_channel_id FROM ${tasks} channel_task
+      WHERE channel_task.channel_id = ${canonicalChannelId} AND channel_task.conversation_channel_id IS NOT NULL
+      OFFSET 0
+    ) task
+    JOIN ${channels} conversation ON conversation.id = task.conversation_channel_id AND conversation.type = 'task' AND conversation.task_id = task.id
+    JOIN ${jointChannels} authority ON authority.canonical_channel_id = conversation.id
+    JOIN ${jointChannelServers} projection ON projection.joint_channel_id = authority.id
+    WHERE projection.server_id = ${serverId} AND projection.status = 'active'
+      AND projection.role = 'host'`;
 }

@@ -7,13 +7,14 @@ import type {
   ReminderSummary,
   ReminderStatus,
   RaftTargetString,
+  ServerId,
 } from "@botiverse/raft-shared";
+import { formatRaftChannelTaskRef, formatRaftLoungeTaskRef } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../../db/index";
-import { agents, machines, reminders, reminderEvents, servers, messages, channels } from "../../db/schema";
+import { agents, machines, reminders, reminderEvents, servers, messages, channels, tasks } from "../../db/schema";
 import { reminderSourceAcknowledgements } from "./sourceAckSchema";
 import * as channelService from "../../services/channelService";
-import * as messageService from "../../services/messageService";
-import type { AgentOrchestrator } from "../../services/agentOrchestrator";
+import { localConversationIds, loungeAgentNames } from "../../platform/conversations";
 import { getConfiguredAppUrl } from "../../config/appUrl";
 import {
   computeNextFire,
@@ -21,6 +22,7 @@ import {
   isSupportedRecurrence,
   type Recurrence,
 } from "../../services/recurrence";
+import { UUID_RE } from "../../lib/messageId";
 
 const ONBOARDING_OWNER_CHANNEL_NAME = "onboarding-owner";
 
@@ -136,29 +138,10 @@ async function resolveOnboardingOwnerChannelId(
   return candidates.find((channel) => channel.type === "channel" || channel.type === "private")?.id ?? null;
 }
 
-async function resolveReminderTargetChannel(
-  row: Pick<ReminderRow, "serverId" | "targetChannelId" | "payload">,
-  opts: ReminderServiceOptions,
-): Promise<{ id: string; name: string | null; type: string } | null> {
-  const channelId = row.targetChannelId
-    ?? (isOnboardingDay2Reminder(row) ? await resolveOnboardingOwnerChannelId(row, opts) : null);
-  if (!channelId) return null;
-  const access = await channelService.resolveChannelAccess({
-    serverId: row.serverId,
-    channelId,
-  });
-  if (!access) return null;
-  return {
-    id: access.channel.id,
-    name: access.channel.name,
-    type: access.channel.type,
-  };
-}
-
 type ReminderTargetChannel = { id: string; name: string | null; type: string };
 
 /**
- * resolveReminderTargetChannel for a whole list: the distinct target channels
+ * Each reminder's target channel for a whole list: the distinct target channels
  * of each server through channelService.resolveChannelAccessMany (the single
  * entry point of the local/joint access rule), so at most two queries per
  * server instead of one resolveChannelAccess per reminder. Listing an agent's
@@ -209,10 +192,13 @@ async function resolveReminderTargetChannels(
   return result;
 }
 
+/** `loungeAgentName`: the channel is an Agent Lounge, addressed `lounge:@<name>`. */
 function formatTopLevelChannelRef(
   channel: { name: string | null; type: string } | null,
+  loungeAgentName?: string | null,
 ): string | null {
   if (!channel?.name) return null;
+  if (channel.type === "channel" && loungeAgentName) return `lounge:@${loungeAgentName}`;
   return channel.type === "channel" || channel.type === "private"
     ? `#${channel.name}`
     : null;
@@ -354,10 +340,17 @@ export async function listReminders(
   return rows as ReminderRow[];
 }
 
+// What Postgres reads as a uuid here: hyphenated, or the 32 hex digits without
+// them (the CLI passes any id of 32+ characters through unresolved).
+const DASHLESS_UUID_RE = /^[0-9a-f]{32}$/i;
+
 export async function getReminderById(
   reminderId: string,
   opts: ReminderServiceOptions = {},
 ): Promise<ReminderRow | null> {
+  // Anything else (an inbox item id such as `reminder:<id>:<rev>`, a typo) is
+  // no reminder: answer not-found instead of letting the uuid cast throw a 500.
+  if (!UUID_RE.test(reminderId) && !DASHLESS_UUID_RE.test(reminderId)) return null;
   const db = getExecutor(opts);
   const [row] = await db.select().from(reminders).where(eq(reminders.id, reminderId));
   return (row as ReminderRow | undefined) ?? null;
@@ -395,6 +388,89 @@ export async function cancelReminder(
     canceledAt: now.toISOString(),
   }, opts);
   return canceled;
+}
+
+export interface MarkReminderMigratedInput {
+  /** The reminder's id in the Reminder App, from the import response. */
+  appReminderId: string;
+  /** Logged on the event only. */
+  batchId?: string | null;
+}
+
+/**
+ * The legacy import moved this reminder to the Reminder App: it never fires
+ * here again. Compare-and-swap on a still-scheduled row at `expectedVersion`;
+ * the version bump makes any copy already armed on a Computer stale (the
+ * server refuses its fire), and `arm_state = 'pending'` queues the explicit
+ * `reminder.cancel` that the arm watchdog sends (`listMigratedRemindersToDisarm`).
+ * Nothing is deleted, so a mistaken migration can be restored.
+ */
+export async function markReminderMigrated(
+  reminderId: string,
+  input: MarkReminderMigratedInput,
+  opts: ReminderMutationOptions,
+): Promise<ReminderRow | null> {
+  const db = getExecutor(opts);
+  const now = getClock(opts).now();
+  const [row] = await db
+    .update(reminders)
+    .set({
+      status: "migrated",
+      updatedAt: now,
+      version: sql`${reminders.version} + 1`,
+      armState: "pending",
+      armedVersion: null,
+      armUpdatedAt: now,
+    })
+    .where(and(
+      eq(reminders.id, reminderId),
+      eq(reminders.status, "scheduled"),
+      eq(reminders.version, opts.expectedVersion),
+    ))
+    .returning();
+  const migrated = row as ReminderRow | undefined;
+  if (!migrated) return null;
+  await recordReminderEvent(migrated, "migrated", opts.actor ?? { type: "system", id: null }, {
+    appReminderId: input.appReminderId,
+    batchId: input.batchId ?? null,
+  }, opts);
+  return migrated;
+}
+
+/** Migrated rows whose Computer copy has not been told to drop yet (oldest first). */
+export async function listMigratedRemindersToDisarm(
+  opts: ReminderServiceOptions & { limit: number },
+): Promise<ReminderRow[]> {
+  const db = getExecutor(opts);
+  const rows = await db.select().from(reminders)
+    .where(and(eq(reminders.status, "migrated"), eq(reminders.armState, "pending")))
+    .orderBy(asc(reminders.armUpdatedAt))
+    .limit(opts.limit);
+  return rows as ReminderRow[];
+}
+
+/**
+ * Record that `reminder.cancel` for this migrated revision was sent (or that
+ * the owner's Computer is offline, whose reconnect snapshot lists scheduled
+ * rows only). CAS on the version, so a later change is never masked.
+ */
+export async function markMigratedReminderDisarmed(
+  reminderId: string,
+  version: number,
+  opts: ReminderServiceOptions = {},
+): Promise<boolean> {
+  const db = getExecutor(opts);
+  const now = getClock(opts).now();
+  const updated = await db.update(reminders)
+    .set({ armState: "not_armed", armUpdatedAt: now })
+    .where(and(
+      eq(reminders.id, reminderId),
+      eq(reminders.status, "migrated"),
+      eq(reminders.version, version),
+      eq(reminders.armState, "pending"),
+    ))
+    .returning({ id: reminders.id });
+  return updated.length > 0;
 }
 
 export async function snoozeReminder(
@@ -1168,140 +1244,6 @@ async function recordReminderEvent(
   });
 }
 
-// ── Mixed-version wake adapter ─────────────────────────────────────────────
-
-export interface DeliverLegacyReminderWakeOptions extends ReminderServiceOptions {
-  catchup?: boolean;
-}
-
-/**
- * Transitional owner-only wake for daemon 1.0.14/1.0.15 fire_attempt frames.
- * New daemons mint a typed local Inbox item and never call this path. The
- * app-owned ingress adapter's capability/version gate is the sole
- * production caller.
- */
-export async function deliverLegacyReminderWake(
-  orchestrator: AgentOrchestrator,
-  row: ReminderRow,
-  opts: DeliverLegacyReminderWakeOptions = {},
-): Promise<boolean> {
-  try {
-    const wakeMessage = await buildLegacyReminderWakeMessage(row, opts);
-    if (!wakeMessage) return false;
-    await messageService.deliverSystemNoticeToAgent(
-      orchestrator,
-      row.ownerAgentId,
-      wakeMessage,
-      { transient: true, intrinsic: true },
-    );
-    return true;
-  } catch (err) {
-    console.error(`[reminderService] Failed to deliver legacy reminder wake for ${row.id}:`, err);
-    return false;
-  }
-}
-
-async function buildLegacyReminderWakeMessage(
-  row: ReminderRow,
-  opts: DeliverLegacyReminderWakeOptions,
-): Promise<{
-  channel_id: string;
-  channel_name: string;
-  channel_type: "channel" | "dm" | "thread" | "private" | "joint";
-  serverId: string;
-  content: string;
-  timestamp: string;
-} | null> {
-  const channelId = await resolveLegacyReminderWakeChannelId(row, opts);
-  if (!channelId) return null;
-  const channel = await channelService.getChannel(channelId);
-  if (!channel) return null;
-
-  const { content, additionalAgentContent } = await buildLegacyReminderWakeContent(row, opts);
-  const channelType = channel.type === "thread"
-    ? "thread"
-    : channel.type === "dm"
-      ? "dm"
-      : channel.type === "joint"
-        ? "joint"
-        : channel.type === "private"
-          ? "private"
-          : "channel";
-  return {
-    serverId: channel.serverId,
-    channel_id: channelId,
-    channel_name: channel.name,
-    channel_type: channelType,
-    content: additionalAgentContent ? `${content}\n${additionalAgentContent}` : content,
-    timestamp: getClock(opts).now().toISOString(),
-  };
-}
-
-async function resolveLegacyReminderWakeChannelId(
-  row: ReminderRow,
-  opts: DeliverLegacyReminderWakeOptions,
-): Promise<string | null> {
-  if (row.targetChannelId) return row.targetChannelId;
-  if (isOnboardingDay2Reminder(row)) return resolveOnboardingOwnerChannelId(row, opts);
-  if (!row.msgId) return null;
-  const [anchor] = await getExecutor(opts)
-    .select({ channelId: messages.channelId })
-    .from(messages)
-    .where(eq(messages.id, row.msgId));
-  return anchor?.channelId ?? null;
-}
-
-async function buildLegacyReminderWakeContent(
-  row: ReminderRow,
-  opts: DeliverLegacyReminderWakeOptions,
-): Promise<{ content: string; additionalAgentContent: string }> {
-  const prefix = opts.catchup
-    ? `🔔 Reminder #${row.id.slice(0, 8)} (catchup · ${formatReminderTypeTag(row)})`
-    : `🔔 Reminder #${row.id.slice(0, 8)} (${formatReminderTypeTag(row)})`;
-  const title = messageService.summarizeForSystemMessage(row.title);
-  const lines = [`${prefix} — "${title}"`];
-  if (isSupportedRecurrence(row.recurrence)) lines.push(`Next iteration: ${row.fireAt.toISOString()}`);
-
-  const explicitTargetRef = formatTopLevelChannelRef(await resolveReminderTargetChannel(row, opts));
-  if (explicitTargetRef) {
-    lines[0] = `${prefix} — ${explicitTargetRef} — "${title}"`;
-  } else if (row.msgId) {
-    const [serverRow] = await getExecutor(opts)
-      .select({ slug: servers.slug })
-      .from(servers)
-      .where(eq(servers.id, row.serverId));
-    const anchors = await resolveAnchors([row], {
-      serverSlug: serverRow?.slug ?? "",
-      appUrl: getConfiguredAppUrl(),
-    }, opts);
-    const anchor = anchors.get(row.id);
-    if (anchor?.msgRef) lines[0] = `${prefix} — ${anchor.msgRef} — "${title}"`;
-  }
-
-  const hints = [
-    buildLegacyOnboardingWakeHint(row),
-    isSupportedRecurrence(row.recurrence)
-      ? "(to snooze/update/cancel: raft reminder --help)"
-      : "(to snooze/cancel: raft reminder --help)",
-  ].filter((hint): hint is string => !!hint);
-  return { content: lines.join("\n"), additionalAgentContent: hints.join("\n") };
-}
-
-function buildLegacyOnboardingWakeHint(row: ReminderRow): string | null {
-  const payload = row.payload;
-  if (!payload || typeof payload !== "object") return null;
-  const candidate = payload as { kind?: unknown; timezone?: unknown };
-  if (candidate.kind !== "onboarding_d2_recap" || typeof candidate.timezone !== "string") return null;
-  const timezone = candidate.timezone.trim();
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: timezone }).format(0);
-  } catch {
-    return null;
-  }
-  if (!row.msgId) return null;
-  return `(target: post top-level in #${ONBOARDING_OWNER_CHANNEL_NAME}, never a thread or DM; owner timezone: ${timezone}; only after explicit yes run: raft reminder schedule --title "Daily recap" --repeat daily@10:00 --tz ${timezone} --channel #${ONBOARDING_OWNER_CHANNEL_NAME} --message-id ${row.msgId.slice(0, 8)}; no or no-answer creates nothing)`;
-}
-
 // ── Shape helpers ──────────────────────────────────────────────────────────
 
 export function toReminderJob(row: ReminderRow): ReminderJob {
@@ -1322,6 +1264,13 @@ interface PermalinkContext {
 }
 
 interface MessageAnchor {
+  /**
+   * The top-level channel the anchor is named by (the message's own, a
+   * thread's parent) when it is a joint's storage channel (a channel of a
+   * `joint_storage` server): never shown as it is, only by the recipient
+   * server's projection of it (projectJointAnchors).
+   */
+  storageChannelId: string | null;
   messageId: string;
   channelId: string;
   channelType: "channel" | "private" | "joint" | "dm" | "thread";
@@ -1352,6 +1301,8 @@ export async function resolveAnchors(
 
   const parentMessages = alias(messages, "parent_messages");
   const parentChannels = alias(channels, "parent_channels");
+  const channelServers = alias(servers, "channel_servers");
+  const parentChannelServers = alias(servers, "parent_channel_servers");
 
   const anchors = await db
     .select({
@@ -1365,18 +1316,27 @@ export async function resolveAnchors(
       parentChannelType: parentChannels.type,
       parentChannelName: parentChannels.name,
       parentChannelDeletedAt: parentChannels.deletedAt,
+      channelTaskId: channels.taskId,
+      channelServerKind: channelServers.kind,
+      parentChannelServerKind: parentChannelServers.kind,
     })
     .from(messages)
     .innerJoin(channels, eq(messages.channelId, channels.id))
+    .leftJoin(channelServers, eq(channelServers.id, channels.serverId))
     .leftJoin(parentMessages, eq(parentMessages.id, channels.parentMessageId))
     .leftJoin(parentChannels, eq(parentChannels.id, parentMessages.channelId))
+    .leftJoin(parentChannelServers, eq(parentChannelServers.id, parentChannels.serverId))
     .where(inArray(messages.id, msgIds));
 
   const byMsgId = new Map<string, MessageAnchor>();
   for (const a of anchors) {
     if (a.channelDeletedAt) continue;
     if (a.channelType === "thread" && a.parentChannelDeletedAt) continue;
+    const storageChannelId = a.channelType === "thread"
+      ? (a.parentChannelServerKind === "joint_storage" ? a.parentChannelId : null)
+      : (a.channelServerKind === "joint_storage" ? a.channelId : null);
     byMsgId.set(a.messageId, {
+      storageChannelId,
       messageId: a.messageId,
       channelId: a.channelId,
       channelType: a.channelType as "channel" | "private" | "joint" | "dm" | "thread",
@@ -1388,29 +1348,168 @@ export async function resolveAnchors(
     });
   }
 
+  const taskAnchors = await resolveTaskConversationAnchors(rows, anchors, db);
+  const jointAnchors = await projectJointAnchors(rows, byMsgId, db);
+  // Agent Lounges are named by their agent (`lounge:@agent`): one query for every anchor.
+  const loungeNames = await loungeAgentNames([
+    ...[...taskAnchors.values()].flatMap((anchor) => anchor.parent.type === "channel" ? [anchor.parent.id] : []),
+    ...[...byMsgId.values()].flatMap((anchor) => anchorLoungeCandidateId(anchor) ?? []),
+  ], db);
   for (const r of rows) {
     if (!r.msgId) continue;
-    const anchor = byMsgId.get(r.msgId);
+    const taskAnchor = taskAnchors.get(r.id);
+    if (taskAnchor) {
+      const taskLoungeName = taskAnchor.parent.type === "channel" ? loungeNames.get(taskAnchor.parent.id) : undefined;
+      result.set(r.id, {
+        msgRef: taskAnchor.parent.type === "dm"
+          ? `task #${taskAnchor.taskNumber}`
+          : taskLoungeName
+            ? formatRaftLoungeTaskRef(taskLoungeName, taskAnchor.taskNumber)
+            : formatRaftChannelTaskRef(taskAnchor.parent.name, taskAnchor.taskNumber),
+        msgPermalink: ctx.appUrl
+          ? `${ctx.appUrl.replace(/\/$/, "")}/s/${ctx.serverSlug}/${taskAnchor.parent.type === "dm" ? "dm" : "channel"}/${taskAnchor.parent.id}?${new URLSearchParams({
+            task: `${taskAnchor.parent.id}:task:${taskAnchor.taskId}`,
+            msg: r.msgId,
+          }).toString()}`
+          : null,
+      });
+      continue;
+    }
+    const stored = byMsgId.get(r.msgId);
+    // A joint's message by the recipient server's projection; none when that
+    // server has no active projection (never the storage channel's name or id).
+    const anchor = stored?.storageChannelId ? jointAnchors.get(r.id) : stored;
     if (!anchor) continue;
+    const anchorLoungeId = anchorLoungeCandidateId(anchor);
     result.set(r.id, {
-      msgRef: formatMsgRef(anchor, r.msgId),
+      msgRef: formatMsgRef(anchor, r.msgId, anchorLoungeId ? loungeNames.get(anchorLoungeId) : undefined),
       msgPermalink: formatMsgPermalink(anchor, r.msgId, ctx),
     });
   }
   return result;
 }
 
-function formatMsgRef(anchor: MessageAnchor, messageId: string): RaftTargetString {
+/**
+ * Anchors in a joint (their message, or a thread's parent, stored in the
+ * joint's storage channel) as the reminder's server has them: the storage
+ * channel replaced by that server's active projection of it (platform
+ * localConversationIds), its name and type; absent when the server has none.
+ * By reminder, since the projection is the reminder's server's. No query when
+ * no anchor is a joint's.
+ */
+async function projectJointAnchors(
+  rows: ReminderRow[],
+  byMsgId: ReadonlyMap<string, MessageAnchor>,
+  db: DatabaseExecutor,
+): Promise<Map<string, MessageAnchor>> {
+  const out = new Map<string, MessageAnchor>();
+  const storageIdsByServer = new Map<string, Set<string>>();
+  for (const r of rows) {
+    const storageChannelId = r.msgId ? byMsgId.get(r.msgId)?.storageChannelId : null;
+    if (!storageChannelId) continue;
+    const ids = storageIdsByServer.get(r.serverId) ?? new Set<string>();
+    ids.add(storageChannelId);
+    storageIdsByServer.set(r.serverId, ids);
+  }
+  if (storageIdsByServer.size === 0) return out;
+  const localByServer = new Map<string, Map<string, string>>();
+  for (const [serverId, ids] of storageIdsByServer) {
+    localByServer.set(serverId, await localConversationIds(serverId as ServerId, [...ids]));
+  }
+  const localIds = [...new Set([...localByServer.values()].flatMap((local) => [...local.values()]))];
+  const projections = localIds.length === 0 ? [] : await db
+    .select({ id: channels.id, name: channels.name, type: channels.type })
+    .from(channels)
+    .where(and(inArray(channels.id, localIds), isNull(channels.deletedAt)));
+  const projectionById = new Map(projections.map((projection) => [projection.id, projection]));
+  for (const r of rows) {
+    const anchor = r.msgId ? byMsgId.get(r.msgId) : undefined;
+    if (!anchor?.storageChannelId) continue;
+    const projection = projectionById.get(localByServer.get(r.serverId)?.get(anchor.storageChannelId) ?? "");
+    if (!projection) continue;
+    const type = projection.type as NonNullable<MessageAnchor["parentChannelType"]>;
+    out.set(r.id, anchor.channelType === "thread"
+      ? { ...anchor, parentChannelId: projection.id, parentChannelType: type, parentChannelName: projection.name }
+      : { ...anchor, channelId: projection.id, channelType: type, channelName: projection.name });
+  }
+  return out;
+}
+
+/**
+ * Task v2: reminders anchored on a message in a task conversation (a resource
+ * receipt's expiry follow-up) render as the task (`#channel:#7`, a DM task as
+ * `task #7`) and link to its dialog. The parent channel is the one the
+ * reminder's own target conversation hangs off (the owner server's face of a
+ * joint task), else the task's channel.
+ */
+async function resolveTaskConversationAnchors(
+  rows: ReminderRow[],
+  anchors: ReadonlyArray<{ messageId: string; channelType: string; channelTaskId: string | null; channelDeletedAt: Date | null }>,
+  db: DatabaseExecutor,
+): Promise<Map<string, { taskId: string; taskNumber: number; parent: { id: string; name: string; type: string } }>> {
+  const out = new Map<string, { taskId: string; taskNumber: number; parent: { id: string; name: string; type: string } }>();
+  const taskIdByMsg = new Map<string, string>();
+  for (const anchor of anchors) {
+    if (anchor.channelType === "task" && anchor.channelTaskId && !anchor.channelDeletedAt) taskIdByMsg.set(anchor.messageId, anchor.channelTaskId);
+  }
+  const taskRows = rows.filter((r) => r.msgId && taskIdByMsg.has(r.msgId));
+  if (taskRows.length === 0) return out;
+  const taskIds = [...new Set(taskRows.map((r) => taskIdByMsg.get(r.msgId!)!))];
+  const taskInfo = await db
+    .select({ id: tasks.id, taskNumber: tasks.taskNumber, channelId: tasks.channelId })
+    .from(tasks)
+    .where(inArray(tasks.id, taskIds));
+  const taskById = new Map(taskInfo.map((task) => [task.id, task]));
+  const targetIds = [...new Set(taskRows.map((r) => r.targetChannelId).filter((id): id is string => !!id))];
+  const targets = targetIds.length === 0 ? [] : await db
+    .select({ id: channels.id, type: channels.type, taskId: channels.taskId, parentChannelId: channels.parentChannelId })
+    .from(channels)
+    .where(inArray(channels.id, targetIds));
+  const targetById = new Map(targets.map((target) => [target.id, target]));
+  const parentIdByRow = new Map<string, string>();
+  for (const r of taskRows) {
+    const taskId = taskIdByMsg.get(r.msgId!)!;
+    const task = taskById.get(taskId);
+    if (!task) continue;
+    const target = r.targetChannelId ? targetById.get(r.targetChannelId) : undefined;
+    parentIdByRow.set(r.id, target?.type === "task" && target.taskId === taskId && target.parentChannelId
+      ? target.parentChannelId
+      : task.channelId);
+  }
+  const parentIds = [...new Set(parentIdByRow.values())];
+  const parents = parentIds.length === 0 ? [] : await db
+    .select({ id: channels.id, name: channels.name, type: channels.type, deletedAt: channels.deletedAt })
+    .from(channels)
+    .where(inArray(channels.id, parentIds));
+  const parentById = new Map(parents.filter((parent) => !parent.deletedAt).map((parent) => [parent.id, parent]));
+  for (const r of taskRows) {
+    const taskId = taskIdByMsg.get(r.msgId!)!;
+    const task = taskById.get(taskId);
+    const parent = parentById.get(parentIdByRow.get(r.id) ?? "");
+    if (!task || !parent) continue;
+    out.set(r.id, { taskId, taskNumber: task.taskNumber, parent: { id: parent.id, name: parent.name, type: parent.type } });
+  }
+  return out;
+}
+
+/** The channel that would make an anchor an Agent Lounge's: its own (a channel message) or its thread's parent. */
+function anchorLoungeCandidateId(anchor: MessageAnchor): string | null {
+  if (anchor.channelType === "channel") return anchor.channelId;
+  return anchor.channelType === "thread" && anchor.parentChannelType === "channel" ? anchor.parentChannelId : null;
+}
+
+/** `loungeAgentName`: the anchor is in an Agent Lounge (or a thread under one), addressed `lounge:@<name>`. */
+function formatMsgRef(anchor: MessageAnchor, messageId: string, loungeAgentName?: string): RaftTargetString {
   const shortId = messageId.slice(0, 8);
-  if ((anchor.channelType === "channel" || anchor.channelType === "private") && anchor.channelName) {
+  if (anchor.channelType === "channel" && loungeAgentName) return `lounge:@${loungeAgentName}:${shortId}`;
+  if ((anchor.channelType === "channel" || anchor.channelType === "private" || anchor.channelType === "joint") && anchor.channelName) {
     return `#${anchor.channelName}:${shortId}`;
   }
   if (anchor.channelType === "thread") {
     if (anchor.parentMessageId && anchor.parentChannelName) {
       const parentShortId = anchor.parentMessageId.slice(0, 8);
-      return anchor.parentChannelType === "dm"
-        ? `dm:@${anchor.parentChannelName}:${parentShortId}`
-        : `#${anchor.parentChannelName}:${parentShortId}`;
+      if (anchor.parentChannelType === "dm") return `dm:@${anchor.parentChannelName}:${parentShortId}`;
+      return loungeAgentName ? `lounge:@${loungeAgentName}:${parentShortId}` : `#${anchor.parentChannelName}:${parentShortId}`;
     }
     return `#thread:${shortId}`;
   }
@@ -1461,10 +1560,14 @@ export async function toReminderSummaries(
   };
   const anchors = await resolveAnchors(rows, ctx, opts);
   const targetChannels = await resolveReminderTargetChannels(rows, opts);
+  const targetLoungeNames = await loungeAgentNames(
+    [...targetChannels.values()].flatMap((channel) => channel?.type === "channel" ? [channel.id] : []),
+    db,
+  );
   return rows.map((r) => {
     const a = anchors.get(r.id) ?? { msgRef: null, msgPermalink: null };
     const targetChannel = targetChannels.get(r.id);
-    const targetRef = formatTopLevelChannelRef(targetChannel ?? null);
+    const targetRef = formatTopLevelChannelRef(targetChannel ?? null, targetChannel ? targetLoungeNames.get(targetChannel.id) : null);
     if (targetChannel && targetRef) {
       const base = ctx.appUrl?.replace(/\/$/, "");
       return {
@@ -1512,11 +1615,6 @@ function summarizeRecurrence(raw: unknown): ReminderSummary["recurrence"] {
     kind: raw.rule.kind,
     description: formatRecurrence(raw),
   };
-}
-
-function formatReminderTypeTag(row: ReminderRow): string {
-  if (!isSupportedRecurrence(row.recurrence)) return "one-time";
-  return `recurring · ${formatRecurrence(row.recurrence)}`;
 }
 
 export function toReminderEventSummaries(rows: ReminderEventRow[]): ReminderEventSummary[] {

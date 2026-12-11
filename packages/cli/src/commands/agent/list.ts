@@ -36,7 +36,7 @@ import {
 import { canInstallEnterToOpenUrl, installEnterToOpenUrl } from "../../core/browserHandoff";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
-import { cliError } from "../../core/errors";
+import { cliError, listedCliErrorCode, serverRefusalCode } from "../../core/errors";
 import { writeJson } from "../../core/renderer";
 
 interface ManageableAgent {
@@ -101,13 +101,13 @@ export const agentListCommand = defineCommand(
             const enterOpensBrowser = canInstallEnterToOpenUrl(ctx.io.stdin);
             writeDiagnostic(ctx.io, formatVerificationHandoff(action, { enterOpensBrowser }));
             if (enterOpensBrowser) {
-              cleanupEnterToOpen = installEnterToOpenUrl({ input: ctx.io.stdin, url: action.verificationUriComplete ?? action.verificationUri });
+              cleanupEnterToOpen = installEnterToOpenUrl({ input: ctx.io.stdin, url: action.verificationUri });
             }
           },
         });
       } catch (err) {
         if (err instanceof DeviceCodeLoginError) {
-          throw cliError(err.code, err.message, { cause: err });
+          throw cliError(listedCliErrorCode(err.code), err.message, { cause: err });
         }
         throw err;
       } finally {
@@ -132,7 +132,7 @@ export const agentListCommand = defineCommand(
           /* fall through */
         }
         throw cliError(
-          body?.code ?? `list_failed_${res.status}`,
+          serverRefusalCode(body?.code),
           body?.error ?? `Failed to list manageable agents (status ${res.status}).`,
         );
       }

@@ -7,7 +7,8 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { MockAgent, setGlobalDispatcher, getGlobalDispatcher } from "undici";
 
-import { AuthClient, ServersClient } from "./apiClient";
+import { AuthClient, DeviceAuthClient, ServersClient } from "./apiClient";
+import { COMPUTER_VERSION } from "./version";
 import { ComputerLifecycleClient } from "./localLifecycleIntents";
 
 const SERVER_ID = "11111111-1111-4111-8111-111111111111";
@@ -305,4 +306,34 @@ test("ServersClient.list: unknown string role remains visible for forward compat
       });
     },
   );
+});
+
+test("device authorize, poll and loopback redeem name the Computer, its version, OS and arch in the User-Agent", async () => {
+  const seen: Array<{ path: string | undefined; userAgent: string | undefined }> = [];
+  const server = createServer((req, res) => {
+    seen.push({ path: req.url, userAgent: req.headers["user-agent"] });
+    if (req.url === "/api/auth/device/authorize") {
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ deviceCode: "d", userCode: "U", verificationUri: "https://example.test/device", expiresIn: 600, interval: 5 }));
+      return;
+    }
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ code: "authorization_pending" }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as AddressInfo;
+  try {
+    const client = new DeviceAuthClient(`http://127.0.0.1:${address.port}`);
+    await client.authorize("raft-computer");
+    await client.token("d");
+    await client.redeemLoopback({ requestId: "r", code: "c", codeVerifier: "v" });
+    const expected = `raft-computer/${COMPUTER_VERSION} (${process.platform}; ${process.arch})`;
+    assert.deepEqual(seen, [
+      { path: "/api/auth/device/authorize", userAgent: expected },
+      { path: "/api/auth/device/token", userAgent: expected },
+      { path: "/api/auth/device/token", userAgent: expected },
+    ]);
+  } finally {
+    await new Promise<void>((resolve, reject) => { server.close((error) => error ? reject(error) : resolve()); });
+  }
 });

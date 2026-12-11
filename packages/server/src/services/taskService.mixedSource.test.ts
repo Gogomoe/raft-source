@@ -11,8 +11,9 @@ import { createChannel, addHuman } from "./channelService";
 import { createServer } from "./serverService";
 import * as messageService from "./messageService";
 import * as taskService from "./taskService";
+import { seedPreV2Tasks } from "../test/integration/preV2Task";
 
-const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
 /**
  * Source coverage after P3 closed the v1.4 compatibility window.
@@ -240,15 +241,18 @@ test("status filter cannot resurrect the suppressed twin of a backfilled task", 
   assert.equal(shadow.taskStatus, "todo", "P2 backfill leaves the legacy columns in place");
 });
 
-test("host message reads project the canonical task fields back on", async ({ app }) => {
+test("pre-v2 host message reads project the canonical task fields back on", async ({ app }) => {
   const { owner, channel } = await setupChannel("mixed-projection");
   const legacy = await seedLegacyMessageTask(channel.id, owner.id, "legacy task body", 1);
-  const { tasks: [native], hostMessages: [nativeHost] } = await taskService.createTasks(
+  const { tasks: [native], hostMessages: [nativeHost] } = await seedPreV2Tasks(
     channel.id,
     "user",
     owner.id,
     [{ title: "canonical task body" }],
   );
+  const { tasks: [v2Task] } = await taskService.createTasks(channel.id, "user", owner.id, [{ title: "task v2 task" }]);
+  assert.equal(v2Task!.conversationChannelId, null, "its conversation is created lazily, on first use");
+  assert.equal(v2Task!.conversationAnchored, true, "its discussion is its own conversation");
   await taskService.claimTask(native.id, "user", owner.id);
 
   // Stored truth: the host message row itself has no task columns.
@@ -259,6 +263,7 @@ test("host message reads project the canonical task fields back on", async ({ ap
   // renders `[task #N status=... @assignee]` from, for BOTH representations.
   const listed = await messageService.listMessages(channel.id, 50);
   const byId = new Map(listed.map((row) => [row.id, row]));
+  assert.equal(listed.some((row) => row.content === "task v2 task"), false, "a task v2 task is never a history row");
 
   const legacyRead = byId.get(legacy.id) as { taskStatus: string | null; taskNumber: number | null };
   assert.equal(legacyRead.taskStatus, "todo");
@@ -284,7 +289,7 @@ test("historical shapes in one channel: v0 orphan and v1.4 coexist, message-task
   // #2 message-task — state on messages.task_*, no tasks row
   const messageTask = await seedLegacyMessageTask(channel.id, owner.id, "message task", 2);
   // #3 v1.4 — tasks row + plain host message
-  const { tasks: [native], hostMessages: [nativeHost] } = await taskService.createTasks(
+  const { tasks: [native], hostMessages: [nativeHost] } = await seedPreV2Tasks(
     channel.id,
     "user",
     owner.id,
@@ -379,7 +384,7 @@ test("every lookup route resolves a v0 orphan to its canonical row", async ({ ap
 test("mutations only ever write the canonical table — the message side is never touched", async ({ app }) => {
   const { owner, channel } = await setupChannel("mixed-route");
   const legacy = await seedLegacyMessageTask(channel.id, owner.id, "legacy claim target", 1);
-  const { tasks: [native], hostMessages: [nativeHost] } = await taskService.createTasks(
+  const { tasks: [native], hostMessages: [nativeHost] } = await seedPreV2Tasks(
     channel.id,
     "user",
     owner.id,

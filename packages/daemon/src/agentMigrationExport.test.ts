@@ -1,9 +1,19 @@
 import assert from "node:assert/strict";
+import { MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT } from "@botiverse/raft-shared";
 import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  AGENT_MIGRATION_IGNORE_MAX_PATTERN_LINES,
+  AGENT_MIGRATION_IGNORE_MAX_SEGMENT_CHARS,
+  AGENT_MIGRATION_IGNORE_MAX_SEGMENT_STARS,
+  agentMigrationIgnorePatternMatches,
   listAgentMigrationWorkspace,
+  parseAgentMigrationIgnoreLine,
+  readAgentMigrationAgentIgnoreLinesNotApplied,
+  readAgentMigrationTopLevelSkip,
+  readAgentMigrationWalkSkip,
+  startMeasuringAgentMigrationIgnoredEntries,
   normalizeAgentMigrationSymlinkTarget,
   summarizeAgentMigrationTransfer,
 } from "./agentMigrationExport";
@@ -195,8 +205,8 @@ test(".raftmigrateignore excludes listed paths with their size, but never MEMORY
     const listing = await listWorkspace(workspace);
     assert.deepEqual([...listing.listed].sort(), [".raftmigrateignore", "MEMORY.md", "keep.txt", "notes/domain.md"]);
     assert.deepEqual(listing.excludedIgnored, [
-      { path: "cache.sqlite", reason: "raftmigrateignore", fileCount: 1, sizeBytes: 50 },
-      { path: "datasets", reason: "raftmigrateignore", fileCount: 2, sizeBytes: 1000 },
+      { path: "cache.sqlite", reason: "raftmigrateignore", source: "legacyFile", wildcard: false, fileCount: 1, sizeBytes: 50 },
+      { path: "datasets", reason: "raftmigrateignore", source: "legacyFile", wildcard: false, fileCount: 2, sizeBytes: 1000 },
     ]);
 
     const summary = summarize(listing);
@@ -207,9 +217,152 @@ test(".raftmigrateignore excludes listed paths with their size, but never MEMORY
       largest: [{ path: "datasets", bytes: 1000 }, { path: "cache.sqlite", bytes: 50 }],
     });
     assert.equal(JSON.stringify(summary).includes(workspace), false);
+    // Without the Server's capability the summary is exactly the old one.
+    assert.equal("excludedIgnoredBySource" in summary, false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("measuring ignored paths stops at one shared bound, while every ignored file stays excluded", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-ignore-bound");
+  try {
+    for (const dir of ["a", "b"]) {
+      mkdirSync(path.join(workspace, dir), { recursive: true });
+      // Each source alone holds more than half the bound (Tenny).
+      for (let i = 0; i < 8; i += 1) writeFileSync(path.join(workspace, dir, `f${i}`), "x");
+    }
+    writeFileSync(path.join(workspace, "keep.txt"), "keep\n");
+    writeFileSync(path.join(workspace, ".raftmigrateignore"), "a/\nb/\n");
+    const listed: string[] = [];
+    const listing = await listAgentMigrationWorkspace({
+      workspacePath: workspace,
+      onEntry: (relativePath) => { listed.push(relativePath); },
+      ignoredFileMeasureLimit: 10,
+    });
+    // Only the measuring stops: nothing under a/ or b/ is listed for the bundle.
+    assert.deepEqual([...listed].sort(), [".raftmigrateignore", "keep.txt"]);
+    const counted = listing.excludedIgnored.reduce((total, entry) => total + entry.fileCount, 0);
+    assert.equal(counted, 10, "one total across both paths, not 10 each");
+    assert.deepEqual(listing.excludedIgnored.map((entry) => entry.path), ["a", "b"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a walk that does not measure records ignored paths at zero, and sizing them apart gives the measuring walk's totals", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-ignore-apart");
+  try {
+    mkdirSync(path.join(workspace, "repo", "datasets", "pkg"), { recursive: true });
+    writeFileSync(path.join(workspace, "repo", "datasets", "pkg", "index.js"), "12345");
+    writeFileSync(path.join(workspace, "repo", "datasets", "pkg", "lib.js"), "123");
+    mkdirSync(path.join(workspace, "scratch"), { recursive: true });
+    writeFileSync(path.join(workspace, "scratch", "big.log"), "1234567");
+    writeFileSync(path.join(workspace, "keep.txt"), "keep\n");
+    writeFileSync(path.join(workspace, ".raftbackupignore"), "**/datasets\nscratch\n");
+
+    const measuredInWalk = await listWorkspace(workspace);
+    const listed: string[] = [];
+    const scanned: number[] = [];
+    const unmeasured = await listAgentMigrationWorkspace({
+      workspacePath: workspace,
+      measureIgnored: false,
+      onEntry: (relativePath) => { listed.push(relativePath); },
+      onProgress: (progress) => { scanned.push(progress.files); },
+    });
+    assert.deepEqual([...listed].sort(), [...measuredInWalk.listed].sort());
+    assert.deepEqual(scanned, [], "no ignored file is visited by the walk");
+    assert.deepEqual(
+      unmeasured.excludedIgnored,
+      measuredInWalk.excludedIgnored.map((entry) => ({ ...entry, fileCount: 0, sizeBytes: 0 })),
+    );
+
+    const measuring = startMeasuringAgentMigrationIgnoredEntries({
+      workspacePath: workspace,
+      excludedIgnored: unmeasured.excludedIgnored,
+    });
+    await measuring.finished;
+    const { entries: measured, complete } = measuring.snapshot();
+    assert.equal(complete, true);
+    assert.deepEqual(measured, measuredInWalk.excludedIgnored);
+    assert.deepEqual(measured.map(({ path: entryPath, fileCount, sizeBytes }) => ({ entryPath, fileCount, sizeBytes })), [
+      { entryPath: "repo/datasets", fileCount: 2, sizeBytes: 8 },
+      { entryPath: "scratch", fileCount: 1, sizeBytes: 7 },
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("sizing ignored paths apart keeps the one shared bound, and stops at once when told to", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-ignore-apart-bound");
+  try {
+    for (const dir of ["a", "b"]) {
+      mkdirSync(path.join(workspace, dir), { recursive: true });
+      for (let i = 0; i < 8; i += 1) writeFileSync(path.join(workspace, dir, `f${i}`), "x");
+    }
+    writeFileSync(path.join(workspace, ".raftmigrateignore"), "a/\nb/\n");
+    const { excludedIgnored } = await listAgentMigrationWorkspace({
+      workspacePath: workspace,
+      measureIgnored: false,
+      onEntry: () => undefined,
+    });
+
+    const bounded = startMeasuringAgentMigrationIgnoredEntries({
+      workspacePath: workspace,
+      excludedIgnored,
+      ignoredFileMeasureLimit: 10,
+    });
+    await bounded.finished;
+    assert.deepEqual(bounded.snapshot().entries.map((entry) => entry.fileCount), [8, 2]);
+    assert.equal(bounded.snapshot().complete, false, "cut at the bound: a lower bound");
+
+    const stop = new AbortController();
+    const stopped = startMeasuringAgentMigrationIgnoredEntries({
+      workspacePath: workspace,
+      excludedIgnored,
+      signal: stop.signal,
+    });
+    stop.abort();
+    // Read at once, without waiting for the measuring to settle.
+    assert.deepEqual(stopped.snapshot(), { entries: excludedIgnored, complete: false });
+    await stopped.finished;
+    assert.deepEqual(stopped.snapshot(), { entries: excludedIgnored, complete: false }, "nothing counted after the stop");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the summary marks ignored totals partial only when asked, and never without ignored paths", () => {
+  const base = {
+    includedFileCount: 1,
+    includedBytes: 1,
+    memoryMdPresent: false,
+    notesPresent: false,
+    excludedRegenerable: [],
+  };
+  const ignored = [{ path: "a", reason: "raftmigrateignore" as const, source: "agentFile" as const, wildcard: false, fileCount: 1, sizeBytes: 1 }];
+  assert.equal(summarizeAgentMigrationTransfer({ ...base, excludedIgnored: ignored, ignoredPartial: true }).excludedIgnoredPartial, true);
+  assert.equal("excludedIgnoredPartial" in summarizeAgentMigrationTransfer({ ...base, excludedIgnored: ignored }), false);
+  assert.equal("excludedIgnoredPartial" in summarizeAgentMigrationTransfer({ ...base, excludedIgnored: [], ignoredPartial: true }), false);
+});
+
+test("the summary never reports more ignored files than its bound, so a strict server still accepts it", () => {
+  const summary = summarizeAgentMigrationTransfer({
+    includedFileCount: 1,
+    includedBytes: 0,
+    memoryMdPresent: true,
+    notesPresent: false,
+    excludedRegenerable: [],
+    excludedIgnored: [
+      { path: "a", reason: "raftmigrateignore", fileCount: MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT - 1, sizeBytes: 1 },
+      { path: "b", reason: "raftmigrateignore", fileCount: 5, sizeBytes: 1 },
+    ],
+  });
+  assert.equal(summary.excludedIgnored?.fileCount, MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT);
 });
 
 test(".raftmigrateignore never excludes .raft/activity, its parents, or anything inside it", async () => {
@@ -233,7 +386,7 @@ test(".raftmigrateignore never excludes .raft/activity, its parents, or anything
     const listing = await listWorkspace(workspace);
     assert.deepEqual([...listing.listed].sort(), [".raft/activity/1-1-s.jsonl", ".raftmigrateignore"]);
     assert.deepEqual(listing.excludedIgnored, [
-      { path: ".raft/scratch", reason: "raftmigrateignore", fileCount: 1, sizeBytes: 10 },
+      { path: ".raft/scratch", reason: "raftmigrateignore", source: "legacyFile", wildcard: false, fileCount: 1, sizeBytes: 10 },
     ]);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -254,3 +407,687 @@ test("a summary without ignored paths omits excludedIgnored so older servers sti
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+function writeTree(workspace: string, files: Record<string, string>): void {
+  for (const [relativePath, content] of Object.entries(files)) {
+    mkdirSync(path.dirname(path.join(workspace, relativePath)), { recursive: true });
+    writeFileSync(path.join(workspace, relativePath), content);
+  }
+}
+
+function ignoredBySource(listing: Awaited<ReturnType<typeof listWorkspace>>) {
+  return listing.excludedIgnored.map(({ path: entryPath, source, wildcard }) => ({ path: entryPath, source, wildcard }));
+}
+
+test("the three ignore files are united, and a path listed in several counts once, for the first in user > agent > legacy", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-union");
+  try {
+    writeTree(workspace, {
+      "MEMORY.md": "memory\n",
+      "keep.txt": "keep\n",
+      "agent-only/a": "a".repeat(10),
+      "legacy-only/b": "b".repeat(20),
+      "user-only/c": "c".repeat(30),
+      "shared-all/d": "d".repeat(40),
+      "agent-legacy/e": "e".repeat(50),
+      ".raftbackupignore": "agent-only\nshared-all\nagent-legacy\n",
+      ".raftmigrateignore": "legacy-only\nshared-all\nagent-legacy\n",
+      ".raftbackupignore.user": "# added by Raft for alice at 2026-11-04T00:00:00Z\nuser-only\nshared-all\n",
+    });
+    const listing = await listWorkspace(workspace);
+    assert.deepEqual([...listing.listed].sort(), [".raftbackupignore", ".raftbackupignore.user", ".raftmigrateignore", "MEMORY.md", "keep.txt"]);
+    assert.deepEqual(ignoredBySource(listing), [
+      { path: "agent-legacy", source: "agentFile", wildcard: false },
+      { path: "agent-only", source: "agentFile", wildcard: false },
+      { path: "legacy-only", source: "legacyFile", wildcard: false },
+      { path: "shared-all", source: "userFile", wildcard: false },
+      { path: "user-only", source: "userFile", wildcard: false },
+    ]);
+    const summary = summarizeAgentMigrationTransfer({
+      includedFileCount: listing.listed.length,
+      includedBytes: 0,
+      memoryMdPresent: true,
+      notesPresent: false,
+      excludedRegenerable: listing.excludedRegenerable,
+      excludedIgnored: listing.excludedIgnored,
+      reportIgnoredBySource: true,
+    });
+    assert.deepEqual(summary.excludedIgnoredBySource, {
+      userFile: { count: 2, fileCount: 2, bytes: 70 },
+      agentFile: { count: 2, fileCount: 2, bytes: 60 },
+      legacyFile: { count: 1, fileCount: 1, bytes: 20 },
+      wildcard: { count: 0, fileCount: 0, bytes: 0 },
+    });
+    assert.deepEqual(
+      { count: summary.excludedIgnored?.count, fileCount: summary.excludedIgnored?.fileCount, bytes: summary.excludedIgnored?.bytes },
+      { count: 5, fileCount: 5, bytes: 150 },
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("**/<name> excludes directories of that name at any depth, never files; other pattern lines apply, unsupported ones are reported", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-wildcard");
+  try {
+    writeTree(workspace, {
+      "repos/a/checkout/x.txt": "x".repeat(5),
+      "repos/b/deep/er/checkout/y.txt": "y".repeat(7),
+      "checkout/z.txt": "z",
+      // A file named like the wildcard is not a directory: it moves.
+      "notes/checkout": "file\n",
+      "logs/run.log": "log\n",
+      "logs/keep/run.log": "log\n",
+      "tmpdata/t.bin": "t",
+      ".raftbackupignore": [
+        "**/checkout/",
+        "**/*.log",
+        "**/logs/keep",
+        "logs/**/run.log",
+        "**/tmp*",
+        "**/",
+        "**/..",
+        "**",
+        "",
+      ].join("\n"),
+    });
+    // A symlink named like the wildcard is not matched either.
+    mkdirSync(path.join(workspace, "links"), { recursive: true });
+    symlinkSync(path.join(workspace, "repos", "a"), path.join(workspace, "links", "checkout"));
+    const listing = await listWorkspace(workspace);
+    assert.deepEqual([...listing.listed].sort(), [
+      ".raftbackupignore",
+      "links/checkout",
+      "notes/checkout",
+    ]);
+    const ignored = (entryPath: string, fileCount: number, sizeBytes: number) =>
+      ({ path: entryPath, reason: "raftmigrateignore", source: "agentFile", wildcard: true, fileCount, sizeBytes });
+    assert.deepEqual(listing.excludedIgnored, [
+      ignored("checkout", 1, 1),
+      ignored("logs/keep", 1, 4),
+      ignored("logs/run.log", 1, 4),
+      ignored("repos/a/checkout", 1, 5),
+      ignored("repos/b/deep/er/checkout", 1, 7),
+      ignored("tmpdata", 1, 1),
+    ]);
+    assert.deepEqual(listing.ignoreLinesNotApplied, [
+      { source: "agentFile", line: "logs/**/run.log", reason: "pattern" },
+      { source: "agentFile", line: "**/", reason: "too_broad" },
+      { source: "agentFile", line: "**/..", reason: "unsafe" },
+      { source: "agentFile", line: "**", reason: "too_broad" },
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an exact line outranks a wildcard from the same or a later file; an earlier file's wildcard outranks a later exact line", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-wildcard-precedence");
+  try {
+    writeTree(workspace, {
+      "a/cache/1": "1",
+      "b/cache/2": "22",
+      "c/cache/3": "333",
+      ".raftbackupignore": "**/cache\na/cache\n",
+      ".raftmigrateignore": "b/cache\n",
+      ".raftbackupignore.user": "c/cache\n",
+    });
+    const listing = await listWorkspace(workspace);
+    assert.deepEqual(ignoredBySource(listing), [
+      { path: "a/cache", source: "agentFile", wildcard: false },
+      { path: "b/cache", source: "agentFile", wildcard: true },
+      { path: "c/cache", source: "userFile", wildcard: false },
+    ]);
+    const summary = summarizeAgentMigrationTransfer({
+      includedFileCount: listing.listed.length,
+      includedBytes: 0,
+      memoryMdPresent: false,
+      notesPresent: false,
+      excludedRegenerable: [],
+      excludedIgnored: listing.excludedIgnored,
+      reportIgnoredBySource: true,
+    });
+    assert.deepEqual(summary.excludedIgnoredBySource, {
+      userFile: { count: 1, fileCount: 1, bytes: 3 },
+      agentFile: { count: 2, fileCount: 2, bytes: 3 },
+      legacyFile: { count: 0, fileCount: 0, bytes: 0 },
+      wildcard: { count: 1, fileCount: 1, bytes: 2 },
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("no ignore line, exact or wildcard, in any file excludes MEMORY.md, notes/, an ignore file, or .raft/activity and its parents", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-forced-keeps");
+  const lines = [
+    "MEMORY.md",
+    ".raftbackupignore",
+    ".raftmigrateignore",
+    ".raftbackupignore.user",
+    ".raft",
+    ".raft/activity",
+    "notes",
+    "./notes/",
+    "notes/domain.md",
+    "**/MEMORY.md",
+    "**/notes",
+    "**/.raftbackupignore.user",
+    "**/.raft",
+    "**/activity",
+    "",
+  ].join("\n");
+  try {
+    writeTree(workspace, {
+      "MEMORY.md": "memory\n",
+      "notes/domain.md": "notes\n",
+      ".raft/activity/1-1-s.jsonl": "{}\n",
+      // Only the root .raft and notes are protected; nested ones are the agent's call.
+      "sub/.raft/x": "x",
+      "sub/notes/z": "z",
+      "sub/activity/y": "y",
+      ".raftbackupignore": lines,
+      ".raftmigrateignore": lines,
+      ".raftbackupignore.user": lines,
+    });
+    const listing = await listWorkspace(workspace);
+    assert.deepEqual([...listing.listed].sort(), [
+      ".raft/activity/1-1-s.jsonl",
+      ".raftbackupignore",
+      ".raftbackupignore.user",
+      ".raftmigrateignore",
+      "MEMORY.md",
+      "notes/domain.md",
+    ]);
+    assert.deepEqual(ignoredBySource(listing), [
+      { path: "sub/.raft", source: "userFile", wildcard: true },
+      { path: "sub/activity", source: "userFile", wildcard: true },
+      { path: "sub/notes", source: "userFile", wildcard: true },
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("two sources over the shared measuring bound: the per-source counts add up to the bounded total", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-sources-bound");
+  try {
+    for (const dir of ["a", "b"]) {
+      mkdirSync(path.join(workspace, dir), { recursive: true });
+      for (let i = 0; i < 8; i += 1) writeFileSync(path.join(workspace, dir, `f${i}`), "x");
+    }
+    writeFileSync(path.join(workspace, ".raftbackupignore.user"), "a\n");
+    writeFileSync(path.join(workspace, ".raftbackupignore"), "**/b\n");
+    const listed: string[] = [];
+    const listing = await listAgentMigrationWorkspace({
+      workspacePath: workspace,
+      onEntry: (relativePath) => { listed.push(relativePath); },
+      ignoredFileMeasureLimit: 10,
+    });
+    assert.deepEqual([...listed].sort(), [".raftbackupignore", ".raftbackupignore.user"]);
+    const summary = summarizeAgentMigrationTransfer({
+      includedFileCount: listed.length,
+      includedBytes: 0,
+      memoryMdPresent: false,
+      notesPresent: false,
+      excludedRegenerable: [],
+      excludedIgnored: listing.excludedIgnored,
+      reportIgnoredBySource: true,
+    });
+    assert.equal(summary.excludedIgnored?.fileCount, 10);
+    assert.deepEqual(summary.excludedIgnoredBySource, {
+      userFile: { count: 1, fileCount: 8, bytes: 8 },
+      agentFile: { count: 1, fileCount: 2, bytes: 2 },
+      legacyFile: { count: 0, fileCount: 0, bytes: 0 },
+      wildcard: { count: 1, fileCount: 2, bytes: 2 },
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("per-source counts are clamped with the total at the summary bound, so a strict server accepts them", () => {
+  const summary = summarizeAgentMigrationTransfer({
+    includedFileCount: 1,
+    includedBytes: 0,
+    memoryMdPresent: true,
+    notesPresent: false,
+    excludedRegenerable: [],
+    excludedIgnored: [
+      { path: "a", reason: "raftmigrateignore", source: "agentFile", wildcard: true, fileCount: MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT - 1, sizeBytes: 1 },
+      { path: "b", reason: "raftmigrateignore", source: "userFile", wildcard: false, fileCount: 5, sizeBytes: 1 },
+    ],
+    reportIgnoredBySource: true,
+  });
+  assert.equal(summary.excludedIgnored?.fileCount, MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT);
+  assert.deepEqual(summary.excludedIgnoredBySource, {
+    userFile: { count: 1, fileCount: 5, bytes: 1 },
+    agentFile: { count: 1, fileCount: MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT - 5, bytes: 1 },
+    legacyFile: { count: 0, fileCount: 0, bytes: 0 },
+    wildcard: { count: 1, fileCount: MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT - 5, bytes: 1 },
+  });
+});
+
+test("excludedIgnoredBySource is reported only when asked, and never without ignored paths", () => {
+  const base = {
+    includedFileCount: 1,
+    includedBytes: 0,
+    memoryMdPresent: true,
+    notesPresent: false,
+    excludedRegenerable: [],
+  };
+  const ignored = [{ path: "a", reason: "raftmigrateignore" as const, source: "agentFile" as const, wildcard: false, fileCount: 1, sizeBytes: 1 }];
+  assert.equal("excludedIgnoredBySource" in summarizeAgentMigrationTransfer({ ...base, excludedIgnored: ignored }), false);
+  assert.equal("excludedIgnoredBySource" in summarizeAgentMigrationTransfer({ ...base, excludedIgnored: ignored, reportIgnoredBySource: false }), false);
+  assert.equal("excludedIgnoredBySource" in summarizeAgentMigrationTransfer({ ...base, excludedIgnored: ignored, reportIgnoredBySource: true }), true);
+  const none = summarizeAgentMigrationTransfer({ ...base, excludedIgnored: [], reportIgnoredBySource: true });
+  assert.equal("excludedIgnored" in none, false);
+  assert.equal("excludedIgnoredBySource" in none, false);
+});
+
+test("a **/<name> line in .raftmigrateignore is skipped like any pattern: older Computers read only that file, exact paths only", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-legacy-wildcard");
+  try {
+    writeTree(workspace, {
+      "repo/.git/HEAD": "ref\n",
+      "repo/src/a.ts": "a\n",
+      "other/.git/config": "c\n",
+      "scratch/s": "s",
+      ".raftmigrateignore": "**/.git\n**/scratch\n",
+    });
+    const listing = await listWorkspace(workspace);
+    assert.deepEqual([...listing.listed].sort(), [
+      ".raftmigrateignore",
+      "other/.git/config",
+      "repo/.git/HEAD",
+      "repo/src/a.ts",
+      "scratch/s",
+    ]);
+    assert.deepEqual(listing.excludedIgnored, []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("**/<name> naming a built-in regenerable directory leaves it a built-in exclusion; an exact line still ignores it", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-wildcard-builtin");
+  try {
+    writeTree(workspace, {
+      "node_modules/a/index.js": "a".repeat(10),
+      "pkg/node_modules/b/index.js": "b".repeat(20),
+      "web/node_modules/c/index.js": "c".repeat(30),
+      "repo/checkout/x": "x".repeat(4),
+      ".raftbackupignore": "**/node_modules\n**/checkout\nweb/node_modules\n",
+      ".raftbackupignore.user": "**/node_modules\n",
+    });
+    const listing = await listWorkspace(workspace);
+    assert.deepEqual([...listing.listed].sort(), [".raftbackupignore", ".raftbackupignore.user"]);
+    assert.deepEqual(listing.excludedRegenerable.map((entry) => entry.path), ["node_modules", "pkg/node_modules"]);
+    assert.deepEqual(listing.excludedIgnored, [
+      { path: "repo/checkout", reason: "raftmigrateignore", source: "agentFile", wildcard: true, fileCount: 1, sizeBytes: 4 },
+      { path: "web/node_modules", reason: "raftmigrateignore", source: "agentFile", wildcard: false, fileCount: 1, sizeBytes: 30 },
+    ]);
+    const summary = summarizeAgentMigrationTransfer({
+      includedFileCount: listing.listed.length,
+      includedBytes: 0,
+      memoryMdPresent: false,
+      notesPresent: false,
+      excludedRegenerable: listing.excludedRegenerable,
+      excludedIgnored: listing.excludedIgnored,
+      reportIgnoredBySource: true,
+    });
+    assert.equal(summary.excludedRegenerableByCategory.thirdPartyDependencies, 2);
+    assert.deepEqual(summary.excludedIgnored, {
+      count: 2,
+      fileCount: 2,
+      bytes: 34,
+      largest: [{ path: "web/node_modules", bytes: 30 }, { path: "repo/checkout", bytes: 4 }],
+    });
+    assert.deepEqual(summary.excludedIgnoredBySource, {
+      userFile: { count: 0, fileCount: 0, bytes: 0 },
+      agentFile: { count: 2, fileCount: 2, bytes: 34 },
+      legacyFile: { count: 0, fileCount: 0, bytes: 0 },
+      wildcard: { count: 1, fileCount: 1, bytes: 4 },
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// #27 (IT-hetzer-host, Kirby's workspace): these lines were all dropped without a word.
+test("#27: Kirby's pattern lines now apply: **/a/b at any depth (files too), work/x/* and wt-*/ at their depth", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-kirby");
+  try {
+    writeTree(workspace, {
+      "MEMORY.md": "memory\n",
+      "repo/packages/server/drizzle/0001.sql": "x".repeat(10),
+      "wt-a/packages/server/drizzle/0001.sql": "y".repeat(3),
+      // A file at the suffix is matched too (multi-segment: specific enough).
+      "other/packages/server/drizzle": "file",
+      // Not the whole suffix: moves.
+      "repo/server/drizzle/keep.sql": "k",
+      "work/x/a.bin": "a",
+      "work/x/sub/b.bin": "bb",
+      "work/x.txt": "moves",
+      "work/y/a.bin": "moves",
+      "wt-a/notes.md": "wt",
+      "wt-b/f": "wt",
+      "wt-c": "a file is not matched by wt-*/",
+      "deep/wt-d/f": "anchored: only at the root",
+      ".raftbackupignore": ["**/packages/server/drizzle", "work/x/*", "wt-*/"].join("\n"),
+    });
+    const listing = await listWorkspace(workspace);
+    assert.deepEqual([...listing.listed].sort(), [
+      ".raftbackupignore",
+      "MEMORY.md",
+      "deep/wt-d/f",
+      "repo/server/drizzle/keep.sql",
+      "work/x.txt",
+      "work/y/a.bin",
+      "wt-c",
+    ]);
+    assert.deepEqual(ignoredBySource(listing), [
+      { path: "other/packages/server/drizzle", source: "agentFile", wildcard: true },
+      { path: "repo/packages/server/drizzle", source: "agentFile", wildcard: true },
+      { path: "work/x/a.bin", source: "agentFile", wildcard: true },
+      { path: "work/x/sub", source: "agentFile", wildcard: true },
+      { path: "wt-a", source: "agentFile", wildcard: true },
+      { path: "wt-b", source: "agentFile", wildcard: true },
+    ]);
+    assert.deepEqual(listing.ignoreLinesNotApplied, []);
+    // The Cleaner reads the same rules.
+    const skip = await readAgentMigrationTopLevelSkip(workspace);
+    assert.equal(skip("wt-z"), true);
+    assert.equal(skip("work"), false);
+    const walkSkip = await readAgentMigrationWalkSkip(workspace);
+    assert.equal(walkSkip("a/b/packages/server/drizzle", false), true);
+    assert.equal(walkSkip("work/x/anything", true), true);
+    assert.equal(walkSkip("work/x/a/b", true), false, "* never crosses /");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#27: no pattern line ever excludes MEMORY.md, notes/, the ignore files or .raft/activity", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-protected");
+  try {
+    writeTree(workspace, {
+      "MEMORY.md": "memory\n",
+      "MEMORY.mdx": "not protected",
+      "notes/a.md": "note",
+      "notes/sub/b.md": "note",
+      ".raft/activity/log.jsonl": "activity",
+      ".raft/cache/c.bin": "cache",
+      "proj/notes/n.md": "a notes/ deeper down is the agent's call",
+      ".raftbackupignore": [
+        "M*",
+        "MEMORY.m?",
+        ".raftbackupignor?",
+        ".raft/activit?",
+        ".raf?",
+        "*.md",
+        "n*",
+        "notes/*",
+        "notes/**",
+        "**/notes",
+        "**/notes/*",
+        "**/sub/b.md",
+        ".raft*",
+        ".raft/*",
+        "**/activity",
+        "**/.raft/activity",
+        "?????",
+        "*/*",
+        "**/*",
+      ].join("\n"),
+    });
+    writeFileSync(path.join(workspace, ".raftmigrateignore"), "# legacy\n");
+    const listing = await listWorkspace(workspace);
+    const excluded = listing.excludedIgnored.map((entry) => entry.path);
+    for (const protectedPath of ["MEMORY.md", "notes", "notes/a.md", "notes/sub", "notes/sub/b.md", ".raft", ".raft/activity", ".raftbackupignore", ".raftmigrateignore"]) {
+      assert.equal(excluded.includes(protectedPath), false, protectedPath);
+    }
+    for (const moved of ["MEMORY.md", "notes/a.md", "notes/sub/b.md", ".raft/activity/log.jsonl", ".raftbackupignore", ".raftmigrateignore"]) {
+      assert.equal(listing.listed.includes(moved), true, moved);
+    }
+    // What is not protected is left out as written.
+    assert.deepEqual(excluded.sort(), [".raft/cache", "MEMORY.mdx", "proj/notes"]);
+    assert.deepEqual(listing.ignoreLinesNotApplied, [
+      // No `*`, and matching only what always moves (or a parent of it): reported, not a silent no-op.
+      { source: "agentFile", line: "MEMORY.m?", reason: "always_moved" },
+      { source: "agentFile", line: ".raftbackupignor?", reason: "always_moved" },
+      { source: "agentFile", line: ".raft/activit?", reason: "always_moved" },
+      { source: "agentFile", line: ".raf?", reason: "always_moved" },
+      { source: "agentFile", line: "notes/*", reason: "always_moved" },
+      { source: "agentFile", line: "notes/**", reason: "always_moved" },
+      { source: "agentFile", line: "?????", reason: "too_broad" },
+      { source: "agentFile", line: "*/*", reason: "too_broad" },
+      { source: "agentFile", line: "**/*", reason: "too_broad" },
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#27: unsupported lines are reported, never applied; .raftmigrateignore stays exact-only", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-unsupported");
+  try {
+    writeTree(workspace, {
+      "data/a/x": "x",
+      "build-1/x": "x",
+      "logs/a.log": "x",
+      ".raftbackupignore": ["data/[ab]", "!keep", "a/**/b", "dir\\*.txt", "../out/*", "/abs/*", "# comment", "", "build-*/", "build-*/"].join("\n"),
+      ".raftmigrateignore": ["**/logs", "*.log", "logs/*", "data"].join("\n"),
+    });
+    const listing = await listWorkspace(workspace);
+    assert.deepEqual(ignoredBySource(listing), [
+      { path: "build-1", source: "agentFile", wildcard: true },
+      { path: "data", source: "legacyFile", wildcard: false },
+    ]);
+    assert.deepEqual(listing.ignoreLinesNotApplied, [
+      { source: "agentFile", line: "data/[ab]", reason: "pattern" },
+      { source: "agentFile", line: "!keep", reason: "pattern" },
+      { source: "agentFile", line: "a/**/b", reason: "pattern" },
+      { source: "agentFile", line: "dir\\*.txt", reason: "pattern" },
+      { source: "agentFile", line: "../out/*", reason: "unsafe" },
+      { source: "agentFile", line: "/abs/*", reason: "unsafe" },
+      { source: "legacyFile", line: "**/logs", reason: "pattern" },
+      { source: "legacyFile", line: "*.log", reason: "pattern" },
+      { source: "legacyFile", line: "logs/*", reason: "pattern" },
+    ]);
+    // The Cleaner names only the agent's own files' lines.
+    writeFileSync(path.join(workspace, ".raftbackupignore.user"), "*\n");
+    const forCleaner = await readAgentMigrationAgentIgnoreLinesNotApplied(workspace);
+    assert.equal(forCleaner.length, 9);
+    assert.equal(forCleaner.some((entry) => entry.source === "userFile"), false);
+    assert.deepEqual((await listWorkspace(workspace)).ignoreLinesNotApplied[0], { source: "userFile", line: "*", reason: "too_broad" });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#27: past the pattern-line cap of a file the rest are reported as limit", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-limit");
+  try {
+    const lines = Array.from({ length: AGENT_MIGRATION_IGNORE_MAX_PATTERN_LINES + 2 }, (_, i) => `dir-${i}-*`);
+    writeTree(workspace, {
+      [`dir-${AGENT_MIGRATION_IGNORE_MAX_PATTERN_LINES - 1}-x/f`]: "applied",
+      [`dir-${AGENT_MIGRATION_IGNORE_MAX_PATTERN_LINES}-x/f`]: "past the cap: moves",
+      // Exact paths and **/<name> lines do not count against the cap.
+      "exact/f": "x",
+      ".raftbackupignore": [...lines, "exact", "**/name"].join("\n"),
+    });
+    const listing = await listWorkspace(workspace);
+    assert.deepEqual(listing.excludedIgnored.map((entry) => entry.path), [`dir-${AGENT_MIGRATION_IGNORE_MAX_PATTERN_LINES - 1}-x`, "exact"]);
+    assert.deepEqual(listing.ignoreLinesNotApplied, [
+      { source: "agentFile", line: `dir-${AGENT_MIGRATION_IGNORE_MAX_PATTERN_LINES}-*`, reason: "limit" },
+      { source: "agentFile", line: `dir-${AGENT_MIGRATION_IGNORE_MAX_PATTERN_LINES + 1}-*`, reason: "limit" },
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#27: an earlier file's pattern wins over a later file's exact path, as for **/<name>", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-precedence");
+  try {
+    writeTree(workspace, {
+      "wt-a/f": "x",
+      "wt-b/f": "x",
+      ".raftbackupignore.user": "wt-*/\n",
+      ".raftbackupignore": "wt-a\n",
+      ".raftmigrateignore": "wt-b\n",
+    });
+    assert.deepEqual(ignoredBySource(await listWorkspace(workspace)), [
+      { path: "wt-a", source: "userFile", wildcard: true },
+      { path: "wt-b", source: "userFile", wildcard: true },
+    ]);
+    writeFileSync(path.join(workspace, ".raftbackupignore.user"), "wt-a\n");
+    writeFileSync(path.join(workspace, ".raftbackupignore"), "wt-*/\nwt-a\n");
+    assert.deepEqual(ignoredBySource(await listWorkspace(workspace)), [
+      { path: "wt-a", source: "userFile", wildcard: false },
+      { path: "wt-b", source: "agentFile", wildcard: true },
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#27: the line parser: shapes, canonical text, and what stays unsupported", () => {
+  const ws = "/w";
+  const text = (line: string, wildcards = true) => {
+    const parsed = parseAgentMigrationIgnoreLine(line, ws, wildcards);
+    return parsed.kind === "pattern" ? `pattern:${parsed.pattern.text}`
+      : parsed.kind === "path" ? `path:${parsed.path}`
+        : parsed.kind === "directoryName" ? `name:${parsed.name}`
+          : parsed.kind === "unsupported" ? `unsupported:${parsed.reason}` : parsed.kind;
+  };
+  assert.equal(text("**/packages/server/drizzle"), "pattern:**/packages/server/drizzle");
+  assert.equal(text("**/packages/server/drizzle/"), "pattern:**/packages/server/drizzle/");
+  assert.equal(text("./work/x/*"), "pattern:work/x/*");
+  assert.equal(text("wt-*/"), "pattern:wt-*/");
+  assert.equal(text("work/*/out"), "pattern:work/*/out");
+  assert.equal(text("*.log"), "pattern:*.log");
+  assert.equal(text("**/build-*"), "pattern:**/build-*");
+  assert.equal(text("work//x/./*"), "pattern:work/x/*");
+  assert.equal(text("logs/**"), "path:logs");
+  assert.equal(text("**/drizzle"), "name:drizzle");
+  assert.equal(text("**/drizzle/**"), "name:drizzle", "everything under every drizzle directory: the directories");
+  assert.equal(text("**/node_modules"), "skipped");
+  assert.equal(text("**/drizzle", false), "unsupported:pattern");
+  assert.equal(text("work/x/*", false), "unsupported:pattern");
+  assert.equal(text("logs", false), "path:logs");
+  for (const broad of ["*", "**", "**/*", "*/*", "?", "*/", "**/**"]) {
+    assert.match(text(broad), /^unsupported:(too_broad|pattern)$/, broad);
+  }
+  // Wildcards and dots only match nearly every name.
+  for (const broad of ["***", "*.*", "**/*.*", "**/?*.*", "*/*.*", ".*", "**/*."]) {
+    assert.equal(text(broad), "unsupported:too_broad", broad);
+  }
+  assert.equal(text("work/*.*"), "pattern:work/*.*", "a literal segment narrows it");
+  assert.equal(text("**/*.md"), "pattern:**/*.md");
+  // Over the per-segment caps: not applied, as an unsupported pattern.
+  assert.equal(text(`**/${"*a".repeat(AGENT_MIGRATION_IGNORE_MAX_SEGMENT_STARS)}`), `pattern:**/${"*a".repeat(AGENT_MIGRATION_IGNORE_MAX_SEGMENT_STARS)}`);
+  assert.equal(text(`**/${"*a".repeat(AGENT_MIGRATION_IGNORE_MAX_SEGMENT_STARS + 1)}`), "unsupported:pattern");
+  assert.equal(text(`x${"a".repeat(AGENT_MIGRATION_IGNORE_MAX_SEGMENT_CHARS)}*`), "unsupported:pattern");
+  assert.equal(text(`${"a".repeat(AGENT_MIGRATION_IGNORE_MAX_SEGMENT_CHARS - 1)}*`), `pattern:${"a".repeat(AGENT_MIGRATION_IGNORE_MAX_SEGMENT_CHARS - 1)}*`);
+  // A `?` line matching only an always-moved name (or a parent of one) does nothing: reported.
+  for (const line of ["MEMORY.m?", "?EMORY.md", ".raftbackupignore.use?", ".raftmigrateignor?", ".raft/activit?", ".raf?", "note?", "note?/x", "note?/*"]) {
+    assert.equal(text(line), "forcedKeep", line);
+  }
+  assert.equal(text("MEMORY*"), "pattern:MEMORY*", "with `*` it also matches other names");
+  assert.equal(text("**/MEMORY.m?"), "pattern:**/MEMORY.m?", "deeper down nothing is protected");
+  assert.equal(text("a/**/b"), "unsupported:pattern");
+  assert.equal(text("a**"), "unsupported:pattern");
+  assert.equal(text("../x/*"), "unsupported:unsafe");
+  assert.equal(text("../x"), "unsupported:unsafe");
+  assert.equal(text("C:/x/*"), "unsupported:unsafe");
+  assert.equal(text("notes/*"), "forcedKeep");
+  assert.equal(text(".raft/activity/*"), "forcedKeep");
+  assert.equal(text(".raft/*"), "pattern:.raft/*", "the rest of .raft is the agent's call; activity is guarded at match time");
+  assert.equal(text("MEMORY.md"), "forcedKeep");
+});
+
+test("#27: a pathological glob matches in linear time, not by backtracking", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-pathological");
+  try {
+    const star = "*a".repeat(AGENT_MIGRATION_IGNORE_MAX_SEGMENT_STARS);
+    // Such a line made a backtracking RegExp take seconds to minutes on one 60-character name.
+    const lines = [`**/${star}b`, `${star}b/`, `**/x/${star}b`, `**/${"?".repeat(30)}${star}c`];
+    const names = Array.from({ length: 200 }, (_, i) => `${"a".repeat(60 + (i % 40))}${i}`);
+    writeTree(workspace, {
+      ...Object.fromEntries(names.map((name) => [`d/${name}`, "x"])),
+      [`d/${"a".repeat(60)}b`]: "matches",
+      ".raftbackupignore": lines.join("\n"),
+    });
+    const started = performance.now();
+    const listing = await listWorkspace(workspace);
+    const skip = await readAgentMigrationWalkSkip(workspace);
+    for (let i = 0; i < 2_000; i += 1) skip(`d/${"a".repeat(250)}${i}`, false);
+    const elapsed = performance.now() - started;
+    assert.deepEqual(listing.excludedIgnored.map((entry) => entry.path), [`d/${"a".repeat(60)}b`]);
+    assert.deepEqual(listing.ignoreLinesNotApplied, []);
+    assert.ok(elapsed < 2_000, `took ${elapsed}ms`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#27: segment globs: `*` and `?` within one name, one character for a surrogate pair", () => {
+  const ws = "/w";
+  const matches = (line: string, relativePath: string, isDirectory = false) => {
+    const parsed = parseAgentMigrationIgnoreLine(line, ws, true);
+    assert.equal(parsed.kind, "pattern", line);
+    return agentMigrationIgnorePatternMatches(parsed.kind === "pattern" ? parsed.pattern : null!, relativePath, isDirectory);
+  };
+  assert.equal(matches("*.log", "a.log"), true);
+  assert.equal(matches("*.log", ".log"), true);
+  assert.equal(matches("*.log", "a.log.1"), false);
+  assert.equal(matches("a*b*c", "abc"), true);
+  assert.equal(matches("a*b*c", "aXbYbZc"), true);
+  assert.equal(matches("a*b*c", "aXbYcZ"), false);
+  assert.equal(matches("a*a*b", "aaaaab"), true);
+  assert.equal(matches("a*a*b", "ab"), false);
+  assert.equal(matches("wt-?", "wt-a"), true);
+  assert.equal(matches("wt-?", "wt-ab"), false);
+  assert.equal(matches("wt-?", "wt-😀"), true);
+  assert.equal(matches("wt-??", "wt-😀"), false);
+  assert.equal(matches("*?x", "😀x"), true);
+  assert.equal(matches("x*", "x"), true);
+  assert.equal(matches("**/a/b*", "p/q/a/bc"), true);
+  assert.equal(matches("**/a/b*", "p/q/xa/bc"), false);
+  assert.equal(matches("work/*/out", "work/x/out"), true);
+  assert.equal(matches("work/*/out", "work/x/y/out"), false);
+  assert.equal(matches("wt-*/", "wt-a", false), false);
+  assert.equal(matches("wt-*/", "wt-a", true), true);
+});
+
+test("#27: the summary names the first lines not applied and counts them all, only when asked to", () => {
+  const lines = Array.from({ length: 12 }, (_, i) => ({ source: "agentFile" as const, line: `bad-${i}/[x]`, reason: "pattern" as const }));
+  const base = {
+    includedFileCount: 1,
+    includedBytes: 1,
+    memoryMdPresent: true,
+    notesPresent: false,
+    excludedRegenerable: [],
+  };
+  const summary = summarizeAgentMigrationTransfer({ ...base, ignoreLinesNotApplied: lines });
+  assert.equal(summary.ignoreLinesNotApplied?.count, 12);
+  assert.deepEqual(summary.ignoreLinesNotApplied?.lines, lines.slice(0, 10));
+  assert.equal("ignoreLinesNotApplied" in summarizeAgentMigrationTransfer(base), false, "an older Server gets no new field");
+  assert.equal("ignoreLinesNotApplied" in summarizeAgentMigrationTransfer({ ...base, ignoreLinesNotApplied: [] }), false);
+});
+

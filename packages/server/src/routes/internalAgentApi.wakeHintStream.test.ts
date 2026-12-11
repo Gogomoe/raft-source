@@ -19,10 +19,12 @@ import { mintAgentCredential } from "../services/agentCredentialService";
 import { AgentOrchestrator } from "../services/agentOrchestrator";
 import { referenceAgentInboxChain } from "../test/agentInboxChainReference";
 import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
+import { __resetDrainStateForTests, markDraining } from "../services/drainState";
+import { sharedSseStreamRegistry } from "../services/sseStreamRegistry";
 import { createMessage, __setExternalAgentInboxChainSelectorForTests, __setExternalWakeFollowUpPullDelaysMsForTests } from "../services/messageService";
 
 
-const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
 // CI has no RisingWave: the external agent inbox pull reads the test-only
 // reference derivation of the agent inbox chain.
@@ -47,6 +49,7 @@ async function seedExternalFixture() {
     agentId: agent.id,
     scopes: ["send", "read"],
     name: "wake-stream-test",
+    issuedVia: "computer",
     createdByUserId: null,
   });
   return { ownerId: owner!.id, ownerName: owner!.name, serverId: server.id, channelId: channel.id, channelName: channel.name, agentId: agent.id, apiKey: minted.apiKey };
@@ -163,6 +166,33 @@ test("stream honors Last-Event-ID: already-seen hints are not replayed", async (
   assert.deepEqual(events.map((e) => e.id), [String(newer.seq)], "seq<=Last-Event-ID must be filtered from replay");
 });
 
+// Deployment thread 3f292dc3: a stream opened in the seconds after a drain
+// starts (the ALB still routes here) is outside the going-away snapshot and
+// was hard-cut at deregistration expiry, so a draining task answers 503.
+test("a draining task answers 503 before any stream opens; the stream opens once it is not draining", async ({ app }) => {
+  const f = await seedExternalFixture();
+  const orchestrator = new AgentOrchestrator() as any;
+  app.app.set("agentOrchestrator", orchestrator);
+  const openStreamsBefore = sharedSseStreamRegistry.size;
+  markDraining();
+  try {
+    const res = await fetch(`${app.baseUrl}/internal/agent-api/wake-hints/stream`, {
+      headers: { Authorization: `Bearer ${f.apiKey}` },
+    });
+    assert.equal(res.status, 503);
+    assert.doesNotMatch(res.headers.get("content-type") ?? "", /text\/event-stream/);
+    assert.equal(((await res.json()) as { code?: string }).code, "server_draining");
+    assert.equal(sharedSseStreamRegistry.size, openStreamsBefore, "no stream registered");
+  } finally {
+    __resetDrainStateForTests();
+  }
+  const res = await fetch(`${app.baseUrl}/internal/agent-api/wake-hints/stream`, {
+    headers: { Authorization: `Bearer ${f.apiKey}` },
+  });
+  assert.equal(res.status, 200);
+  await res.body?.cancel();
+});
+
 test("auth failure is a JSON error before any stream opens", async ({ app }) => {
   const res = await fetch(`${app.baseUrl}/internal/agent-api/wake-hints/stream`, {
     headers: { Authorization: "Bearer sk_agent_invalid" },
@@ -200,7 +230,7 @@ test("a valid sk_machine credential is rejected before the stream opens (wrong p
 // stay non-draining / zero-cursor, and not double-push what was already sent.
 test("heartbeat tick pushes durable pending the in-process emitter never announced (split-brain rescue)", async () => {
   process.env.SLOCK_WAKE_STREAM_HEARTBEAT_MS = "300";
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   try {
     const f = await seedExternalFixture();
     const orchestrator = new AgentOrchestrator() as any;
@@ -251,7 +281,7 @@ test("heartbeat tick pushes durable pending the in-process emitter never announc
 test("a wake signal that outruns the inbox chain still reaches the stream through the follow-up pulls", async () => {
   process.env.SLOCK_WAKE_STREAM_HEARTBEAT_MS = "60000"; // park the heartbeat out of the test window
   __setExternalWakeFollowUpPullDelaysMsForTests([300, 800]);
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   let chainHasMessage = false;
   let readsWithoutMessage = 0;
   __setExternalAgentInboxChainSelectorForTests(async (agentId: string) => {
@@ -297,7 +327,7 @@ test("a wake signal that outruns the inbox chain still reaches the stream throug
 // root trace that points back at the stream.
 test("every stream pull is its own root trace that names the stream; the stream span keeps only connection events", async () => {
   process.env.SLOCK_WAKE_STREAM_HEARTBEAT_MS = "250";
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   try {
     const sink = new MemoryTraceSink();
     app.app.set("serverTracer", new BasicTracer({ sink }));

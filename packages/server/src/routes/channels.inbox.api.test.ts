@@ -1,8 +1,10 @@
+import { setBeforeMentionActionTransactionForTest } from "../services/mentionActionService";
+import { handlerTraceEvents, waitForRequestSpans } from "../test/handlerTraceEvents";
+import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
 import { tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 
 import pg from "pg";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -28,7 +30,7 @@ import {
 } from "../db/schema";
 import { addMember, createServer as createServerService } from "../services/serverService";
 import { createAgent } from "../services/agentService";
-import { RESIDUE_ONLY_READ_ALL_RECEIPT_FIELDS, __testReadStateAuthority, createChannel, getOrCreateThread, addHuman, addAgent, removeHuman, removeAgent, findOrCreateDM, findOrCreateUserDM, isChannelHuman, deleteChannel, markRead, markReadLatest, getInboxItems } from "../services/channelService";
+import { RESIDUE_ONLY_READ_ALL_RECEIPT_FIELDS, __testReadStateAuthority, createChannel, getOrCreateThread, addHuman, addAgent, removeHuman, removeAgent, findOrCreateDM, findOrCreateUserDM, isChannelHuman, deleteChannel, markRead, markReadLatest, getInboxItems, __testUnfollowedOverlayCap } from "../services/channelService";
 import {
   __resetMessageServiceDepsForTests,
   __setMessageServiceDepsForTests,
@@ -44,9 +46,10 @@ import {
 } from "../services/inboxSuppressionWriters";
 import { InboxRouteBackpressure } from "../services/inboxRouteBackpressure";
 import { signAccessToken } from "../middleware/auth";
-import { createServer, installFakeIo, enableReadReceiptsForServer, recordTestInboxFact, seedThreadFixture, headers, channelDoneBody, threadDoneBody, seedUser, fetchInboxAll, oracleProbes } from "./channels.api.fixtures";
+import { createServer, installFakeIo, recordTestInboxFact, seedThreadFixture, headers, channelDoneBody, threadDoneBody, seedUser, fetchInboxAll, oracleProbes } from "./channels.api.fixtures";
+import { revealAllChannelForTest } from "../test/allChannelFixture";
 
-const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false });
+const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
 
 test("adding a human rolls membership and message back when inbox fact persistence fails", async ({ app }) => {
@@ -403,13 +406,13 @@ test("GET /api/channels/inbox records inbox phases and query shape", async ({ ap
     assert.ok(body.items.some((item) => item.kind === "thread"));
     assert.equal(body.hasMore, false);
 
-    const span = sink.getAllSpans().find((candidate) =>
+    const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
       candidate.name === "server.http.request"
       && candidate.attrs?.route_pattern === "/api/channels/inbox",
-    );
+    ));
     assert.ok(span, "expected GET /api/channels/inbox root span");
 
-    const processEventNames = span.events
+    const processEventNames = handlerTraceEvents(span.events)
       .map((event) => event.name)
       .filter((name) => name !== "db.query.finished");
     assert.deepEqual(processEventNames.filter((name) =>
@@ -417,17 +420,31 @@ test("GET /api/channels/inbox records inbox phases and query shape", async ({ ap
       && name !== "inbox.serving_row.read",
     ), [
       "inbox.backpressure.admitted",
+      // Multi-device sync spec §6: which list and why (no reason header here: "unknown").
+      "activity.list.fetch",
       "inbox.load.started",
       "history.policy.checked",
         "inbox.backend.selected",
       // The unfollowed-active thread list (getFollowedThreads, legacy path:
       // state "unfollowed_active").
       "followed_threads.source_selected",
+      // The overlay's cap / main-list dedup outcome (capped-rate measure).
+      "inbox.unfollowed_overlay.loaded",
       "inbox.loaded",
       "response.ready",
       "inbox.backpressure.released",
       "http.response.finished",
     ]);
+
+    const fetchEvent = span.events.find((event) => event.name === "activity.list.fetch");
+    assert.deepEqual(fetchEvent?.attrs, {
+      list: "inbox",
+      fetch_kind: "list",
+      fetch_reason: "unknown",
+      ids_count: 0,
+      fetch_trigger: "unknown",
+      fetch_coalesced: 0,
+    });
 
     const admittedEvent = span.events.find((event) => event.name === "inbox.backpressure.admitted");
     assert.ok(admittedEvent);
@@ -452,12 +469,14 @@ test("GET /api/channels/inbox records inbox phases and query shape", async ({ ap
     assert.ok(readEvents.every((event) => event.attrs?.receiver_type === "user"));
     assert.ok(readEvents.every((event) => event.attrs?.target_kind === "channel" || event.attrs?.target_kind === "dm" || event.attrs?.target_kind === "thread"));
 
-    const dbEvents = span.events.filter((event) => event.name === "db.query.finished");
+    const dbEvents = handlerTraceEvents(span.events).filter((event) => event.name === "db.query.finished");
     assert.deepEqual(dbEvents.map((event) => event.attrs?.query_name), [
       "channels.inbox_items_by_user",
       "channels.inbox_read_state_authority",
       "channels.followed_threads_by_user",
       "channels.followed_joint_threads_by_user",
+      // Task v2: followed task conversations, whatever the reader's flag.
+      "channels.followed_task_conversations_by_user",
     ]);
     const inboxDbEvent = dbEvents.find((event) => event.attrs?.query_name === "channels.inbox_items_by_user");
     assert.ok(inboxDbEvent);
@@ -496,6 +515,33 @@ test("GET /api/channels/inbox records inbox phases and query shape", async ({ ap
     assert.equal(readyEvent.attrs?.inbox_items_count, body.items.length);
     assert.equal(Object.values(span.attrs ?? {}).includes(f.ownerId), false);
     assert.equal(Object.values(readyEvent.attrs ?? {}).includes(dm.id), false);
+
+    // #triage:#229: a realtime re-read names its trigger and coalesced count;
+    // the route reads the headers the web sends (case-insensitive).
+    const fetchAttrsFor = async (extra: Record<string, string>) => {
+      sink.clear();
+      const triggered = await fetch(`${app.baseUrl}/api/channels/inbox?filter=all&limit=10`, {
+        headers: { ...headers(f.ownerToken, f.serverId), "X-Raft-Fetch-Reason": "realtime_fallback", ...extra },
+      });
+      assert.equal(triggered.status, 200);
+      await triggered.json();
+      const [triggeredSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
+        candidate.name === "server.http.request"
+        && candidate.attrs?.route_pattern === "/api/channels/inbox",
+      ));
+      return triggeredSpan?.events.find((event) => event.name === "activity.list.fetch")?.attrs;
+    };
+    const triggeredAttrs = await fetchAttrsFor({ "X-Raft-Fetch-Trigger": "thread_reply", "X-Raft-Fetch-Coalesced": "4" });
+    assert.equal(triggeredAttrs?.fetch_reason, "realtime_fallback");
+    assert.equal(triggeredAttrs?.fetch_trigger, "thread_reply");
+    assert.equal(triggeredAttrs?.fetch_coalesced, 4);
+    assert.equal(triggeredAttrs?.fetch_refused, undefined, "an older web sends no refusal");
+    const refusedAttrs = await fetchAttrsFor({ "X-Raft-Fetch-Trigger": "thread_reply", "X-Raft-Fetch-Coalesced": "1", "X-Raft-Fetch-Refused": "not_listed" });
+    assert.equal(refusedAttrs?.fetch_refused, "not_listed");
+    const unknownAttrs = await fetchAttrsFor({ "X-Raft-Fetch-Trigger": "socket:anything", "X-Raft-Fetch-Coalesced": "lots", "X-Raft-Fetch-Refused": "because" });
+    assert.equal(unknownAttrs?.fetch_trigger, "other");
+    assert.equal(unknownAttrs?.fetch_coalesced, 0);
+    assert.equal(unknownAttrs?.fetch_refused, "other");
   } finally {
     if (previousRfc056ServingMode === undefined) {
       delete process.env.RISINGWAVE_INBOX_RFC056_SERVING_MODE;
@@ -535,10 +581,10 @@ test("GET /api/channels/inbox rejects overload before any inbox DB work", async 
   });
   blocker.release();
 
-  const span = sink.getAllSpans().find((candidate) =>
+  const [span] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
     candidate.name === "server.http.request"
     && candidate.attrs?.route_pattern === "/api/channels/inbox",
-  );
+  ));
   assert.ok(span);
   assert.ok(span.events.some((event) =>
     event.name === "inbox.backpressure.rejected"
@@ -562,7 +608,7 @@ test("GET /api/channels/inbox admission precedes verified-profile and server DB 
   const blocker = await gate.acquire();
   const request = () => fetch(`${app.baseUrl}/api/channels/inbox?limit=1`, {
     headers: {
-      Authorization: `Bearer ${signAccessToken(randomUUID())}`,
+      Authorization: `Bearer ${signAccessToken(randomUUID(), randomUUID())}`,
       "X-Server-Id": randomUUID(),
     },
   });
@@ -601,34 +647,6 @@ test("GET /api/channels/inbox admission precedes verified-profile and server DB 
 });
 
 
-test("legacy PG inbox policy query keeps SQL-side paging bounded", () => {
-  const source = readFileSync(new URL("../services/channelService.ts", import.meta.url), "utf8");
-  const legacyQueries = [
-    ...source.matchAll(
-      /traceQuery\(\s*"channels\.inbox_items_by_user",\s*\(\)\s*=>\s*db\.execute\(sql`([\s\S]*?)`\),\s*\(queryResult\)\s*=>\s*\(\{/g,
-    ),
-  ].map((match) => match[1]!);
-  assert.equal(legacyQueries.length, 2, "expected canonical and legacy PG inbox query blocks");
-  const [canonicalPgQuery, legacyPgQuery] = legacyQueries;
-
-  assert.doesNotMatch(source, /const messageCutoff = historyCutoff/);
-  assert.doesNotMatch(canonicalPgQuery, /\$\{messageCutoff\}/);
-  assert.doesNotMatch(legacyPgQuery, /\$\{messageCutoff\}/);
-  assert.match(legacyPgQuery, /filtered AS \(/);
-  assert.match(legacyPgQuery, /totals AS \(/);
-  assert.match(legacyPgQuery, /page AS \(/);
-  assert.match(legacyPgQuery, /LIMIT \$\{limit \+ 1\}/);
-  assert.match(legacyPgQuery, /OFFSET \$\{offset\}/);
-  assert.match(
-    legacyPgQuery,
-    /SELECT\s+page\.\*,\s+totals\."totalCount",\s+totals\."totalUnreadCount",\s+active_totals\."activeUnreadCount"/,
-  );
-  assert.match(legacyPgQuery, /active_totals AS \(/);
-  assert.doesNotMatch(legacyPgQuery, /has_any_mention ON true/);
-  assert.doesNotMatch(legacyPgQuery, /SELECT \*\s+FROM combined\s+ORDER BY "activityAt" DESC NULLS LAST/);
-  assert.doesNotMatch(source, /applyInboxPolicyFilterPageRows\(rawRows/);
-});
-
 
 test("bounded inbox serving prefix filters inaccessible newest rows before LIMIT", async ({ app }) => {
   const db = getDb();
@@ -664,34 +682,13 @@ test("bounded inbox serving prefix filters inaccessible newest rows before LIMIT
     traceQuery: untracedDbQuery,
   });
   assert.deepEqual(
-    new Set(inbox.items.map((item) => item.kind === "thread" ? item.threadChannelId : item.channelId)),
+    new Set(inbox.items.map((item) => (item.kind === "thread" || item.kind === "task") ? item.threadChannelId : item.channelId)),
     new Set(validChannels.map((channel) => channel.id)),
     "three newer inaccessible rows must not consume the limit+1 prefix and hide later visible rows",
   );
 });
 
 
-test("RisingWave inbox serving emits payload-free null thread reply_count contract signal", () => {
-  const source = readFileSync(new URL("../services/channelService.ts", import.meta.url), "utf8");
-  const eventStart = source.indexOf("function recordRisingWaveInboxThreadReplyCountNullContractViolation");
-  const eventEnd = source.indexOf("async function getActivityUnreadTotalsBatchFromRisingWave", eventStart);
-  const eventSource = source.slice(eventStart, eventEnd);
-
-  assert.match(source, /recordRisingWaveInboxThreadReplyCountNullContractViolation\(read\.result\.rows/);
-  assert.match(eventSource, /row\.kind === "thread" && row\.replyCount == null/);
-  assert.match(eventSource, /inbox\.rw\.thread_reply_count_null_contract_violation/);
-  assert.match(eventSource, /contract: "thread_reply_count_non_null"/);
-  assert.match(eventSource, /null_thread_reply_count_rows: nullThreadReplyCountRows/);
-  assert.doesNotMatch(eventSource, /parentMessagePreview|latestActivityPreview|lastMessagePreview|content/);
-});
-
-
-test("RisingWave inbox all filter keeps private member rows", () => {
-  const source = readFileSync(new URL("../services/channelService.ts", import.meta.url), "utf8");
-
-  assert.match(source, /i\.channel_type IN \('channel', 'private', 'joint', 'dm'\)/);
-  assert.doesNotMatch(source, /i\.channel_type IN \('channel', 'joint', 'dm'\)/);
-});
 
 
 test("GET /channels/inbox legacy all filter includes private channels and private parent threads", async ({ app }) => {
@@ -1408,6 +1405,68 @@ test("GET /channels/inbox mixes channels and followed threads with unread as a f
 });
 
 
+test("GET /channels/inbox keeps a muted Done channel hidden past plain sends that clear done_at; a mention relights it at its pre-mute message", async ({ app }) => {
+  const f = await seedThreadFixture(app.baseUrl);
+  const db = getDb();
+  const memberBToken = await tokenForHuman("member-b@slock.test");
+  const send = async (content: string) => {
+    const res = await fetch(`${app.baseUrl}/api/messages`, {
+      method: "POST",
+      headers: headers(memberBToken, f.serverId),
+      body: JSON.stringify({ channelId: f.parentChannelId, content }),
+    });
+    assert.equal(res.status, 200);
+    return await res.json() as { id: string; seq: number };
+  };
+  const channelRow = async (filter: "all" | "mentions") => {
+    const res = await fetch(`${app.baseUrl}/api/channels/inbox?filter=${filter}`, {
+      headers: headers(f.ownerToken, f.serverId),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json() as { items: Array<{ kind: string; channelId?: string; hasMention?: boolean; lastMessageId?: string; lastMessagePreview?: string }> };
+    return body.items.find((item) => item.kind === "channel" && item.channelId === f.parentChannelId);
+  };
+
+  const preMute = await send("before the owner mutes");
+  const muteRes = await fetch(`${app.baseUrl}/api/channels/${f.parentChannelId}/notification-settings`, {
+    method: "PATCH",
+    headers: headers(f.ownerToken, f.serverId),
+    body: JSON.stringify({ activityMuted: true }),
+  });
+  assert.equal(muteRes.status, 200);
+  const doneRes = await fetch(`${app.baseUrl}/api/channels/inbox/done`, {
+    method: "POST",
+    headers: headers(f.ownerToken, f.serverId),
+    body: JSON.stringify(await channelDoneBody(f.parentChannelId)),
+  });
+  assert.equal(doneRes.status, 200);
+  assert.equal(await channelRow("all"), undefined, "Done hides the muted channel");
+
+  await send("plain traffic past the mute");
+  const [state] = await db.select({ doneAt: userChannelInboxStates.doneAt }).from(userChannelInboxStates).where(and(
+    eq(userChannelInboxStates.userId, f.ownerId),
+    eq(userChannelInboxStates.channelId, f.parentChannelId),
+  ));
+  assert.equal(state?.doneAt ?? null, null, "the send path clears the broad done_at");
+  assert.equal(await channelRow("all"), undefined, "a plain post-mute message does not reopen the Done muted channel");
+  assert.equal(await channelRow("mentions"), undefined, "nor in Mentions");
+
+  const mention = await send("@owner past the mute and Done");
+  const [mentionRow] = await db.select({ messageId: messageMentions.messageId }).from(messageMentions).where(and(
+    eq(messageMentions.messageId, mention.id),
+    eq(messageMentions.targetId, f.ownerId),
+  ));
+  assert.ok(mentionRow, "the send path records the personal mention");
+  for (const filter of ["all", "mentions"] as const) {
+    const row = await channelRow(filter);
+    assert.ok(row, `${filter}: a personal mention past the mute relights the Done muted channel`);
+    assert.equal(row.hasMention, true, `${filter}: the relit row carries the mention`);
+    assert.equal(row.lastMessageId, preMute.id, `${filter}: the relit row stays at its pre-mute message`);
+    assert.equal(row.lastMessagePreview, "before the owner mutes", `${filter}: preview is the pre-mute message`);
+  }
+});
+
+
 test("GET /channels/inbox firstMentionMessageId points at the first unread @mention, not the first unread message", async ({ app }) => {
   const f = await seedThreadFixture(app.baseUrl);
 
@@ -1852,6 +1911,7 @@ test("POST /channels/inbox/done dismisses accessible canonical-server items with
     role: "host",
     joinedByUserId: f.memberBId,
   });
+  await fillJointMembersFromChannelHumans();
   const crossServerPrivate = await createChannel(canonicalServer.id, "cross-server-private-done-room", undefined, "private");
   const unauthorizedServer = await createServer("Unauthorized Done Scope", "unauthorized-done-scope", f.memberBId);
   const unauthorizedCrossServerPublic = await createChannel(unauthorizedServer.id, "unauthorized-cross-server-done-room");
@@ -1967,7 +2027,7 @@ test("POST /channels/threads/done dismisses public mention-only thread rows unti
 });
 
 
-test("read_receipts_v0 exposes ONLY agent watermarks (never human) and emits only advancing agent frames", async ({ app }) => {
+test("read receipts: exposes ONLY agent watermarks (never human) and emits only advancing agent frames", async ({ app }) => {
   const events = installFakeIo(app.app);
   const owner = await seedUser("receipt-owner@slock.test", "receipt-owner");
   const member = await seedUser("receipt-member@slock.test", "receipt-member");
@@ -1989,23 +2049,6 @@ test("read_receipts_v0 exposes ONLY agent watermarks (never human) and emits onl
     lastReadSeq: second.seq,
   });
 
-  const flagOffDetail = await fetch(`${app.baseUrl}/api/channels/${channel.id}`, {
-    headers: headers(ownerToken, server.id),
-  });
-  assert.equal(flagOffDetail.status, 200);
-  const flagOffBody = await flagOffDetail.json() as Record<string, unknown>;
-  assert.equal("peerReadStates" in flagOffBody, false);
-  assert.equal("peerReadSummary" in flagOffBody, false);
-
-  const flagOffRead = await fetch(`${app.baseUrl}/api/channels/${channel.id}/read`, {
-    method: "POST",
-    headers: headers(memberToken, server.id),
-    body: JSON.stringify({ seq: second.seq }),
-  });
-  assert.equal(flagOffRead.status, 200);
-  assert.equal(events.some((event) => event.event === "scope_read:updated"), false);
-
-  await enableReadReceiptsForServer(server.id);
   const detail = await fetch(`${app.baseUrl}/api/channels/${channel.id}`, {
     headers: headers(ownerToken, server.id),
   });
@@ -2060,6 +2103,7 @@ test("read_receipts_v0 exposes ONLY agent watermarks (never human) and emits onl
     agentId: agent.id,
     scopes: ["read"],
     name: "read-receipts-agent-history",
+    issuedVia: "computer",
     createdByUserId: null,
   });
   const eventCountBeforeAgentRead = events.length;
@@ -2109,7 +2153,7 @@ test("read_receipts_v0 exposes ONLY agent watermarks (never human) and emits onl
     "mark-unread must remain self-only",
   );
 
-  await removeHuman(channel.id, member.id);
+  await removeHuman(channel.id, member.id, { self: true });
   await removeAgent(channel.id, agent.id);
   const afterRemoval = await fetch(`${app.baseUrl}/api/channels/${channel.id}`, {
     headers: headers(ownerToken, server.id),
@@ -2128,7 +2172,7 @@ test("read_receipts_v0 exposes ONLY agent watermarks (never human) and emits onl
 });
 
 
-test("read_receipts_v0 hydrates a DM peer watermark", async ({ app }) => {
+test("read receipts: hydrates a DM peer watermark", async ({ app }) => {
   const owner = await seedUser("receipt-dm-owner@slock.test", "receipt-dm-owner");
   const server = await createServer("Receipt DM Server", "receipt-dm-server", owner.id);
   const agent = await createAgent(server.id, "receipt-dm-agent");
@@ -2140,7 +2184,6 @@ test("read_receipts_v0 hydrates a DM peer watermark", async ({ app }) => {
     channelId: dm.id,
     lastReadSeq: message.seq,
   });
-  await enableReadReceiptsForServer(server.id);
   const token = await tokenForHuman(owner.email);
 
   const detail = await fetch(`${app.baseUrl}/api/channels/${dm.id}`, {
@@ -2156,13 +2199,88 @@ test("read_receipts_v0 hydrates a DM peer watermark", async ({ app }) => {
 });
 
 
-test("read_receipts_v0 does not bypass the hidden human directory through #all", async ({ app }) => {
+test("read receipts: covers threads through their parent channel, and stays off under #all", async ({ app }) => {
+  const events = installFakeIo(app.app);
+  const db = getDb();
+  const owner = await seedUser("receipt-thread-owner@slock.test", "receipt-thread-owner");
+  const server = await createServer("Receipt Thread Server", "receipt-thread-server", owner.id);
+  await revealAllChannelForTest(server.id);
+  const channel = await createChannel(server.id, "receipt-thread-channel", undefined, "private");
+  await addHuman(channel.id, owner.id);
+  const agent = await createAgent(server.id, "receipt-thread-agent");
+  await addAgent(channel.id, agent.id);
+  const parent = await createMessage(channel.id, "user", owner.id, "receipt thread parent");
+  const thread = await getOrCreateThread(parent.id, owner.id, "user");
+  const reply = await createMessage(thread.id, "user", owner.id, "receipt thread reply");
+  const ownerToken = await tokenForHuman(owner.email);
+
+  const before = await fetch(`${app.baseUrl}/api/channels/${thread.id}`, {
+    headers: headers(ownerToken, server.id),
+  });
+  assert.equal(before.status, 200);
+  const beforeBody = await before.json() as { peerReadStates?: unknown[] };
+  assert.deepEqual(beforeBody.peerReadStates, [
+    { peerKind: "agent", peerId: agent.id, maxReadSeq: 0 },
+  ], "a thread hydrates its parent channel's agents");
+
+  const agentCredential = await mintAgentCredential({
+    agentId: agent.id,
+    scopes: ["read"],
+    name: "read-receipts-thread-history",
+    issuedVia: "computer",
+    createdByUserId: null,
+  });
+  const eventCountBeforeAgentRead = events.length;
+  const agentHistory = await fetch(
+    `${app.baseUrl}/internal/agent-api/history?channel=${encodeURIComponent(`#receipt-thread-channel:${parent.id.slice(0, 8)}`)}&limit=10`,
+    { headers: { Authorization: `Bearer ${agentCredential.apiKey}` } },
+  );
+  assert.equal(agentHistory.status, 200);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(events.slice(eventCountBeforeAgentRead).filter((event) => event.event === "scope_read:updated"), [{
+    room: `channel:${thread.id}`,
+    event: "scope_read:updated",
+    payload: {
+      scopeId: thread.id,
+      peerKind: "agent",
+      peerId: agent.id,
+      maxReadSeq: reply.seq,
+    },
+  }]);
+
+  const after = await fetch(`${app.baseUrl}/api/channels/${thread.id}`, {
+    headers: headers(ownerToken, server.id),
+  });
+  const afterBody = await after.json() as { peerReadStates?: unknown[] };
+  assert.deepEqual(afterBody.peerReadStates, [
+    { peerKind: "agent", peerId: agent.id, maxReadSeq: reply.seq },
+  ]);
+
+  const [allChannel] = await db
+    .select()
+    .from(channels)
+    .where(and(eq(channels.serverId, server.id), eq(channels.name, "all")));
+  assert.ok(allChannel);
+  const allParent = await createMessage(allChannel.id, "user", owner.id, "receipt #all thread parent");
+  const allThread = await getOrCreateThread(allParent.id, owner.id, "user");
+  const allDetail = await fetch(`${app.baseUrl}/api/channels/${allThread.id}`, {
+    headers: headers(ownerToken, server.id),
+  });
+  assert.equal(allDetail.status, 200);
+  const allBody = await allDetail.json() as Record<string, unknown>;
+  assert.equal("peerReadStates" in allBody, false, "a thread under #all inherits #all's exclusion");
+  assert.equal("peerReadSummary" in allBody, false);
+});
+
+
+test("read receipts: does not bypass the hidden human directory through #all", async ({ app }) => {
   const events = installFakeIo(app.app);
   const db = getDb();
   const owner = await seedUser("receipt-all-owner@slock.test", "receipt-all-owner");
   const member = await seedUser("receipt-all-member@slock.test", "receipt-all-member");
   const other = await seedUser("receipt-all-other@slock.test", "receipt-all-other");
   const server = await createServer("Receipt All Server", "receipt-all-server", owner.id);
+  await revealAllChannelForTest(server.id);
   await db.update(serversTable).set({ hideHumansFromMembers: true }).where(eq(serversTable.id, server.id));
   await db.insert(serverMembers).values([
     { serverId: server.id, userId: member.id, role: "member" },
@@ -2174,7 +2292,6 @@ test("read_receipts_v0 does not bypass the hidden human directory through #all",
     .where(and(eq(channels.serverId, server.id), eq(channels.name, "all")));
   assert.ok(allChannel);
   const message = await createMessage(allChannel.id, "user", owner.id, "hidden receipt all message");
-  await enableReadReceiptsForServer(server.id);
   const memberToken = await tokenForHuman(member.email);
 
   const detail = await fetch(`${app.baseUrl}/api/channels/${allChannel.id}`, {
@@ -2200,7 +2317,7 @@ test("read_receipts_v0 does not bypass the hidden human directory through #all",
 });
 
 
-test("read_receipts_v0 degrades large scopes to anonymous summary hydrate and realtime", async ({ app }) => {
+test("read receipts: degrades large scopes to anonymous summary hydrate and realtime", async ({ app }) => {
   const events = installFakeIo(app.app);
   const owner = await seedUser("receipt-large-owner@slock.test", "receipt-large-owner");
   const server = await createServer("Receipt Large Server", "receipt-large-server", owner.id);
@@ -2224,7 +2341,6 @@ test("read_receipts_v0 degrades large scopes to anonymous summary hydrate and re
     agentId: peers[0]!.id,
     lastReadSeq: first.seq,
   });
-  await enableReadReceiptsForServer(server.id);
   const ownerToken = await tokenForHuman(owner.email);
 
   const detail = await fetch(`${app.baseUrl}/api/channels/${channel.id}`, {
@@ -2250,6 +2366,7 @@ test("read_receipts_v0 degrades large scopes to anonymous summary hydrate and re
     agentId: advancingPeer.id,
     scopes: ["read"],
     name: "receipt-large-advancing",
+    issuedVia: "computer",
     createdByUserId: null,
   });
   const beforeRead = events.length;
@@ -2291,7 +2408,7 @@ test("read_receipts_v0 degrades large scopes to anonymous summary hydrate and re
 });
 
 
-test("read_receipts_v0 at exactly LIMIT+1 agents keeps hydrate and realtime on the same summary side", async ({ app }) => {
+test("read receipts: at exactly LIMIT+1 agents keeps hydrate and realtime on the same summary side", async ({ app }) => {
   const events = installFakeIo(app.app);
   const owner = await seedUser("receipt-edge-owner@slock.test", "receipt-edge-owner");
   const server = await createServer("Receipt Edge Server", "receipt-edge-server", owner.id);
@@ -2313,7 +2430,6 @@ test("read_receipts_v0 at exactly LIMIT+1 agents keeps hydrate and realtime on t
   assert.equal(agents.length, READ_RECEIPT_PEER_STATE_LIMIT + 1);
   // Posted after the agents join, so it is unread for them (read position starts at join).
   const first = await createMessage(channel.id, "user", owner.id, "receipt edge first");
-  await enableReadReceiptsForServer(server.id);
   const ownerToken = await tokenForHuman(owner.email);
 
   const detail = await fetch(`${app.baseUrl}/api/channels/${channel.id}`, {
@@ -2334,6 +2450,7 @@ test("read_receipts_v0 at exactly LIMIT+1 agents keeps hydrate and realtime on t
     agentId: advancing.id,
     scopes: ["read"],
     name: "receipt-edge-advancing",
+    issuedVia: "computer",
     createdByUserId: null,
   });
   const beforeAdvance = events.length;
@@ -2422,6 +2539,7 @@ test("POST /channels/inbox/read-all marks every active Inbox row read", async ({
     role: "host",
     joinedByUserId: f.ownerId,
   });
+  await fillJointMembersFromChannelHumans();
   const jointLatest = await createMessage(canonical.id, "user", f.memberBId, "joint unread for mark all");
   await recordTestInboxFact({
     serverId: f.serverId,
@@ -2958,7 +3076,7 @@ test("task #48: an ex-member with residue but no read cursor keeps the 403", asy
   const room = await createChannel(f.serverId, "left-room", undefined, "private");
   await addHuman(room.id, f.ownerId);
   await addHuman(room.id, f.outsiderId);
-  await removeHuman(room.id, f.outsiderId);
+  await removeHuman(room.id, f.outsiderId, { self: true });
 
   // The gap @Tenny caught: this user never read anything, so there is NO
   // user_channel_read_cursors row. A predicate that only consults the read
@@ -3025,7 +3143,7 @@ test("task #48 U1: a caller with residue but no access can retire it -- both pop
     sourceChannelId: room.id,
     message: unreadWhileMember,
   });
-  await removeHuman(room.id, f.outsiderId);
+  await removeHuman(room.id, f.outsiderId, { self: true });
 
   // The channel keeps moving after they lose access. Task #64: that activity is
   // the channel's live frontier, and read-all must never carry it into the
@@ -3119,7 +3237,7 @@ test("task #48 U3: the residue-only receipt carries only receiver-owned fields",
   await fetch(`${app.baseUrl}/api/channels/${room.id}/read-all`, {
     method: "POST", headers: h, body: JSON.stringify({}),
   });
-  await removeHuman(room.id, f.outsiderId);
+  await removeHuman(room.id, f.outsiderId, { self: true });
   // The channel keeps moving after they lose access. If any channel-derived
   // value reaches them, this is what it would expose.
   await createMessage(room.id, "user", f.ownerId, "two");
@@ -3155,7 +3273,7 @@ test("task #48 U4: retiring residue is idempotent, not an error on replay", asyn
   await fetch(`${app.baseUrl}/api/channels/${room.id}/read-all`, {
     method: "POST", headers: h, body: JSON.stringify({}),
   });
-  await removeHuman(room.id, f.outsiderId);
+  await removeHuman(room.id, f.outsiderId, { self: true });
 
   const first = await fetch(`${app.baseUrl}/api/channels/${room.id}/read-all`, {
     method: "POST", headers: h, body: JSON.stringify({}),
@@ -3218,7 +3336,7 @@ test("task #48 U6: the residue path emits no socket event carrying the live fron
   await fetch(`${app.baseUrl}/api/channels/${room.id}/read-all`, {
     method: "POST", headers: h, body: JSON.stringify({}),
   });
-  await removeHuman(room.id, f.outsiderId);
+  await removeHuman(room.id, f.outsiderId, { self: true });
   await createMessage(room.id, "user", f.ownerId, "two");
   await createMessage(room.id, "user", f.ownerId, "three");
 
@@ -3255,3 +3373,310 @@ test("task #48 U6: the residue path emits no socket event carrying the live fron
 // This first tooth drives the error path through an injected failing executor so it
 // runs on PGlite too (CI has no real PG). The second tooth below proves the same
 // contract under a REAL statement_timeout, which PGlite does not enforce.
+
+
+// ---------------------------------------------------------------------------
+// Activity All: the unfollowed-active overlay is capped (maxRows, floored at the
+// Done/Unfollowed history default) and deduped against the whole main list.
+
+async function seedUnfollowedOverlayFixture(slug: string, unfollowedCount: number) {
+  const db = getDb();
+  const owner = await seedUser(`${slug}-owner@slock.test`, `${slug}-owner`);
+  const peer = await seedUser(`${slug}-peer@slock.test`, `${slug}-peer`);
+  const server = await createServer(`${slug} Server`, slug, owner.id);
+  await addMember(server.id, peer.id);
+  const room = await createChannel(server.id, `${slug}-room`);
+  await addHuman(room.id, owner.id);
+  await addHuman(room.id, peer.id);
+  const unfollowed: Array<{ threadId: string; parentId: string }> = [];
+  for (let index = 0; index < unfollowedCount; index += 1) {
+    const parent = await createMessage(room.id, "user", peer.id, `${slug} unfollowed start ${index}`);
+    const thread = await getOrCreateThread(parent.id, peer.id, "user");
+    await createMessage(thread.id, "user", peer.id, `${slug} unfollowed reply ${index}`);
+    await db.insert(threadFollows).values({
+      threadChannelId: thread.id, followerType: "user", followerId: owner.id, parentMessageId: parent.id, reason: "manual", unfollowedAt: new Date(),
+    });
+    unfollowed.push({ threadId: thread.id, parentId: parent.id });
+  }
+  return { owner, peer, server, room, unfollowed };
+}
+
+async function readActivityAllTraced(serverId: string, userId: string, limit: number, offset: number) {
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  const root = tracer.startSpan("server.http.request", { surface: "server", kind: "server" });
+  const result = await runWithTraceSpan(root, () => getInboxItems(serverId, userId, {
+    filter: "all",
+    limit,
+    offset,
+    includeUnfollowedThreads: true,
+  }), tracer);
+  root.end();
+  const span = sink.getAllSpans().find((candidate) => candidate.name === "server.http.request");
+  assert.ok(span);
+  const overlayEvents = span.events.filter((event) => event.name === "inbox.unfollowed_overlay.loaded");
+  assert.equal(overlayEvents.length, 1, "one overlay trace event per Activity All read");
+  return { result, overlay: overlayEvents[0]!.attrs ?? {} };
+}
+
+function activityPageShape(result: Awaited<ReturnType<typeof getInboxItems>>) {
+  return {
+    items: result.items.map((item) => ({ ...item })),
+    groups: result.groups,
+    hasMore: result.hasMore,
+    totalCount: result.totalCount,
+  };
+}
+
+test("Activity All below the unfollowed overlay cap: pages, hasMore, totals and groups match the uncapped read", async ({ app }) => {
+  void app;
+  const f = await seedUnfollowedOverlayFixture("overlay-below-cap", 3);
+  const control = await createChannel(f.server.id, "overlay-below-cap-control");
+  await addHuman(control.id, f.owner.id);
+  await createMessage(control.id, "user", f.peer.id, "control activity");
+  try {
+    for (const [limit, offset] of [[2, 0], [2, 2], [1, 3], [30, 0]] as const) {
+      __testUnfollowedOverlayCap.set(null);
+      const uncapped = await readActivityAllTraced(f.server.id, f.owner.id, limit, offset);
+      __testUnfollowedOverlayCap.reset();
+      const capped = await readActivityAllTraced(f.server.id, f.owner.id, limit, offset);
+      assert.deepEqual(activityPageShape(capped.result), activityPageShape(uncapped.result), `page limit=${limit} offset=${offset}`);
+      assert.equal(capped.overlay["inbox.unfollowed_overlay.capped"], false);
+      assert.equal(capped.overlay["inbox.unfollowed_overlay.loaded_count"], 3);
+      assert.equal(capped.overlay["inbox.unfollowed_overlay.max_rows"], Math.max(101, offset + limit + 1));
+    }
+  } finally {
+    __testUnfollowedOverlayCap.reset();
+  }
+});
+
+test("Activity All past the unfollowed overlay cap loads at most the cap, most recent first, and traces the cap hit", async ({ app }) => {
+  void app;
+  const f = await seedUnfollowedOverlayFixture("overlay-past-cap", 5);
+  try {
+    __testUnfollowedOverlayCap.set(null);
+    const uncapped = await readActivityAllTraced(f.server.id, f.owner.id, 1, 0);
+    assert.equal(uncapped.overlay["inbox.unfollowed_overlay.loaded_count"], 5);
+    // limit 1, offset 0: the page window is 2 rows, the cap floor 2.
+    __testUnfollowedOverlayCap.set(2);
+    const capped = await readActivityAllTraced(f.server.id, f.owner.id, 1, 0);
+    assert.equal(capped.overlay["inbox.unfollowed_overlay.capped"], true);
+    assert.equal(capped.overlay["inbox.unfollowed_overlay.max_rows"], 2);
+    const loaded = Number(capped.overlay["inbox.unfollowed_overlay.loaded_count"]);
+    assert.ok(loaded <= 2, `overlay rows loaded (${loaded}) must not exceed the cap`);
+    // The newest unfollowed thread (latest reply) survives the SQL cap, so the
+    // first page is the same row as uncapped.
+    assert.deepEqual(capped.result.items.map(inboxItemIdentityForTest), uncapped.result.items.map(inboxItemIdentityForTest));
+    assert.equal(
+      capped.result.items.some((item) => item.kind === "thread" && item.threadChannelId === f.unfollowed[4]!.threadId),
+      true,
+    );
+    // Past the cap totals are lower bounds, computed from what was loaded.
+    assert.ok(capped.result.totalCount <= uncapped.result.totalCount);
+    assert.equal(capped.result.hasMore, true);
+  } finally {
+    __testUnfollowedOverlayCap.reset();
+  }
+});
+
+test("Activity All does not double count an unfollowed thread that is also a main row past the loaded window", async ({ app }) => {
+  void app;
+  const db = getDb();
+  const f = await seedUnfollowedOverlayFixture("overlay-dedup", 1);
+  const unfollowedThreadId = f.unfollowed[0]!.threadId;
+  // A newer mention in the unfollowed thread: it is a main Activity row too.
+  const mention = await createMessage(unfollowedThreadId, "user", f.peer.id, "@overlay-dedup-owner after unfollow");
+  await db.insert(messageMentions).values({
+    messageId: mention.id,
+    messageSeq: mention.seq,
+    serverId: f.server.id,
+    channelId: unfollowedThreadId,
+    targetType: "user",
+    targetId: f.owner.id,
+    handleAtSendTime: f.owner.name,
+    notifiedAt: new Date(),
+  });
+  await recordTestInboxFact({
+    serverId: f.server.id,
+    receiverId: f.owner.id,
+    kind: "thread",
+    sourceChannelId: unfollowedThreadId,
+    message: mention,
+    personalMention: true,
+  });
+  // Newer main rows push the thread's main row past a small page window.
+  for (let index = 0; index < 3; index += 1) {
+    const channel = await createChannel(f.server.id, `overlay-dedup-newer-${index}`);
+    await addHuman(channel.id, f.owner.id);
+    const message = await createMessage(channel.id, "user", f.peer.id, `newer activity ${index}`);
+    await recordTestInboxFact({ serverId: f.server.id, receiverId: f.owner.id, kind: "channel", sourceChannelId: channel.id, message });
+  }
+
+  const mainOnly = await getInboxItems(f.server.id, f.owner.id, { filter: "all", limit: 100 });
+  assert.equal(
+    mainOnly.items.some((item) => item.kind === "thread" && item.threadChannelId === unfollowedThreadId),
+    true,
+    "fixture: the unfollowed thread must also be a main Activity row",
+  );
+  // The whole list in one window: every main row is loaded, so the dedup is exact.
+  const whole = await readActivityAllTraced(f.server.id, f.owner.id, 100, 0);
+  const distinct = new Set(whole.result.items.map(inboxItemIdentityForTest));
+  assert.equal(distinct.size, whole.result.items.length);
+  assert.equal(whole.result.totalCount, distinct.size);
+
+  const seen: string[] = [];
+  for (let offset = 0; offset < distinct.size; offset += 1) {
+    const page = await readActivityAllTraced(f.server.id, f.owner.id, 1, offset);
+    assert.equal(page.result.totalCount, distinct.size, `deep page offset=${offset} totalCount`);
+    assert.deepEqual(page.result.groups, whole.result.groups, `deep page offset=${offset} groups`);
+    seen.push(...page.result.items.map(inboxItemIdentityForTest));
+  }
+  assert.equal(new Set(seen).size, seen.length, "no row listed twice across pages");
+  assert.deepEqual(seen, whole.result.items.map(inboxItemIdentityForTest));
+});
+
+function inboxItemIdentityForTest(item: { kind: string; threadChannelId?: string; channelId?: string }): string {
+  return `${item.kind}:${item.kind === "thread" || item.kind === "task" ? item.threadChannelId : item.channelId}`;
+}
+
+// A notified outsider @mention is admitted by message_mentions.notified_at,
+// which the RisingWave mention view (rw_inbox_mention_v7) and the sidebar
+// summary trust without re-checking the channel's visibility. Making the
+// channel private must retire that admission (and its inbox fact) for every
+// mentioned principal outside the member set, durably, so the views drop the
+// row through CDC; a member's mention is untouched.
+test("PATCH visibility private retires notified outsider mentions of non-members, keeps members' mentions", async ({ app }) => {
+  const db = getDb();
+  const owner = await seedUser("private-outsider-mention-owner@slock.test", "private-outsider-mention-owner");
+  const outsider = await seedUser("private-outsider-mention-outsider@slock.test", "privateOutsiderMentionOutsider");
+  const retained = await seedUser("private-outsider-mention-retained@slock.test", "privateOutsiderMentionRetained");
+  const server = await createServer("Private Outsider Mention", "private-outsider-mention", owner.id);
+  await addMember(server.id, outsider.id);
+  await addMember(server.id, retained.id);
+  const outsiderAgent = await createAgent(server.id, "private-outsider-mention-agent", { runtime: "codex" });
+  const channel = await createChannel(server.id, "private-outsider-mention-room");
+  await addHuman(channel.id, owner.id);
+  await addHuman(channel.id, retained.id);
+  const ownerToken = await tokenForHuman(owner.email);
+  const outsiderToken = await tokenForHuman(outsider.email);
+  const retainedToken = await tokenForHuman(retained.email);
+
+  const message = await createMessage(channel.id, "user", owner.id, "loop in @privateOutsiderMentionOutsider and @privateOutsiderMentionRetained");
+  const [outsiderMention] = await db.insert(messageMentions).values({
+    messageId: message.id, messageSeq: message.seq, serverId: server.id, channelId: channel.id,
+    targetType: "user", targetId: outsider.id, handleAtSendTime: outsider.name,
+    source: "send_path", notifiableAtSend: false,
+  }).returning({ id: messageMentions.id });
+  await db.insert(messageMentions).values([
+    {
+      messageId: message.id, messageSeq: message.seq, serverId: server.id, channelId: channel.id,
+      // Brought in by the mention's add action: a member whose admission is also notified_at.
+      targetType: "user", targetId: retained.id, handleAtSendTime: retained.name,
+      source: "send_path", notifiableAtSend: false, notifiedAt: new Date(), notifiedByType: "user", notifiedById: owner.id, notifiedAction: "add",
+    },
+    {
+      messageId: message.id, messageSeq: message.seq, serverId: server.id, channelId: channel.id,
+      targetType: "agent", targetId: outsiderAgent.id, handleAtSendTime: outsiderAgent.name,
+      source: "send_path", notifiableAtSend: false, notifiedAt: new Date(), notifiedByType: "user", notifiedById: owner.id, notifiedAction: "notify_only",
+    },
+  ]);
+  await recordInboxNotificationFacts([{
+    receiverType: "agent", receiverId: outsiderAgent.id, serverId: server.id, kind: "channel",
+    sourceChannelId: channel.id, messageId: message.id, messageSeq: message.seq, activityAt: message.createdAt, personalMention: true,
+  }]);
+
+  // The sender notifies the outsider while the channel is public.
+  const notify = await fetch(`${app.baseUrl}/api/messages/mention-actions/execute`, {
+    method: "POST",
+    headers: headers(ownerToken, server.id),
+    body: JSON.stringify({ action: "notify", resolutionIds: [outsiderMention!.id] }),
+  });
+  assert.equal(notify.status, 200);
+  assert.equal(((await notify.json()) as { results: Array<{ status: string }> }).results[0]?.status, "queued");
+
+  const summaryFor = async (token: string) => {
+    const res = await fetch(`${app.baseUrl}/api/channels/unread?summary=1`, { headers: headers(token, server.id) });
+    assert.equal(res.status, 200);
+    return ((await res.json()) as { channels: Record<string, { hasMention: boolean; unreadCount: number }> }).channels;
+  };
+  const inboxNames = async (token: string) => (await fetchInboxAll(app.baseUrl, token, server.id))
+    .some((item) => item.kind === "channel" && item.channelId === channel.id);
+  const factsFor = (receiverId: string) => db.select({ id: inboxNotificationFacts.id }).from(inboxNotificationFacts)
+    .where(and(eq(inboxNotificationFacts.receiverId, receiverId), eq(inboxNotificationFacts.sourceChannelId, channel.id)));
+  const mentionOf = async (targetId: string) => (await db.select().from(messageMentions)
+    .where(and(eq(messageMentions.messageId, message.id), eq(messageMentions.targetId, targetId))))[0];
+
+  // Fixture: while public, the outsider has the mention-only entry.
+  assert.equal((await summaryFor(outsiderToken))[channel.id]?.hasMention, true, "fixture: notified outsider mention while public");
+  assert.equal(await inboxNames(outsiderToken), true, "fixture: mention-only Activity row while public");
+  assert.ok((await factsFor(outsider.id)).length > 0, "fixture: the notify recorded the outsider's inbox fact");
+
+  const res = await fetch(`${app.baseUrl}/api/channels/${channel.id}`, {
+    method: "PATCH",
+    headers: headers(ownerToken, server.id),
+    body: JSON.stringify({ visibility: "private" }),
+  });
+  assert.equal(res.status, 200);
+
+  assert.equal((await summaryFor(outsiderToken))[channel.id], undefined, "the unread summary no longer names the private channel to a non-member");
+  assert.equal(await inboxNames(outsiderToken), false, "Activity no longer lists the private channel to a non-member");
+  const outsiderRow = await mentionOf(outsider.id);
+  assert.equal(outsiderRow?.notifiedAt, null, "the outsider admission (notified_at) is retired");
+  assert.equal(outsiderRow?.notifiedAction, null);
+  assert.deepEqual(await factsFor(outsider.id), [], "the outsider's inbox fact for the channel is gone");
+  const agentRow = await mentionOf(outsiderAgent.id);
+  assert.equal(agentRow?.notifiedAt, null, "a non-member agent's notified mention is retired too");
+  assert.deepEqual(await factsFor(outsiderAgent.id), [], "the non-member agent's inbox fact is gone");
+
+  // The retained member keeps the mention.
+  assert.equal((await summaryFor(retainedToken))[channel.id]?.hasMention, true, "a member keeps the channel's mention");
+  const retainedRow = await mentionOf(retained.id);
+  assert.ok(retainedRow?.notifiedAt, "a member's notified mention is not retired");
+  assert.equal(retainedRow.notifiedAction, "add");
+});
+
+// #wg-rbac:#111 follow-up (Tenny 1fcbd1f0): a notify's read check ran before
+// its transaction, so a PATCH to private committing in between let the notify
+// set notified_at after the retire, re-admitting the outsider's mention. The
+// notify transaction now locks the visibility channel FOR SHARE and checks
+// again: the PATCH lands in the gap here (the seam), and the notify refuses.
+test("a notify racing a PATCH to private is refused under the channel lock, and leaves no admission", async ({ app }) => {
+  const db = getDb();
+  const owner = await seedUser("notify-race-owner@slock.test", "notify-race-owner");
+  const outsider = await seedUser("notify-race-outsider@slock.test", "notifyRaceOutsider");
+  const server = await createServer("Notify Race", "notify-race", owner.id);
+  await addMember(server.id, outsider.id);
+  const channel = await createChannel(server.id, "notify-race-room");
+  await addHuman(channel.id, owner.id);
+  const ownerToken = await tokenForHuman(owner.email);
+  const outsiderToken = await tokenForHuman(outsider.email);
+  const message = await createMessage(channel.id, "user", owner.id, "loop in @notifyRaceOutsider");
+  const [mention] = await db.insert(messageMentions).values({
+    messageId: message.id, messageSeq: message.seq, serverId: server.id, channelId: channel.id,
+    targetType: "user", targetId: outsider.id, handleAtSendTime: outsider.name,
+    source: "send_path", notifiableAtSend: false,
+  }).returning({ id: messageMentions.id });
+
+  setBeforeMentionActionTransactionForTest(async () => {
+    const patched = await fetch(`${app.baseUrl}/api/channels/${channel.id}`, {
+      method: "PATCH", headers: headers(ownerToken, server.id), body: JSON.stringify({ visibility: "private" }),
+    });
+    assert.equal(patched.status, 200);
+  });
+  try {
+    const notify = await fetch(`${app.baseUrl}/api/messages/mention-actions/execute`, {
+      method: "POST", headers: headers(ownerToken, server.id), body: JSON.stringify({ action: "notify", resolutionIds: [mention!.id] }),
+    });
+    assert.equal(notify.status, 200);
+    const result = ((await notify.json()) as { results: Array<{ status: string; reason?: string }> }).results[0];
+    assert.deepEqual({ status: result?.status, reason: result?.reason }, { status: "no_permission", reason: "target_lacks_read_access" });
+  } finally {
+    setBeforeMentionActionTransactionForTest(null);
+  }
+  const [row] = await db.select().from(messageMentions).where(eq(messageMentions.id, mention!.id));
+  assert.equal(row?.notifiedAt, null, "no admission was written after the channel went private");
+  assert.deepEqual(await db.select({ id: inboxNotificationFacts.id }).from(inboxNotificationFacts)
+    .where(and(eq(inboxNotificationFacts.receiverId, outsider.id), eq(inboxNotificationFacts.sourceChannelId, channel.id))), []);
+  const summary = await fetch(`${app.baseUrl}/api/channels/unread?summary=1`, { headers: headers(outsiderToken, server.id) });
+  assert.equal(((await summary.json()) as { channels: Record<string, unknown> }).channels[channel.id], undefined);
+});

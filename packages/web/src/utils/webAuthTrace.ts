@@ -25,8 +25,13 @@
 // (which would read the token AFTER a clear-session removeItem had run).
 import type { AuthVerdict, AuthVerdictSignal } from "./authVerdict";
 import type { AuthRestoreState, AuthRestoreEvent } from "./authRestoreMachine";
+import { sanitizeTraceContentSafetyAttrs } from "@botiverse/raft-shared";
 import type { TraceStatus } from "@botiverse/raft-shared";
-import { assertValidDesktopRuntimeEnvironment, RUNTIME_API_BASE } from "../desktopRuntimeEnvironment";
+import { RUNTIME_API_BASE } from "../runtimeEndpoints";
+import { clientPlatformHint } from "./clientPlatformHint";
+import { WEB_APP_VERSION } from "./webAppVersion";
+import { createPrivacyHold, privacyAllowsQueue, privacyAllowsSend, waitForUrgentTraceSend } from "./webTelemetryPrivacyHold";
+import { commitTraceDropSnapshot, recordTraceDrops, resetTraceDropCounts, takeTraceDropSnapshot, traceDropEventAttrs } from "./webTraceDropCounts";
 
 const API_BASE = RUNTIME_API_BASE;
 
@@ -39,7 +44,10 @@ let TRACE_URL: string = TRACE_URL_FROM_ENV;
 let ENABLED: boolean = Boolean(TRACE_URL);
 const DEPLOYMENT_ENV = (import.meta.env?.VITE_DEPLOYMENT_ENV as string | undefined) || "unknown";
 const RELEASE_SHA = ((import.meta.env?.VITE_COMMIT_SHA as string | undefined) ?? "").trim() || "unknown";
-const APP_VERSION = ((import.meta.env?.VITE_APP_VERSION as string | undefined) ?? "").trim() || "unknown";
+// The running build's version: the desktop app stamps its own release version
+// on the bundle it ships, so this tells desktop releases apart. The package
+// version is the fallback (it used to be "unknown", AndyLok #triage:1683c617).
+const APP_VERSION = WEB_APP_VERSION;
 
 const WEB_TRACE_SCOPE = "web-trace-batch:create";
 // Stay well under the worker contract ceilings (1000 records / 512KB per batch).
@@ -56,7 +64,7 @@ export type AuthTraceEventName =
   | "slock.auth.session_cleared"
   | "slock.auth.cross_tab_sync"
   | "slock.auth.socket_auth"
-  | "slock.auth.protected_request";
+  | "slock.auth.protected_request" | "slock.auth.passkey_autofill_failed";
 
 // Auth work with a real start and end. Each one is sent as a span, and the
 // auth events emitted while it runs carry its trace_id and span_id.
@@ -89,9 +97,19 @@ export type WebHttpClientTraceEventName = "web.http.client";
 // forever while silently leaving the registry.
 export type UploadCapabilityFallbackTraceEventName = "slock.attachment.upload_capability_fallback";
 
+// Failed direct R2 object PUT (#triage:#327) — see utils/directPutFailureTrace.ts.
+export type DirectPutFailureTraceEventName = "slock.attachment.direct_put_failed";
+
 // Inline media preview load failures (bug-triage task #14) — see
 // utils/mediaPreviewErrorTrace.ts.
 export type MediaPreviewErrorTraceEventName = "slock.media_preview.error";
+
+// One per page load: how long the boot took to each milestone (task #3 in
+// #proj-frontend) — see boot/bootTiming.ts.
+export type BootTimingTraceEventName = "slock.web.boot_timing";
+
+// View Context's menu, click and answer (#wg-ax:#28) — see utils/contextViewTrace.ts.
+export type ContextViewTraceEventName = "slock.context_view";
 
 // Names the web may emit as point in time events.
 export type WebEventName =
@@ -101,11 +119,19 @@ export type WebEventName =
   | StateViolationTraceEventName
   | ClientErrorTraceEventName
   | UpdateGateTraceEventName
-  | UploadCapabilityFallbackTraceEventName
-  | MediaPreviewErrorTraceEventName;
+  | UploadCapabilityFallbackTraceEventName | DirectPutFailureTraceEventName | "slock.attachment.upload_finished" // utils/attachmentUploadOutcomeTrace.ts
+  | MediaPreviewErrorTraceEventName
+  | BootTimingTraceEventName | "slock.web.vitals" | "slock.web.jank" | "slock.web.memory" | "slock.web.shell_keep_failed" | "slock.web.message_receive" | "slock.web.sync_gap_recovered"
+  | ContextViewTraceEventName | "slock.open_in_app" | "slock.message_not_found" // utils/openInAppTrace.ts (#proj-mobile:#128), utils/messageNotFoundTrace.ts (#555)
+  | "slock.client_trace.dropped" // records given up after network failures: utils/webTraceDropCounts.ts (#triage:#563)
+  | "slock.composer.mention_list" // how long the chat composer's @ list takes to appear: utils/mentionListTrace.ts (Hands f157b679)
+  | "slock.composer.voice_dictation_session" // composer voice dictation pause/timing & pre-ready buffer metrics (zero transcript text): utils/voiceDictationTrace.ts (#raft-feature-flag:#24)
+  | "slock.activity.item_reappeared" | "slock.activity.done_committed" // an Activity row after its Done: utils/activityDoneTrace.ts (#proj-o11y:#53)
+  | "slock.activity.unread_state_flipped" // an Activity row's unread state flipping on its own: utils/activityUnreadTrace.ts (#proj-o11y:#53)
+  | "desktop.update.check" | "desktop.update.install" | "desktop.update.applied" | "desktop.update.swap" | "desktop.window.recovery" | "desktop.memory"; // Desktop main-process events relayed over IPC (#proj-deskop:#20)
 
-// Names the web may emit as spans with a real duration.
-export type WebSpanName = AuthTraceSpanName | WebHttpClientTraceEventName;
+// Spans with a real duration. `slock.channel.join`: Join clicked to the channel on screen; `web.view.switch`: observability/viewSwitchSpan.ts; `desktop.update.download`: Desktop updater download+assemble+verify span (#proj-deskop:#20).
+export type WebSpanName = AuthTraceSpanName | WebHttpClientTraceEventName | "slock.channel.join" | "web.view.switch" | "desktop.update.download";
 
 export type WebTraceEventName = WebEventName | WebSpanName;
 
@@ -264,7 +290,7 @@ export interface BuildWebTraceRecordOptions {
 export interface WebSpanHandle {
   readonly traceId: string;
   readonly spanId: string;
-  end(status: TraceStatus, attrs?: Record<string, unknown>): void;
+  end(status: TraceStatus, attrs?: Record<string, unknown>, endTimeMs?: number): void;
 }
 
 /** Map an HTTP-ish status to the contract's bounded statusBucket. */
@@ -275,141 +301,12 @@ export function authStatusBucket(status: number | null | undefined): StatusBucke
   return "other";
 }
 
-const AUTH_BOOT_LAST_SEEN_STORAGE_KEY = "slock_auth_boot_last_seen_at";
-const HOUR_MS = 60 * 60 * 1000;
-const DAY_MS = 24 * HOUR_MS;
-
-function parseAuthBootLastSeenAt(previousSeenAt: string | null): number | null {
-  if (!previousSeenAt) return null;
-  const previousMs = Number(previousSeenAt);
-  if (!Number.isFinite(previousMs) || previousMs <= 0) return null;
-  return previousMs;
-}
-
-function authBootLastSeenAgeMs(previousSeenAt: string | null, nowMs: number): number | undefined {
-  const previousMs = parseAuthBootLastSeenAt(previousSeenAt);
-  if (previousMs === null) return undefined;
-  const ageMs = nowMs - previousMs;
-  if (ageMs < 0) return undefined;
-  return Math.trunc(ageMs);
-}
-
-function authBootErrorAttrs(error: unknown): Pick<AuthTraceAttrs, "bootStorageErrorName" | "bootStorageErrorMessage"> {
-  if (!(error instanceof Error)) return { bootStorageErrorMessage: String(error) };
-  return {
-    bootStorageErrorName: error.name || undefined,
-    bootStorageErrorMessage: error.message || undefined,
-  };
-}
-
-export function authBootTokenPresenceBucket(
-  accessToken: string | null,
-  refreshToken: string | null,
-): AuthBootTokenPresenceBucket {
-  if (accessToken && refreshToken) return "token_pair";
-  if (accessToken) return "access_only";
-  if (refreshToken) return "refresh_only";
-  return "none";
-}
-
-export function authBootBrowserBucketFromUserAgent(userAgent: string | null | undefined): AuthBootBrowserBucket {
-  const ua = (userAgent ?? "").toLowerCase();
-  if (!ua) return "unknown";
-  const isIos = /\b(iphone|ipad|ipod)\b/.test(ua);
-  const isEdge = /\b(edg|edgios|edga)\//.test(ua);
-  const isFirefox = /\b(firefox|fxios)\//.test(ua);
-  const isChrome = /\b(chrome|crios|chromium)\//.test(ua) && !isEdge;
-  const isSafari = /\bsafari\//.test(ua) && !isChrome && !isEdge && !/\b(opr|opera)\//.test(ua);
-
-  if (isSafari && !isIos) return "safari";
-  if (isIos) return "ios_webkit";
-  if (isChrome) return "chrome";
-  if (isEdge) return "edge";
-  if (isFirefox) return "firefox";
-  return "other";
-}
-
-export function authBootLastSeenAgeBucket(
-  previousSeenAt: string | null,
-  nowMs: number = Date.now(),
-): AuthBootLastSeenAgeBucket {
-  if (!previousSeenAt) return "unknown";
-  const previousMs = parseAuthBootLastSeenAt(previousSeenAt);
-  if (previousMs === null) return "invalid";
-  const ageMs = nowMs - previousMs;
-  if (ageMs < 0) return "invalid";
-  if (ageMs < HOUR_MS) return "<1h";
-  if (ageMs < DAY_MS) return "1-24h";
-  if (ageMs < 7 * DAY_MS) return "1-7d";
-  return ">=7d";
-}
-
-export function readAuthBootInitTraceAttrs(opts: { nowMs?: number } = {}): Pick<
-  AuthTraceAttrs,
-  | "bootTokenPresence"
-  | "bootStorageAccess"
-  | "bootBrowser"
-  | "bootLastSeenAge"
-  | "bootUserAgentRaw"
-  | "bootLastSeenAgeMs"
-  | "bootStorageErrorName"
-  | "bootStorageErrorMessage"
-  | "routeFamily"
-> {
-  const nowMs = opts.nowMs ?? Date.now();
-  const bootUserAgentRaw = globalThis.navigator?.userAgent || undefined;
-  const bootBrowser = authBootBrowserBucketFromUserAgent(bootUserAgentRaw);
-
-  try {
-    const storage = globalThis.localStorage;
-    if (!storage) {
-      return {
-        routeFamily: "bootstrap",
-        bootBrowser,
-        bootUserAgentRaw,
-        bootTokenPresence: "unknown",
-        bootStorageAccess: "unavailable",
-        bootLastSeenAge: "unknown",
-      };
-    }
-
-    const accessToken = storage.getItem("slock_access_token");
-    const refreshToken = storage.getItem("slock_refresh_token");
-    const previousSeenAt = storage.getItem(AUTH_BOOT_LAST_SEEN_STORAGE_KEY);
-    const bootTokenPresence = authBootTokenPresenceBucket(accessToken, refreshToken);
-    const bootLastSeenAge = authBootLastSeenAgeBucket(previousSeenAt, nowMs);
-    const bootLastSeenAgeMs = authBootLastSeenAgeMs(previousSeenAt, nowMs);
-    let bootStorageAccess: AuthBootStorageAccessBucket = "readable_writable";
-    let storageErrorAttrs: Pick<AuthTraceAttrs, "bootStorageErrorName" | "bootStorageErrorMessage"> = {};
-    try {
-      storage.setItem(AUTH_BOOT_LAST_SEEN_STORAGE_KEY, String(Math.trunc(nowMs)));
-    } catch (error) {
-      bootStorageAccess = "readable_write_error";
-      storageErrorAttrs = authBootErrorAttrs(error);
-    }
-
-    return {
-      routeFamily: "bootstrap",
-      bootBrowser,
-      bootUserAgentRaw,
-      bootTokenPresence,
-      bootStorageAccess,
-      bootLastSeenAge,
-      bootLastSeenAgeMs,
-      ...storageErrorAttrs,
-    };
-  } catch (error) {
-    return {
-      routeFamily: "bootstrap",
-      bootBrowser,
-      bootUserAgentRaw,
-      bootTokenPresence: "unknown",
-      bootStorageAccess: "read_error",
-      bootLastSeenAge: "unknown",
-      ...authBootErrorAttrs(error),
-    };
-  }
-}
+export {
+  authBootBrowserBucketFromUserAgent,
+  authBootLastSeenAgeBucket,
+  authBootTokenPresenceBucket,
+  readAuthBootInitTraceAttrs,
+} from "./authBootInitTrace";
 
 function randomHex(bytes: number): string {
   try {
@@ -502,7 +399,7 @@ export function startWebSpan(name: WebSpanName): WebSpanHandle {
   return {
     traceId,
     spanId,
-    end(status: TraceStatus, attrs: Record<string, unknown> = {}): void {
+    end(status: TraceStatus, attrs: Record<string, unknown> = {}, endTimeMs?: number): void {
       if (ended) return;
       ended = true;
       try {
@@ -511,7 +408,7 @@ export function startWebSpan(name: WebSpanName): WebSpanHandle {
           spanId,
           status,
           startTime,
-          endTime: new Date().toISOString(),
+          endTime: new Date(endTimeMs ?? Date.now()).toISOString(),
         }));
       } catch {
         // Swallow: ending a span must never affect the work it measured.
@@ -539,12 +436,14 @@ export function buildWebEventRecord(
 }
 
 function withDefaultWebAttrs(attrs: Record<string, unknown>): Record<string, unknown> {
+  const safeAttrs = sanitizeTraceContentSafetyAttrs(attrs) ?? {};
   return dropUndefined({
-    ...attrs,
+    ...safeAttrs,
     tabId,
     releaseSha: RELEASE_SHA,
     deploymentEnv: DEPLOYMENT_ENV,
     appVersion: APP_VERSION,
+    clientPlatform: clientPlatformHint(),
     webAssetId: loadedWebAssetId(),
   });
 }
@@ -592,6 +491,9 @@ interface QueuedWebTraceRecord {
   principalId: string | null;
   canBindPrincipal: boolean;
   eligibilityAttempts: number;
+  // When a send of this record first failed retryably (no response, or 5xx);
+  // null until then. Retried until RETRY_GIVE_UP_MS after it (#triage:#563).
+  firstRetryableFailureAtMs: number | null;
 }
 
 let queue: QueuedWebTraceRecord[] = [];
@@ -600,10 +502,25 @@ let flushing = false;
 let lastTerminalAuthVerdictAttrs: AuthTraceAttrs | null = null;
 let lastTerminalAuthVerdictAt = 0;
 const TERMINAL_VERDICT_MIRROR_TTL_MS = 10_000;
-// The scheduled path retries eligibility only. Network/receiver failures stay
-// fire-and-forget drops. Eight 4-second flush opportunities give boot/server
-// hydration a bounded window without creating a permanent logged-out loop.
+// The scheduled path retries eligibility. Eight 4-second flush opportunities
+// give boot/server hydration a bounded window without creating a permanent
+// logged-out loop.
 const MAX_ELIGIBILITY_ATTEMPTS = 8;
+// #triage:#563 (same rules as the mobile app, #triage:#562): a send that got
+// no response (the page is offline, the connection was reset) or a 5xx puts its
+// batch back at the front of the queue, so an event describing a network
+// failure (an upload that failed offline) is not lost with it. A 4xx still
+// drops the batch. Retries wait 4 s, 15 s, 60 s, then every 5 minutes (or go at
+// once on the browser's `online` event); a record is given up 30 minutes after
+// its first failed send; the queue keeps at most 500 records, dropping the
+// oldest. Records keep their original timestamps. Both give-ups are counted
+// and reported as `slock.client_trace.dropped` events (reason aged_out /
+// queue_cap) in the next accepted batch (webTraceDropCounts.ts).
+const RETRY_DELAYS_MS = [4_000, 15_000, 60_000, 300_000] as const;
+const RETRY_GIVE_UP_MS = 30 * 60_000;
+const MAX_RETRY_QUEUE_RECORDS = 500;
+/** Consecutive retryable failures of the scheduled send; 0 when the last send got through. */
+let retryableFailureStreak = 0;
 
 // The scheduled path reuses one scope attestation per (server, principal)
 // until shortly before it expires (server TTL is 10 min). A busy page fills a
@@ -611,6 +528,11 @@ const MAX_ELIGIBILITY_ATTEMPTS = 8;
 // doubled the trace request rate. The receiver verifies signature + exp only.
 const ATTESTATION_REUSE_MARGIN_MS = 60_000;
 let cachedAttestation: { serverId: string; principalId: string; attestation: string; expiresAtMs: number } | null = null;
+function reusableAttestation(serverId: string, principalId: string): string | null {
+  const c = cachedAttestation;
+  return c && c.serverId === serverId && c.principalId === principalId
+    && c.expiresAtMs - Date.now() > ATTESTATION_REUSE_MARGIN_MS ? c.attestation : null;
+}
 
 // Registered synchronously by serverStore at startup. We do NOT import
 // serverStore here (that would re-create the webAuthTrace -> serverStore ->
@@ -651,13 +573,66 @@ function scheduleFlush(): void {
   flushTimer = setTimeout(() => {
     flushTimer = null;
     void flushAuthTraces();
-  }, FLUSH_DELAY_MS);
+  }, retryableFailureStreak > 0
+    ? RETRY_DELAYS_MS[Math.min(retryableFailureStreak, RETRY_DELAYS_MS.length) - 1]
+    : FLUSH_DELAY_MS);
+}
+
+/** Whether a queued record may go out under this server + principal (unbound boot records bind once). */
+function sendableUnder(entry: QueuedWebTraceRecord, serverId: string, principalId: string): boolean {
+  return (entry.serverId === null || entry.serverId === serverId)
+    && (entry.principalId === principalId || (entry.principalId === null && entry.canBindPrincipal));
+}
+
+function recordTimeMs(record: WebTraceRecord | WebEventRecord): number {
+  return Date.parse(record.type === "event" ? record.time : record.end_time);
+}
+
+/** A send with no response or a 5xx: the batch goes back to the front of the queue, bounded. */
+function requeueAfterRetryableFailure(batch: QueuedWebTraceRecord[], serverId: string, principalId: string): void {
+  const now = Date.now();
+  const failed = batch.map((entry) => ({ ...entry, firstRetryableFailureAtMs: entry.firstRetryableFailureAtMs ?? now }));
+  const kept = failed.filter((entry) => now - entry.firstRetryableFailureAtMs < RETRY_GIVE_UP_MS);
+  const agedOut = failed.filter((entry) => now - entry.firstRetryableFailureAtMs >= RETRY_GIVE_UP_MS);
+  recordTraceDrops(serverId, principalId, "aged_out", agedOut.map((entry) => recordTimeMs(entry.record)), now);
+  queue = [...kept, ...queue];
+  if (queue.length > MAX_RETRY_QUEUE_RECORDS) {
+    const overCap = queue.slice(0, queue.length - MAX_RETRY_QUEUE_RECORDS);
+    queue = queue.slice(overCap.length);
+    // Records of another server/principal are dropped by the next flush anyway: not counted.
+    const ownOverCap = overCap.filter((entry) => sendableUnder(entry, serverId, principalId));
+    recordTraceDrops(serverId, principalId, "queue_cap", ownOverCap.map((entry) => recordTimeMs(entry.record)), now);
+  }
+  retryableFailureStreak += 1;
+  // A timer set by an enqueue during this send used the shorter delay; the
+  // finally block reschedules with the new one.
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("online", () => {
+    try {
+      if (!ENABLED || queue.length === 0 || retryableFailureStreak === 0) return;
+      retryableFailureStreak = 0;
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      void flushAuthTraces();
+    } catch {
+      // Swallow: tracing failure must never affect the page.
+    }
+  });
 }
 
 /**
  * Flush queued auth-trace records to the receiver. Fully failure-isolated:
- * any error (attestation, network, serialization) is swallowed and the batch
- * is dropped. Never throws, never touches auth state.
+ * any error is swallowed. No response or a 5xx requeues the batch (bounded
+ * backoff, #triage:#563); anything else drops it. Never throws, never touches
+ * auth state.
  */
 export async function flushAuthTraces(): Promise<void> {
   // Single flight. This check must stay OUTSIDE try/finally: a call that bails
@@ -665,8 +640,13 @@ export async function flushAuthTraces(): Promise<void> {
   // the flush in progress and let the next call start a parallel flush (one
   // extra scope-attestation + web-traces pair per call, 9-10 per burst).
   if (flushing) return;
+  let batch: QueuedWebTraceRecord[] = [];
+  // Set while a fetch is in flight: an exception then means no response came.
+  let awaitingResponse = false;
+  let sendingAs: { serverId: string; principalId: string } | null = null; // for the catch below
   try {
     if (!ENABLED || queue.length === 0) return;
+    if (!privacyAllowsSend()) return; // RAFT_PRIVACY_MODE: held (the answer flushes or drops it)
 
     // Capture auth context SYNCHRONOUSLY, before any await. Tokens are never
     // retained in the queue: every attempt reads only the current credential.
@@ -686,8 +666,7 @@ export async function flushAuthTraces(): Promise<void> {
     // A record captured under server A must never be attested/sent under B.
     // Unbound boot records bind once to the first eligible active server.
     queue = queue
-      .filter((entry) => entry.serverId === null || entry.serverId === serverId)
-      .filter((entry) => entry.principalId === principalId || (entry.principalId === null && entry.canBindPrincipal))
+      .filter((entry) => sendableUnder(entry, serverId, principalId))
       .map((entry) => ({
         ...entry,
         serverId: entry.serverId ?? serverId,
@@ -697,7 +676,8 @@ export async function flushAuthTraces(): Promise<void> {
     if (queue.length === 0) return;
 
     flushing = true;
-    const batch = queue.slice(0, MAX_BATCH_RECORDS);
+    sendingAs = { serverId, principalId };
+    batch = queue.slice(0, MAX_BATCH_RECORDS);
     queue = queue.slice(batch.length);
     const records: WebTraceRecord[] = [];
     const events: WebEventRecord[] = [];
@@ -712,18 +692,11 @@ export async function flushAuthTraces(): Promise<void> {
     // keepalive buffer, and repeated best-effort trace failures can otherwise
     // spam the console with "Reached maximum amount of queued data" errors.
     // Navigation-critical records use the urgent path below.
-    assertValidDesktopRuntimeEnvironment();
-
     const fetchImpl = getFetch();
-    let attestation: string;
-    const reusable = cachedAttestation
-      && cachedAttestation.serverId === serverId
-      && cachedAttestation.principalId === principalId
-      && cachedAttestation.expiresAtMs - Date.now() > ATTESTATION_REUSE_MARGIN_MS;
-    if (reusable) {
-      attestation = cachedAttestation!.attestation;
-    } else {
+    let attestation = reusableAttestation(serverId, principalId);
+    if (!attestation) {
       cachedAttestation = null;
+      awaitingResponse = true;
       const attestationResponse = await fetchImpl(`${API_BASE}/servers/${serverId}/scope-attestation`, {
         method: "POST",
         headers: {
@@ -733,6 +706,12 @@ export async function flushAuthTraces(): Promise<void> {
         },
         body: JSON.stringify({ scope: WEB_TRACE_SCOPE }),
       });
+      awaitingResponse = false;
+      if (attestationResponse.status >= 500) {
+        requeueAfterRetryableFailure(batch, serverId, principalId);
+        return;
+      }
+      retryableFailureStreak = 0; // a non-5xx response: the network is back
       if (!attestationResponse.ok) return; // 4xx/5xx -> drop, no refresh/logout
       const data = (await attestationResponse.json()) as { attestation?: string; expiresAt?: string };
       if (!data?.attestation) return;
@@ -744,25 +723,41 @@ export async function flushAuthTraces(): Promise<void> {
       }
     }
 
+    // Records given up earlier ride along, rebuilt from the counts on every
+    // send (never queued); only an accepted send clears what it reported.
+    const drops = takeTraceDropSnapshot(serverId, principalId);
+    for (const attrs of traceDropEventAttrs(drops)) events.push(buildWebEventRecord("slock.client_trace.dropped", attrs));
+    // Serialize before marking the send in flight: a record that cannot be
+    // serialized is dropped, not retried for 30 minutes as if offline.
+    const traceBody = JSON.stringify({
+      attestation,
+      records,
+      ...(events.length > 0 ? { events } : {}),
+    });
+    awaitingResponse = true;
     const traceResponse = await fetchImpl(`${TRACE_URL}/api/web-traces`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        attestation,
-        records,
-        ...(events.length > 0 ? { events } : {}),
-      }),
+      body: traceBody,
     });
+    awaitingResponse = false;
+    if (traceResponse && traceResponse.status >= 500) {
+      requeueAfterRetryableFailure(batch, serverId, principalId);
+      return;
+    }
+    retryableFailureStreak = 0;
+    if (traceResponse?.ok) commitTraceDropSnapshot(drops);
     // A rejected attestation (e.g. secret rotation) must not be reused.
     if (traceResponse && (traceResponse.status === 401 || traceResponse.status === 403)) {
       cachedAttestation = null;
     }
   } catch {
     // Swallow: tracing failure must never affect auth state.
+    if (awaitingResponse && batch.length > 0 && sendingAs) requeueAfterRetryableFailure(batch, sendingAs.serverId, sendingAs.principalId);
   } finally {
     flushing = false;
     // If more accumulated while flushing, schedule another pass.
-    if (ENABLED && queue.length > 0) scheduleFlush();
+    if (ENABLED && queue.length > 0 && privacyAllowsSend()) scheduleFlush();
   }
 }
 
@@ -792,11 +787,19 @@ async function sendUrgentAuthTraceBatch(
   event: WebEventRecord,
   serverId: string,
   token: string,
+  principalId?: string,
 ): Promise<void> {
   try {
-    assertValidDesktopRuntimeEnvironment();
-
     const fetchImpl = getFetch();
+    // Web events (the crash page): a still-valid scheduled-path attestation of
+    // the same server + principal makes this one request; rejected -> two-step.
+    const cached = principalId ? reusableAttestation(serverId, principalId) : null;
+    if (cached) {
+      const res = await fetchImpl(`${TRACE_URL}/api/web-traces`, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ attestation: cached, records: [], events: [event] }), keepalive: true });
+      if (res.status !== 401 && res.status !== 403) return;
+      cachedAttestation = null;
+    }
     const attestationResponse = await fetchImpl(`${API_BASE}/servers/${serverId}/scope-attestation`, {
       method: "POST",
       headers: {
@@ -827,21 +830,22 @@ interface CapturedUrgentAuthTrace {
   record: WebEventRecord;
   serverId: string;
   token: string;
+  principalId?: string; // set for web events only: auth events skip the cached attestation (always two-step)
 }
+
+// RAFT_PRIVACY_MODE (webTelemetryPrivacyHold.ts): up to 20 urgent sends wait for the answer, which also flushes or drops the queue.
+const urgentHold = createPrivacyHold(20, (c: CapturedUrgentAuthTrace) => sendUrgentAuthTraceBatch(c.record, c.serverId, c.token, c.principalId),
+  (on) => { if (on) queue = []; else if (ENABLED && queue.length > 0) void flushAuthTraces(); });
 
 function captureUrgentWebEvent(
   name: WebEventName,
-  attrs: Record<string, unknown>,
+  attrs: Record<string, unknown>, options: EmitWebEventOptions,
 ): CapturedUrgentAuthTrace | null {
-  if (!ENABLED) return null;
+  if (!ENABLED || !privacyAllowsQueue(0)) return null;
   const serverId = serverIdGetter();
   const token = localStorage.getItem("slock_access_token");
   if (!serverId || !token) return null;
-  return {
-    record: buildWebEventRecord(name, attrs),
-    serverId,
-    token,
-  };
+  return { record: buildWebEventRecord(name, attrs, options), serverId, token, principalId: principalIdGetter() };
 }
 
 function captureUrgentAuthTrace(
@@ -849,7 +853,7 @@ function captureUrgentAuthTrace(
   attrs: AuthTraceAttrs,
   options: EmitWebEventOptions,
 ): CapturedUrgentAuthTrace | null {
-  if (!ENABLED) return null;
+  if (!ENABLED || !privacyAllowsQueue(0)) return null;
 
   // Capture credentials SYNCHRONOUSLY, before constructing/sending. Caller
   // may removeItem(token) immediately after this capture; only values read
@@ -878,25 +882,6 @@ function captureUrgentAuthTrace(
     serverId,
     token,
   };
-}
-
-async function waitForUrgentTraceSend(promise: Promise<void>, timeoutMs: number): Promise<void> {
-  if (timeoutMs <= 0) {
-    await promise;
-    return;
-  }
-
-  let timeout: ReturnType<typeof setTimeout> | null = null;
-  try {
-    await Promise.race([
-      promise,
-      new Promise<void>((resolve) => {
-        timeout = setTimeout(resolve, timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timeout !== null) clearTimeout(timeout);
-  }
 }
 
 /**
@@ -930,22 +915,39 @@ export function emitWebEvent(
   }
 }
 
+/** Whether `emitWebEvent` would queue a record now (receiver set, privacy mode allows): lets samplers skip measuring. */
+export const webTraceCanQueue = (): boolean => ENABLED && privacyAllowsQueue(queue.length);
+
 /** Enqueue an already-completed web span while preserving its trace context. */
 export function emitWebTraceRecord(record: WebTraceRecord): void {
   enqueueWebRecord(record);
 }
 
+function sanitizeWebRecord<T extends WebTraceRecord | WebEventRecord>(record: T): T {
+  const attrs = sanitizeTraceContentSafetyAttrs(record.attrs);
+  if (attrs === record.attrs) return record;
+  if (attrs === undefined) {
+    const { attrs: _dropped, ...rest } = record;
+    return rest as T;
+  }
+  return { ...record, attrs };
+}
+
 function enqueueWebRecord(record: WebTraceRecord | WebEventRecord): void {
   try {
-    if (!ENABLED) return;
+    if (!ENABLED || !privacyAllowsQueue(queue.length)) return;
+    const safeRecord = sanitizeWebRecord(record);
     queue.push({
-      record,
+      record: safeRecord,
       serverId: serverIdGetter() ?? null,
       principalId: principalIdGetter() ?? null,
-      canBindPrincipal: record.name === "slock.auth.boot_init",
+      canBindPrincipal: safeRecord.name === "slock.auth.boot_init",
       eligibilityAttempts: 0,
+      firstRetryableFailureAtMs: null,
     });
-    if (queue.length >= MAX_BATCH_RECORDS) {
+    // A full batch goes at once, but not while backing off: a requeued backlog
+    // would otherwise send on every new record while the page is offline.
+    if (queue.length >= MAX_BATCH_RECORDS && retryableFailureStreak === 0) {
       void flushAuthTraces();
       return;
     }
@@ -990,7 +992,7 @@ export function emitAuthTraceAndFlush(
   try {
     const captured = captureUrgentAuthTrace(name, attrs, options);
     if (!captured) return;
-    void sendUrgentAuthTraceBatch(captured.record, captured.serverId, captured.token);
+    void urgentHold.send(captured);
   } catch {
     // Swallow: emitting a trace must never affect auth control flow.
   }
@@ -1014,7 +1016,7 @@ export async function emitAuthTraceAndFlushBeforeUnload(
     const captured = captureUrgentAuthTrace(name, attrs, {});
     if (!captured) return;
     await waitForUrgentTraceSend(
-      sendUrgentAuthTraceBatch(captured.record, captured.serverId, captured.token),
+      urgentHold.send(captured),
       opts.timeoutMs ?? 500,
     );
   } catch {
@@ -1022,17 +1024,17 @@ export async function emitAuthTraceAndFlushBeforeUnload(
   }
 }
 
-/** Urgent non-auth event for a control path that is about to navigate away. */
+/** Urgent non-auth event (keepalive, never queued), before a likely navigation; signed out: dropped. */
 export async function emitWebEventAndFlushBeforeUnload(
   name: Exclude<WebEventName, AuthTraceEventName>,
   attrs: Record<string, unknown> = {},
-  opts: { timeoutMs?: number } = {},
+  opts: { timeoutMs?: number } & EmitWebEventOptions = {},
 ): Promise<void> {
   try {
-    const captured = captureUrgentWebEvent(name, attrs);
+    const captured = captureUrgentWebEvent(name, attrs, opts);
     if (!captured) return;
     await waitForUrgentTraceSend(
-      sendUrgentAuthTraceBatch(captured.record, captured.serverId, captured.token),
+      urgentHold.send(captured),
       opts.timeoutMs ?? 500,
     );
   } catch {
@@ -1049,7 +1051,9 @@ export async function emitWebEventAndFlushBeforeUnload(
  */
 export function __resetAuthTraceForTest(opts: { traceUrl?: string | null } = {}): void {
   queue = [];
+  resetTraceDropCounts();
   cachedAttestation = null;
+  retryableFailureStreak = 0;
   lastTerminalAuthVerdictAttrs = null;
   lastTerminalAuthVerdictAt = 0;
   flushing = false;

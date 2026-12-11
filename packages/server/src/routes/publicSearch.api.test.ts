@@ -20,6 +20,7 @@ import { addAgent } from "../services/channelService";
 import { agentApiClientFor } from "./internalAgentApi.userChannels.testkit";
 import { createServer, headers, seedUser } from "./channels.api.fixtures";
 import { publicThreadTitle, slugifyForPublicPath } from "./publicSearch";
+import { unknownRouteBody } from "../lib/unknownRoute";
 
 /**
  * Public server SEO, step 1 (#proj-public-server-seo): the search API's
@@ -47,7 +48,6 @@ async function openApp() {
   }
   return openTestApp(REAL_PG_URL ?? "pglite://", 0, {
     humanActivityMuteFlagDefaultEnabled: true,
-    onboardingOpenerFlagDefaultEnabled: false,
   });
 }
 
@@ -301,6 +301,7 @@ test("public search: a long thread is truncated and says so", async () => {
 });
 
 test("public search settings: owner-only switch, and going public gives older rows public ids", async () => {
+  const refusal = (code: string, error: string) => ({ error, code, errorCode: code });
   const app = await openApp();
   try {
     const db = getDb();
@@ -334,10 +335,24 @@ test("public search settings: owner-only switch, and going public gives older ro
       method: "PATCH", headers: adminHeaders, body: JSON.stringify({ publicSearchEnabled: false }),
     });
     assert.equal(adminWrite.status, 403, "admins cannot change the owner's search decision");
+    assert.deepEqual(await adminWrite.json(), refusal("insufficient_role", "Only the server owner can manage public search"));
     const badBody = await fetch(`${settingsUrl}/public-search`, {
       method: "PATCH", headers: ownerHeaders, body: JSON.stringify({ publicSearchEnabled: "no" }),
     });
     assert.equal(badBody.status, 400);
+    assert.deepEqual(await badBody.json(), refusal("invalid_input", "Raft couldn't read whether to turn public search on or off. Reload the page and try again."));
+    // The visibility switch refuses the same way, in its own words.
+    const ownerOnlyVisibility = [403, refusal("insufficient_role", "Only the server owner can manage public visibility")];
+    const adminRead = await fetch(`${settingsUrl}/public-visibility`, { headers: adminHeaders });
+    assert.deepEqual([adminRead.status, await adminRead.json()], ownerOnlyVisibility);
+    const adminPublish = await fetch(`${settingsUrl}/public-visibility`, {
+      method: "PATCH", headers: adminHeaders, body: JSON.stringify({ publiclyVisible: false }),
+    });
+    assert.deepEqual([adminPublish.status, await adminPublish.json()], ownerOnlyVisibility);
+    const badVisibility = await fetch(`${settingsUrl}/public-visibility`, {
+      method: "PATCH", headers: ownerHeaders, body: JSON.stringify({ publiclyVisible: "no" }),
+    });
+    assert.deepEqual([badVisibility.status, await badVisibility.json()], [400, refusal("invalid_input", "Raft couldn't read whether to make this server public. Reload the page and try again.")]);
     const ownerWrite = await fetch(`${settingsUrl}/public-search`, {
       method: "PATCH", headers: ownerHeaders, body: JSON.stringify({ publicSearchEnabled: false }),
     });
@@ -350,6 +365,17 @@ test("public search settings: owner-only switch, and going public gives older ro
       method: "PATCH", headers: ownerHeaders, body: JSON.stringify({ publicSearchEnabled: true }),
     });
     assert.equal(gated.status, 404, "the owner write fails closed while the public server rollout is off");
+    // Off, the settings answer as paths no route takes (the catch-all), for an admin too.
+    const settingsPath = new URL(settingsUrl).pathname;
+    assert.deepEqual(await gated.json(), unknownRouteBody(`${settingsPath}/public-search`));
+    const gatedRead = await fetch(`${settingsUrl}/public-visibility`, { headers: ownerHeaders });
+    assert.deepEqual([gatedRead.status, await gatedRead.json()], [404, unknownRouteBody(`${settingsPath}/public-visibility`)]);
+    const gatedPublish = await fetch(`${settingsUrl}/public-visibility`, {
+      method: "PATCH", headers: ownerHeaders, body: JSON.stringify({ publiclyVisible: true }),
+    });
+    assert.deepEqual([gatedPublish.status, await gatedPublish.json()], [404, unknownRouteBody(`${settingsPath}/public-visibility`)]);
+    const gatedAdminRead = await fetch(`${settingsUrl}/public-visibility`, { headers: adminHeaders });
+    assert.deepEqual([gatedAdminRead.status, await gatedAdminRead.json()], [404, unknownRouteBody(`${settingsPath}/public-visibility`)]);
   } finally {
     await app.close();
   }
@@ -451,7 +477,7 @@ test("public ids leave the server only through the search API: agent server info
     const agent = await createAgent(seed.server.id, "SeoNoLeakBot", { runtime: "claude", model: "sonnet" });
     await addAgent(seed.open.id, agent.id);
     await addAgent(seed.hidden.id, agent.id);
-    const { apiKey } = await mintAgentCredential({ agentId: agent.id, scopes: ["read", "channels"], name: "seo-noleak", createdByUserId: null });
+    const { apiKey } = await mintAgentCredential({ agentId: agent.id, scopes: ["read", "channels"], name: "seo-noleak", issuedVia: "computer", createdByUserId: null });
     const routeIds = (await getDb().select({ publicId: channelPublicRoutes.publicId }).from(channelPublicRoutes))
       .map((row) => row.publicId)
       .concat(seed.serverPid);

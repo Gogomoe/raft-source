@@ -1,5 +1,14 @@
-import type { AgentConfig, AgentMessage, TraceContext } from "@botiverse/raft-shared";
+import type { AgentConfig, AgentMessage, AgentStartOpenTasks, TraceContext } from "@botiverse/raft-shared";
 import type { RecoveryGrant } from "./runtimeOutcomeOutbox";
+
+/**
+ * How a start ended for its caller. `cancelled`: a stop of the agent or the
+ * daemon's shutdown ended it before any process existed, so nothing it carried
+ * (a wake message, buffered deliveries) reached the agent. `started`: every
+ * other end: a spawn, a start joined to one already running, starting or
+ * queued, or a start held or deferred with its messages kept.
+ */
+export type AgentStartOutcome = "started" | "cancelled";
 
 export type AgentStartQueueItem = {
   agentId: string;
@@ -10,6 +19,8 @@ export type AgentStartQueueItem = {
   wakeMessageTransient?: boolean;
   resumeMessages?: AgentMessage[];
   unreadSummary?: Record<string, number>;
+  /** The open tasks the server's resume start named (`agent:start` `openTasks`). */
+  openTasks?: AgentStartOpenTasks;
   resumePrompt?: string;
   launchId?: string;
   // RFC 071: the recovery grant of the admitted human start this start is
@@ -24,7 +35,7 @@ export type AgentStartQueueItem = {
   // Trace parent of the request that asked for this start. The spawn span
   // is created under it, even when the start waits in the queue.
   traceParent?: TraceContext | null;
-  resolve: () => void;
+  resolve: (outcome: AgentStartOutcome) => void;
   reject: (err: unknown) => void;
 };
 
@@ -94,6 +105,10 @@ export class AgentStartCoordinator {
 
   getQueued(agentId: string): AgentStartQueueItem | undefined {
     return this.queuedByAgent.get(agentId);
+  }
+
+  queuedItems(): IterableIterator<AgentStartQueueItem> {
+    return this.queuedByAgent.values();
   }
 
   queueAgeMs(agentId: string, now: number): number {

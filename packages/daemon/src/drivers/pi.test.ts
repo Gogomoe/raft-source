@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { classifySpawnFailure } from "../spawnFailureClassification";
+import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { createConnection, type AddressInfo, type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { BUILTIN_RUNTIME_HOST_PROVIDER_ENV_SCRUB_KEYS, eventsForSpan, PI_BUILTIN_PROVIDER_CONNECTION_PROBES, providerRequestId, RUNTIME_CONFIG_VERSION } from "@botiverse/raft-shared";
+import { BasicTracer, BUILTIN_RUNTIME_CUSTOM_MODEL_PRESET_PROVIDER_IDS, BUILTIN_RUNTIME_HOST_PROVIDER_ENV_SCRUB_KEYS, createSpanAttrContractTracer, eventsForSpan, MemoryTraceSink, PI_BUILTIN_PROVIDER_CONNECTION_PROBES, providerRequestId, RUNTIME_CONFIG_VERSION } from "@botiverse/raft-shared";
 import fc from "fast-check";
 import {
   BuiltInDriver,
@@ -13,6 +14,7 @@ import {
   PiSdkRuntimeSession,
   buildBuiltInAgentDir,
   buildPiSessionCreateEnvPatch,
+  buildPiToolSpawnEnv,
   buildBuiltInSessionDir,
   buildPiLegacyRpcArgs,
   buildPiSessionDir,
@@ -36,6 +38,8 @@ import {
   withProcessEnvPatch,
   __piPromptsInFlightForTest,
 } from "./pi";
+import { piSessionMemoryAttrs } from "./piSessionMemory";
+import { DAEMON_CORE_TRACE_ATTR_CONTRACTS } from "../core";
 import { waitForState } from "../testing/drydock";
 import type { ProviderRequestObserver } from "../providerRequestFetch";
 import {
@@ -50,10 +54,12 @@ import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { streamSimple as streamSimpleAnthropicMessages } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { getGlobalDispatcher } from "undici";
 import net from "node:net";
-import { resolveRuntimeSessionRef, writeRuntimeLifecycleDiagnosticRecord } from "./runtimeArtifacts";
+import { MAX_RUNTIME_SESSION_HANDOFF_AGE_MS, MAX_RUNTIME_SESSION_HANDOFF_FILES, pruneRuntimeSessionHandoffs, resolveRuntimeSessionRef, writeRuntimeLifecycleDiagnosticRecord, writeRuntimeTerminalCauseRecord } from "./runtimeArtifacts";
 import type { ParsedEvent, SpawnContext } from "./types";
 import { traceRows } from "../testing/traceRows";
 import { makeDeterministicTracer } from "../testing/deterministicTracer";
+import { answerGatewayModelListRead } from "../testing/gatewayModelListProbe";
+import { installDaemonFetchMockForTests } from "../daemonFetch";
 
 function makeSpawnContext(
   overrides: Partial<SpawnContext["config"]> = {},
@@ -190,13 +196,15 @@ test("Built-in driver is a separate preset runtime with static launchable models
       protocolVersion: 1,
       runtime: "builtin",
       runtimeVersion: driver.probe().version,
+      customModelProviderIds: [...BUILTIN_RUNTIME_CUSTOM_MODEL_PRESET_PROVIDER_IDS],
     });
     assert.equal(detected.value.models.some((model) => model.id === "deepseek/deepseek-v4-pro" && model.verified === "launchable"), true);
     // 0.86.0 renamed this entry: deepseek-v4-flash -> deepseek-flash ("DeepSeek V4.1 Flash").
     assert.equal(detected.value.models.some((model) => model.id === "deepseek/deepseek-flash" && model.verified === "launchable"), true);
     assert.equal(detected.value.models.some((model) => model.id === "openai/gpt-5.4" && model.verified === "launchable"), true);
     assert.equal(detected.value.models.some((model) => model.id === "moonshotai-cn/kimi-k2.7-code" && model.verified === "launchable"), true);
-    assert.equal(detected.value.models.some((model) => model.id === "xiaomi/mimo-v2.5-pro" && model.verified === "launchable"), true);
+    // 1.4.0 dropped the MiMo V2.5 ids; V2.6-Pro is the provider default now.
+    assert.equal(detected.value.models.some((model) => model.id === "xiaomi/mimo-v2.6-pro" && model.verified === "launchable"), true);
   } finally {
     restoreEnv("PI_CODING_AGENT_DIR", previousAgentDir);
     restoreEnv("TASK349_PI_API_KEY", previousTaskKey);
@@ -315,6 +323,77 @@ test("createPiAgentSessionForContext resolves explicit Pi package extension mode
     session.dispose();
   }
 });
+
+test("a live Pi session counts in the memory event until it is disposed", async () => {
+  const fixture = createPiExtensionModelFixture(onTestFinished);
+  const before = piSessionMemoryAttrs(Date.now()).pi_session_count ?? 0;
+
+  const session = await withPiExtensionEnv(fixture, () =>
+    createPiAgentSessionForContext(makeSpawnContext({ model: fixture.modelId }), "pi-memory-session"));
+  try {
+    const attrs = piSessionMemoryAttrs(Date.now());
+    assert.equal(attrs.pi_session_count, before + 1);
+    assert.equal(typeof attrs.pi_session_entry_count, "number");
+    assert.ok((attrs.pi_oldest_session_age_ms ?? -1) >= 0, "age comes from the session header");
+  } finally {
+    session.dispose();
+  }
+  assert.equal(piSessionMemoryAttrs(Date.now()).pi_session_count ?? 0, before);
+});
+
+// #proj-raft-computer:1bfb0122 (Archer's review): a Pi runtime model missing
+// in a workspace with Pi code names the session's real agent dir; Built-in,
+// whose models come from Raft's presets, keeps the usual sentence.
+for (const runtime of ["pi", "builtin"] as const) {
+  test(`a missing model in a workspace with Pi extensions: ${runtime}`, async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "pi-missing-ws-"));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const workingDirectory = path.join(root, "workspace");
+    const agentDir = path.join(root, "custom-agent-dir");
+    mkdirSync(path.join(workingDirectory, ".pi", "extensions"), { recursive: true });
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(path.join(workingDirectory, ".pi", "extensions", "noname.ts"), "export default () => {}");
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    try {
+      const error = await createPiAgentSessionForContext(
+        makeSpawnContext(
+          runtime === "pi"
+            ? { model: "wildwork/noname" }
+            : {
+              runtime: "builtin",
+              model: "definitely-missing-model",
+              runtimeConfig: {
+                version: RUNTIME_CONFIG_VERSION,
+                runtime: "builtin",
+                provider: { kind: "preset", providerId: "qwen-token-plan-cn", apiKey: "sk-missing-ws-test" },
+                hostUserState: "forbidden",
+                model: { kind: "preset", id: "definitely-missing-model" },
+                mode: { kind: "default" },
+                envVars: null,
+              },
+            },
+          { workingDirectory },
+        ),
+        `missing-ws-${runtime}`,
+        runtime === "builtin" ? { agentDir, sessionDir: path.join(root, "sessions"), isolateHostProviderEnv: true } : undefined,
+      ).then(() => null, (e: unknown) => e);
+      assert.ok(error instanceof Error);
+      const message = classifySpawnFailure(error).userMessage;
+      if (runtime === "pi") {
+        assert.match(message, /workspace has Pi code that Raft no longer loads/);
+        // The folder outside the home folder is named, not shown (displayHostDir).
+        // Outside because the suite points HOME/USERPROFILE at a temp dir beside it (scripts/vitest/clearAgentEnv.ts).
+        assert.ok(message.includes("install that extension or package on the Computer, in its Pi agent folder"), message);
+        assert.ok(!message.includes(agentDir), message);
+      } else {
+        assert.doesNotMatch(message, /workspace/);
+      }
+    } finally {
+      restoreEnv("PI_CODING_AGENT_DIR", previous);
+    }
+  });
+}
 
 test("createPiAgentSessionForContext persists an early startup failure without a native transcript", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "pi-startup-failure-"));
@@ -810,70 +889,6 @@ test("Built-in records a transcript persistence failure outside the transcript",
   }
 });
 
-test("managed compatible connection materializes a secret-free gateway projection for SDK launch", async () => {
-  const root = mkdtempSync(path.join(os.tmpdir(), "slock-managed-provider-model-"));
-  const workingDirectory = path.join(root, "workspace");
-  const { sink, tracer, traceId } = makeDeterministicTracer();
-  mkdirSync(workingDirectory, { recursive: true });
-
-  try {
-    const session = await createPiAgentSessionForContext(
-      makeSpawnContext({
-        runtime: "builtin",
-        model: "managed-e2e-model",
-        envVars: {
-          OPENAI_API_KEY: "managed-launch-key",
-          OPENAI_BASE_URL: "http://127.0.0.1:8788/v1",
-        },
-        providerConnection: {
-          providerId: "openai-compatible",
-          endpointUrl: "http://127.0.0.1:8788/v1",
-          supportsImageInput: true,
-        },
-        runtimeConfig: {
-          version: RUNTIME_CONFIG_VERSION,
-          runtime: "builtin",
-          provider: {
-            kind: "connection",
-            connectionId: "11111111-1111-4111-8111-111111111111",
-          },
-          hostUserState: "forbidden",
-          model: { kind: "custom", name: "managed-e2e-model" },
-          mode: { kind: "default" },
-        },
-      }, { workingDirectory, launchId: "managed-launch-1", tracer }),
-      "managed-provider-session",
-      {
-        agentDir: buildBuiltInAgentDir(workingDirectory),
-        sessionDir: buildBuiltInSessionDir(workingDirectory),
-        traceName: "daemon.builtin.managed.session.create",
-        exposeLaunchTraceEvidence: true,
-        exposeLaunchEnvToTools: false,
-        isolateHostProviderEnv: true,
-      },
-    );
-
-    try {
-      assert.equal(session.model?.provider, "openai");
-      assert.equal(session.model?.id, "managed-e2e-model");
-      assert.equal(session.model?.baseUrl, "http://127.0.0.1:8788/v1");
-      assert.deepEqual(session.model?.input, ["text", "image"]);
-      assert.equal((await session.modelRuntime.getAuth("openai"))?.auth.apiKey, "managed-launch-key");
-      const traceSpan = traceRows(sink, traceId)
-        .find((span) => span.name === "daemon.builtin.managed.session.create");
-      assert.equal(traceSpan?.attrs?.provider_id, "openai-compatible");
-      assert.equal(traceSpan?.attrs?.base_url_present, true);
-      assert.equal(traceSpan?.attrs?.provider_key_present, true);
-      assert.equal(traceSpan?.attrs?.provider_key_source, "server_managed_connection");
-      assert.equal(JSON.stringify(traceSpan).includes("managed-launch-key"), false);
-    } finally {
-      session.dispose();
-    }
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test("daemon Pi provider requests traverse a real CONNECT proxy when the gateway is directly unreachable", { timeout: 10_000 }, async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "slock-pi-provider-proxy-"));
   const workingDirectory = path.join(root, "workspace");
@@ -882,6 +897,7 @@ test("daemon Pi provider requests traverse a real CONNECT proxy when the gateway
   mkdirSync(workingDirectory, { recursive: true });
 
   const provider = createServer((req, res) => {
+    if (answerGatewayModelListRead(req, res)) return;
     providerRequests.push(req.url ?? "");
     req.resume();
     res.writeHead(200, {
@@ -998,7 +1014,9 @@ test("daemon Pi provider requests traverse a real CONNECT proxy when the gateway
       { apiKey: "sk-proxy-proof", maxRetries: 0 },
     ).result();
     assert.equal(failedResult.stopReason, "error");
-    assert.equal(failedResult.errorMessage, "terminated");
+    // pi 1.5.1 appends the transport detail ("terminated: other side closed (UND_ERR_SOCKET)")
+    // to the same abort; the failure is still the terminated stream.
+    assert.match(String(failedResult.errorMessage), /^terminated\b/u);
     assert.equal(typeof failedResult.errorMessage, "string");
     assert.deepEqual(providerRequests, ["/v1/chat/completions", "/v1/chat/completions"]);
 
@@ -1023,6 +1041,7 @@ test("concurrent Pi sessions keep distinct proxy routes and dispose independentl
 
   function createProvider(label: string, requests: string[]): Server {
     return createServer((req, res) => {
+      if (answerGatewayModelListRead(req, res)) return;
       requests.push(req.url ?? "");
       req.resume();
       res.writeHead(200, {
@@ -1166,6 +1185,8 @@ test("Built-in gateway inherits Qwen Token Plan payload compatibility from the P
   const root = mkdtempSync(path.join(os.tmpdir(), "slock-builtin-qwen-token-plan-"));
   const workingDirectory = path.join(root, "workspace");
   mkdirSync(workingDirectory, { recursive: true });
+  // The session reads the gateway's model list first (#proj-runtime:#53); this real host is not reached.
+  const restoreFetch = installDaemonFetchMockForTests((async () => new Response("not found", { status: 404 })) as typeof fetch);
 
   try {
     const session = await createPiAgentSessionForContext(
@@ -1179,7 +1200,7 @@ test("Built-in gateway inherits Qwen Token Plan payload compatibility from the P
           provider: {
             kind: "gateway",
             providerId: "openai-compatible",
-            baseUrl: "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/",
+            baseUrl: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1/",
             apiKey: "sk-qwen-token-plan-test",
             supportsImageInput: true,
           },
@@ -1210,7 +1231,9 @@ test("Built-in gateway inherits Qwen Token Plan payload compatibility from the P
       assert.equal(model.id, "qwen3.8-max");
       assert.equal(model.api, "openai-completions");
       const openAIModel = model as Model<"openai-completions">;
-      assert.equal(openAIModel.compat?.supportsDeveloperRole, false);
+      // pi 1.6.0 dropped the explicit `supportsDeveloperRole: false` from the Qwen entries, and a gateway is
+      // registered as `openai`, so Raft states the role from the endpoint: off api.openai.com, system.
+      assert.equal(openAIModel.compat?.supportsDeveloperRole, false, "stated from the endpoint: a gateway is registered as `openai`, so pi would otherwise pick the developer role");
       assert.equal(openAIModel.compat?.supportsStore, false);
       assert.equal(openAIModel.compat?.thinkingFormat, "qwen");
       assert.equal(model.name, "Qwen3.8 Max");
@@ -1248,6 +1271,7 @@ test("Built-in gateway inherits Qwen Token Plan payload compatibility from the P
       session.dispose();
     }
   } finally {
+    restoreFetch();
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -1296,10 +1320,12 @@ test("Built-in Qwen Token Plan CN preset resolves without a custom gateway and e
       assert.ok(model);
       assert.equal(model.provider, "qwen-token-plan-cn");
       assert.equal(model.id, "qwen3.8-max");
-      assert.equal(model.baseUrl, "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1");
+      assert.equal(model.baseUrl, "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1");
       assert.equal(model.api, "openai-completions");
       const openAIModel = model as Model<"openai-completions">;
-      assert.equal(openAIModel.compat?.supportsDeveloperRole, false);
+      // The provider is registered under its own id here, so pi's endpoint detection keeps the system role
+      // (pi 1.6.0 dropped the explicit `supportsDeveloperRole: false` from the Qwen entries).
+      assert.equal(openAIModel.compat?.supportsDeveloperRole, undefined, "left to endpoint detection, which keeps the system role off api.openai.com");
       assert.equal(openAIModel.compat?.supportsStore, false);
       assert.equal(openAIModel.compat?.thinkingFormat, "qwen");
 
@@ -1817,6 +1843,272 @@ test("SDK event mapping fails closed when retry terminal sequencing is incomplet
   ]);
 });
 
+// pi-ai maps an OpenAI-compatible `finish_reason: "error"` to this message. Since pi-ai 1.6.1 that
+// text is in its RETRYABLE_PROVIDER_ERROR_PATTERN, so Pi's own AgentSession retries the stop
+// (auto_retry_*) inside the run: Raft no longer continues past it, and only holds the error until
+// the turn settles, then surfaces it (see the real-chain test below).
+const PROVIDER_FINISH_ERROR = "Provider finish_reason: error";
+
+function piToolRunThenAssistant(callId: string, final: Record<string, unknown>): AgentSessionEvent[] {
+  return [
+    { type: "agent_start" },
+    {
+      type: "message_end",
+      message: {
+        role: "assistant",
+        stopReason: "toolUse",
+        content: [{ type: "toolCall", id: callId, name: "bash", arguments: { command: "ls" } }],
+      },
+    },
+    { type: "tool_execution_start", toolCallId: callId, toolName: "bash", args: { command: "ls" } },
+    { type: "tool_execution_end", toolCallId: callId, toolName: "bash", isError: false },
+    { type: "message_end", message: { role: "toolResult", toolCallId: callId, content: [{ type: "text", text: "ok" }] } },
+    { type: "message_end", message: { role: "assistant", ...final } },
+    { type: "agent_end", messages: [], willRetry: false },
+    { type: "agent_settled", aborted: false },
+  ] as unknown as AgentSessionEvent[];
+}
+
+function piToolRunThenFinishError(callId: string): AgentSessionEvent[] {
+  return piToolRunThenAssistant(callId, { stopReason: "error", errorMessage: PROVIDER_FINISH_ERROR, content: [] });
+}
+
+test("SDK event mapping holds an empty finish_reason error until the turn settles, then surfaces it", () => {
+  const state = createPiSdkEventMappingState("pi-session-finish-error");
+  const events = piToolRunThenFinishError("call-1").flatMap((event) => mapPiSdkEventToParsedEvents(event, state));
+
+  assert.deepEqual(events.filter((event) => event.kind === "error"), [
+    { kind: "error", message: PROVIDER_FINISH_ERROR },
+  ]);
+  assert.deepEqual(events.filter((event) => event.kind === "turn_end"), [
+    { kind: "turn_end", sessionId: "pi-session-finish-error" },
+  ]);
+  assert.equal(events.filter((event) => event.kind === "tool_call").length, 1, "the committed tool run is untouched");
+});
+
+test("SDK event mapping surfaces a provider finish error the same way whatever preceded it", () => {
+  // Pi retries the stop itself, so none of these is Raft's to continue past any more: each is held
+  // to the settle and surfaced there, exactly once, with the turn ending once.
+  const cases: Array<{ name: string; sequence: AgentSessionEvent[] }> = [
+    {
+      name: "no committed tool result before it",
+      sequence: [
+        { type: "agent_start" },
+        { type: "message_end", message: { role: "user", content: [{ type: "text", text: "hi" }] } },
+        { type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: PROVIDER_FINISH_ERROR, content: [] } },
+        { type: "agent_end", messages: [], willRetry: false },
+        { type: "agent_settled", aborted: false },
+      ] as unknown as AgentSessionEvent[],
+    },
+    {
+      name: "the failed response produced output",
+      sequence: piToolRunThenAssistant("call-1", {
+        stopReason: "error",
+        errorMessage: PROVIDER_FINISH_ERROR,
+        content: [{ type: "text", text: "partial answer" }],
+      }),
+    },
+    {
+      name: "the failed response started a tool call",
+      sequence: piToolRunThenAssistant("call-1", {
+        stopReason: "error",
+        errorMessage: PROVIDER_FINISH_ERROR,
+        content: [{ type: "toolCall", id: "call-2", name: "bash", arguments: {} }],
+      }),
+    },
+    {
+      name: "a different finish reason",
+      sequence: piToolRunThenAssistant("call-1", {
+        stopReason: "error",
+        errorMessage: "Provider finish_reason: content_filter",
+        content: [],
+      }),
+    },
+    {
+      name: "the run was aborted",
+      sequence: piToolRunThenFinishError("call-1").map((event) => (
+        event.type === "agent_settled" ? { ...event, aborted: true } : event
+      )),
+    },
+  ];
+  for (const { name, sequence } of cases) {
+    const state = createPiSdkEventMappingState(`pi-session-${name}`);
+    const events = sequence.flatMap((event) => mapPiSdkEventToParsedEvents(event, state));
+    assert.equal(events.filter((event) => event.kind === "error").length, 1, name);
+    assert.equal(events.filter((event) => event.kind === "turn_end").length, 1, name);
+  }
+});
+
+/** A fake AgentSession that replays one queued run per prompt. */
+function createFakeSession(sessionId: string, runs: AgentSessionEvent[][], calls: string[]) {
+  let listener: ((event: AgentSessionEvent) => void) | null = null;
+  let runIndex = 0;
+  const run = async () => {
+    for (const event of runs[runIndex++] ?? []) listener?.(event);
+  };
+  return {
+    sessionId,
+    isStreaming: false,
+    subscribe(cb: (event: AgentSessionEvent) => void) {
+      listener = cb;
+      return () => {
+        listener = null;
+      };
+    },
+    async prompt(text: string) {
+      calls.push(`prompt:${text}`);
+      await run();
+    },
+    async steer() {},
+    async abort() {},
+    dispose() {
+      calls.push("dispose");
+    },
+  };
+}
+
+async function runFinishErrorRuntime(runs: AgentSessionEvent[][]) {
+  const { tracer } = makeDeterministicTracer();
+  const calls: string[] = [];
+  const events: ParsedEvent[] = [];
+  const workingDirectory = mkdtempSync(path.join(os.tmpdir(), "pi-finish-error-"));
+  const runtime = new PiSdkRuntimeSession(
+    makeSpawnContext({}, { tracer, launchId: "launch-finish-error", workingDirectory }),
+    () => undefined,
+    async () => createFakeSession("pi-session-finish-error-runtime", runs, calls) as unknown as AgentSession,
+  );
+  runtime.on("runtime_event", (event) => events.push(event));
+  try {
+    assert.deepEqual(await runtime.start({ text: "do the work" }), { ok: true, acceptedAs: "prompt" });
+    await waitForState(
+      () => events.some((event) => event.kind === "turn_end"),
+      "the daemon turn ended",
+      { timeoutMs: 1_000, pollIntervalMs: 10 },
+    );
+    // Let a late failure or a second turn_end show up before asserting there is none.
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    rmSync(workingDirectory, { recursive: true, force: true });
+  }
+  return { calls, events };
+}
+
+test("⭐ PiSdkRuntimeSession ends the turn with Pi's provider error and sends nothing of its own", async () => {
+  const { calls, events } = await runFinishErrorRuntime([piToolRunThenFinishError("call-1")]);
+
+  assert.deepEqual(calls, ["prompt:do the work"], "the driver adds no message of its own");
+  assert.equal(events.filter((event) => event.kind === "tool_call").length, 1);
+  assert.deepEqual(events.filter((event) => event.kind === "error" || event.kind === "delivery_error"), [
+    { kind: "error", message: PROVIDER_FINISH_ERROR },
+  ]);
+  assert.equal(events.filter((event) => event.kind === "turn_end").length, 1);
+});
+
+/**
+ * A loopback OpenAI-compatible gateway for the real Pi chain: a bash tool call, then a response
+ * that is nothing but `finish_reason: "error"`, then (Pi's own retry of it) a plain answer.
+ */
+function startFinishErrorGateway(command: string): { server: Server; bodies: Array<Record<string, any>> } {
+  const bodies: Array<Record<string, any>> = [];
+  const server = createServer((req, res) => {
+    if (answerGatewayModelListRead(req, res)) return;
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      bodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      const id = `chatcmpl-finish-error-${bodies.length}`;
+      const chunk = (choice: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+        `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: 1, model: "gateway-finish-error-model", choices: [{ index: 0, ...choice }], ...extra })}\n\n`;
+      const usage = { usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 } };
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+      if (bodies.length === 1) {
+        res.write(chunk({
+          delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_finish_1", type: "function", function: { name: "bash", arguments: JSON.stringify({ command }) } }] },
+          finish_reason: null,
+        }));
+        res.write(chunk({ delta: {}, finish_reason: "tool_calls" }, usage));
+      } else if (bodies.length === 2) {
+        // pi-ai 1.5.2 maps this to stopReason "error", errorMessage "Provider finish_reason: error", no content.
+        res.write(chunk({ delta: {}, finish_reason: "error" }, usage));
+      } else {
+        res.write(chunk({ delta: { content: "done" }, finish_reason: null }));
+        res.write(chunk({ delta: {}, finish_reason: "stop" }, usage));
+      }
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  return { server, bodies };
+}
+
+test("⭐ real Pi chain: Pi retries an empty finish_reason error after a tool result itself, without re-running the tool", { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "slock-pi-finish-error-"));
+  const workingDirectory = path.join(root, "workspace");
+  mkdirSync(workingDirectory, { recursive: true });
+  const marker = path.join(root, "tool-ran.txt");
+  const gateway = startFinishErrorGateway(`echo ran >> ${JSON.stringify(marker)}`);
+  const port = await listenOnLoopback(gateway.server);
+  const sink = new MemoryTraceSink();
+  const runtime = new BuiltInDriver().createSession(makeSpawnContext({
+    runtime: "builtin",
+    model: "gateway-finish-error-model",
+    runtimeConfig: {
+      version: RUNTIME_CONFIG_VERSION,
+      runtime: "builtin",
+      provider: {
+        kind: "gateway",
+        providerId: "openai-compatible",
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: "sk-finish-error",
+        supportsImageInput: false,
+      },
+      hostUserState: "forbidden",
+      model: { kind: "custom", name: "gateway-finish-error-model" },
+      mode: { kind: "default" },
+    },
+  }, {
+    workingDirectory,
+    launchId: "launch-finish-error-real",
+    // The production layering: attrs outside DAEMON_CORE_TRACE_ATTR_CONTRACTS are dropped.
+    tracer: createSpanAttrContractTracer(new BasicTracer({ sink }), DAEMON_CORE_TRACE_ATTR_CONTRACTS),
+  }));
+  const events: ParsedEvent[] = [];
+  const promptSpans = () => traceRows(sink).filter((row) => row.name === "daemon.pi.prompt");
+  let promptSpansAtTurnEnd: number | null = null;
+  runtime.on("runtime_event", (event) => {
+    events.push(event);
+    if (event.kind === "turn_end") promptSpansAtTurnEnd = promptSpans().length;
+  });
+  try {
+    await runtime.start({ text: "do the work", sessionId: "pi-finish-error-real" });
+    await waitForState(() => events.some((event) => event.kind === "turn_end"), "the daemon turn ended", { timeoutMs: 20_000, pollIntervalMs: 10 });
+    await waitForState(() => promptSpans().length === 1, "the prompt resolved", { timeoutMs: 5_000, pollIntervalMs: 10 });
+
+    // Tool call, the empty error stop, Pi's own retry of it: and nothing after it.
+    assert.equal(gateway.bodies.length, 3, JSON.stringify(gateway.bodies.map((body) => body.messages?.at(-1))));
+    // The tool ran once: neither Pi nor the retry replayed it.
+    assert.equal(readFileSync(marker, "utf8"), "ran\n");
+    assert.equal(events.filter((event) => event.kind === "tool_call").length, 1);
+    assert.deepEqual(events.filter((event) => event.kind === "error" || event.kind === "delivery_error"), [],
+      "pi-ai 1.6.1 retries this stop itself, so the turn ends without a provider error");
+    assert.equal(events.filter((event) => event.kind === "turn_end").length, 1);
+    assert.equal(promptSpans()[0]?.status, "ok");
+
+    // The retry is Pi's, not the daemon's: the same context goes out again, with no message of
+    // ours in it (the continuation this replaced injected a hidden `raft_provider_finish_error_continue`).
+    const retried = gateway.bodies[2]!.messages as Array<{ role: string }>;
+    assert.deepEqual(retried, gateway.bodies[1]!.messages, "the retried request repeats the failed one exactly");
+    assert.equal(retried.at(-1)?.role, "tool", "the committed tool result is still the last message");
+    assert.ok(!JSON.stringify(retried).includes("raft_provider_finish_error_continue"), JSON.stringify(retried.at(-1)));
+
+    // The daemon added nothing of its own, so it has no continuation to trace.
+    assert.deepEqual(traceRows(sink).filter((row) => row.name === "daemon.pi.provider_finish_error.continued"), []);
+  } finally {
+    await runtime.stop();
+    await closeServer(gateway.server);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("SDK event mapping emits token_usage from message_end usage on a successful turn", () => {
   const state = createPiSdkEventMappingState("pi-session-usage");
   const events = mapPiSdkEventToParsedEvents({
@@ -2062,6 +2354,19 @@ test("SDK event mapping runtime-normalizes a malicious compaction reason before 
     },
   ]);
   assert.doesNotMatch(JSON.stringify(events), /reviewer|secret|provider\.example|private/iu);
+});
+
+test("SDK event mapping pairs each compaction start with its own end by cycle id", () => {
+  const state = createPiSdkEventMappingState();
+  const map = (event: Record<string, unknown>) => mapPiSdkEventToParsedEvents(event as unknown as AgentSessionEvent, state, undefined)
+    .filter((parsed) => parsed.kind.startsWith("compaction_"));
+  const end = { type: "compaction_end", reason: "manual", result: { summary: "s" }, aborted: false, willRetry: false };
+  assert.deepEqual(map({ type: "compaction_start", reason: "manual" }), [{ kind: "compaction_started", cycleId: 1 }]);
+  assert.deepEqual(map(end), [{ kind: "compaction_finished", cycleId: 1 }]);
+  // A repeated end has no open start, so it claims no cycle.
+  assert.deepEqual(map(end), [{ kind: "compaction_finished" }]);
+  assert.deepEqual(map({ type: "compaction_start", reason: "threshold" }), [{ kind: "compaction_started", cycleId: 2 }]);
+  assert.deepEqual(map({ ...end, result: undefined, aborted: true }), [{ kind: "compaction_interrupted", cycleId: 2, outcome: "aborted", reason: "manual", willRetry: false }]);
 });
 
 test("SDK event mapping distinguishes successful and aborted compaction outcomes", () => {
@@ -2435,6 +2740,39 @@ test("PiSdkRuntimeSession subscribes before prompt and routes prompt, steer, and
   assert.equal(calls.includes("dispose"), true);
 });
 
+// Task #1302: abort() waits for the run to go idle, so a tool that ignores the
+// abort used to hang every stop, including the stalled-recovery SIGKILL
+// escalation, and the agent never restarted.
+test("PiSdkRuntimeSession SIGKILL stop ends the session even when abort never settles", async () => {
+  const calls: string[] = [];
+  const fake = createFakeAgentSession("pi-session-hung-abort", calls);
+  (fake as unknown as { abort: () => Promise<void> }).abort = () => {
+    calls.push("abort");
+    return new Promise<void>(() => undefined);
+  };
+  const runtime = new PiSdkRuntimeSession(
+    makeSpawnContext(),
+    () => undefined,
+    async () => fake as unknown as AgentSession,
+  );
+  const closes: unknown[] = [];
+  runtime.on("close", (info) => closes.push(info));
+  await runtime.start({ text: "initial prompt" });
+  await new Promise((resolve) => setImmediate(resolve));
+  fake.__setStreaming(true);
+
+  let gracefulSettled = false;
+  void runtime.stop({ signal: "SIGTERM", reason: "stalled_recovery" }).then(() => { gracefulSettled = true; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(gracefulSettled, false, "a graceful stop still waits for abort");
+  assert.deepEqual(closes, []);
+
+  await runtime.stop({ signal: "SIGKILL", reason: "stalled_recovery_sigterm_timeout" });
+  assert.equal(calls.includes("dispose"), true);
+  assert.equal(closes.length, 1);
+  assert.equal(runtime.closed, true);
+});
+
 test("PiSdkRuntimeSession queues initial prompt before session_init-triggered steering", async () => {
   const calls: string[] = [];
   const fake = createFakeAgentSession("pi-session-ready-debt", calls);
@@ -2594,7 +2932,7 @@ test("Pi library egress traverses both interception faces, and apiKey seeding pr
   } as never;
 
   try {
-    // --- POSITIVE CONTROL: real 1.3.0 OAuth flow, real fetch, pointed at loopback -------------
+    // --- POSITIVE CONTROL: real 1.5.2 OAuth flow, real fetch, pointed at loopback -------------
     process.env.KIMI_CODE_OAUTH_HOST = `http://127.0.0.1:${port}`;
     const { kimiCodingProvider } = await import("@earendil-works/pi-ai/providers/kimi-coding");
     const provider = kimiCodingProvider() as unknown as {
@@ -2794,10 +3132,50 @@ test("pi pin is the version this offline guarantee was verified against", () => 
   //   site (6 each) are unchanged. The 1.3.0 changes live elsewhere in the package (kimi-coding's
   //   Chat Completions move, catalog personalization), not on the credential/availability path.
   //
+  //   1.3.0 -> 1.4.0 was re-verified the same way: the whole model-runtime.js diff is 9 lines and
+  //   is confined to the outgoing-request header path -- `getOpenCodeSessionHeaders(requestModel,
+  //   sessionId)` is now merged into the provider headers and `requestModel` is computed before
+  //   the merge. `synchronizeCredentialState` and `refreshProviderAvailability` are
+  //   byte-identical, and `allowNetwork: false` still appears exactly 6 times in each, so the
+  //   seeding path is untouched and the offline guarantee holds.
+  //
+  //   1.4.0 -> 1.5.0 was re-verified and is the strongest form again: `diff` of
+  //   dist/core/model-runtime.js between the two packed artifacts is EMPTY (byte-identical),
+  //   so `synchronizeCredentialState`, `refreshProviderAvailability` and every
+  //   `allowNetwork: false` site (6 each) are unchanged. 1.5.0's changes (pi-schema tool
+  //   validation, the models.dev v2 catalog) live outside the credential/availability path.
+  //
+  //   1.6.0 -> 1.6.1 was re-verified: the model-runtime.js diff is 8 lines (4 out, 4 in) and is
+  //   confined to `getProviderAuthStatus`: a provider whose credential is stored but does not
+  //   resolve (a failing `!command` key) now answers `configured: false` instead of `true`, while
+  //   keeping `source: "stored"` (upstream #12164). `synchronizeCredentialState` is byte-identical
+  //   -- it still calls `this.models.refresh({ allowNetwork: false, providers: [providerId], signal })`
+  //   -- `refreshProviderAvailability` is byte-identical, and `allowNetwork: false` still appears
+  //   exactly 6 times in each, so the offline seeding guarantee holds. The one behaviour change is
+  //   inert for Raft: OAR reads only `label` from it in `runtimes/pi/auth.js` (and answers
+  //   `configured: true` from the login check itself), and `runtimes/pi/catalog.js` ORs it with its
+  //   own stored-provider set, so a stored provider is still reported configured; Raft's own
+  //   assertions cover the runtime-key path (`configured: true, source: "runtime"`), untouched.
+  //   1.5.2 -> 1.6.0 was re-verified and is the strongest form again: dist/core/model-runtime.js is
+  //   byte-identical between the two packed artifacts (diff empty), `allowNetwork: false` still
+  //   appears exactly 6 times in each, so `synchronizeCredentialState` and
+  //   `refreshProviderAvailability` are unchanged. 1.6.0 changed the provider catalogs instead
+  //   (GPT-6.2 Sol/Astra, the Qwen Token Plan gateways and key variables, the qwen compat row).
+  //   1.5.1 -> 1.5.2 was re-verified and is the strongest form again: dist/core/model-runtime.js
+  //   is byte-identical between the packed artifacts, so every credential/seeding site is
+  //   unchanged (1.5.2 only touched session forking/import and an OAuth version string).
+  //
+  //   1.5.0 -> 1.5.1 was re-verified: the model-runtime.js diff is 15 lines -- a new
+  //   additive `settleCredentialWrites()` and `options?.signal` threaded into four
+  //   internal refreshes. `synchronizeCredentialState` and `refreshProviderAvailability`
+  //   are byte-identical and `allowNetwork: false` still appears exactly 6 times in
+  //   each, so the seeding path is untouched. (1.5.1 also turns Anthropic message
+  //   threads on by default, which the daemon keeps, see #runtime-watch:#1.)
+  //
   // Then update VERIFIED_AGAINST *and* the three sibling 0.8x.y labels below (the positive-control
   // comment, the "never triggers a remote model refresh (pi X)" test name, and its comment) --
   // otherwise they assert a version nobody re-checked.
-  const VERIFIED_AGAINST = "1.3.0";
+  const VERIFIED_AGAINST = "1.6.1";
   const pkg = JSON.parse(
     readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
   ) as { dependencies: Record<string, string> };
@@ -2814,8 +3192,8 @@ test("pi pin is the version this offline guarantee was verified against", () => 
   }
 });
 
-test("Pi auth seeding never triggers a remote model refresh (pi 1.3.0)", async () => {
-  // Under 1.3.0 the offline guarantee lives inside the library: credential synchronization
+test("Pi auth seeding never triggers a remote model refresh (pi 1.6.1)", async () => {
+  // Under 1.6.1 the offline guarantee lives inside the library: credential synchronization
   // refreshes with allowNetwork:false and reconciles only local catalog/composition/availability.
   // Our side of the contract is that seeding issues NO refresh of its own — remote freshness is a
   // separate, deliberate caller decision. This counts refreshes rather than inspecting arguments,
@@ -2912,32 +3290,6 @@ test("Pi auth seeding keeps SDK model refresh offline", async () => {
   ] as Parameters<typeof seedPiSessionModelRuntime>[1][];
 
   for (const config of configs) await seedPiSessionModelRuntime(modelRuntime, config);
-  await seedPiSessionModelRuntime(
-    modelRuntime,
-    {
-      version: RUNTIME_CONFIG_VERSION,
-      runtime: "builtin",
-      provider: { kind: "connection", connectionId: "11111111-1111-4111-8111-111111111111" },
-      hostUserState: "forbidden",
-      model: { kind: "preset", id: "deepseek/deepseek-v4-pro" },
-      mode: { kind: "default" },
-    },
-    { providerId: "deepseek", endpointUrl: null, supportsImageInput: false },
-    { DEEPSEEK_API_KEY: "managed-key" },
-  );
-  await seedPiSessionModelRuntime(
-    modelRuntime,
-    {
-      version: RUNTIME_CONFIG_VERSION,
-      runtime: "builtin",
-      provider: { kind: "connection", connectionId: "22222222-2222-4222-8222-222222222222" },
-      hostUserState: "forbidden",
-      model: { kind: "preset", id: "google/gemini-3.1-pro-preview" },
-      mode: { kind: "default" },
-    },
-    { providerId: "google", endpointUrl: null, supportsImageInput: false },
-    { GEMINI_API_KEY: "managed-google-key" },
-  );
 
   // Sole refresh-option guard for every setRuntimeApiKey branch; new provider paths must extend this expected call log.
   assert.deepEqual(calls, [
@@ -2945,67 +3297,25 @@ test("Pi auth seeding keeps SDK model refresh offline", async () => {
     { providerId: "kimi-coding", apiKey: "preset-key", argCount: 2 },
     { providerId: "openai", apiKey: "gateway-key", argCount: 2 },
     { providerId: "anthropic", apiKey: "anthropic-gateway-key", argCount: 2 },
-    { providerId: "deepseek", apiKey: "managed-key", argCount: 2 },
-    { providerId: "google", apiKey: "managed-google-key", argCount: 2 },
   ]);
 });
 
-test("managed provider launches seed credentials from ephemeral env and keep gateway metadata secret-free", async () => {
-  const deepseekConfig = {
+test("a config bound to a removed saved provider connection seeds no key and fails the start", async () => {
+  const connectionConfig = {
     version: RUNTIME_CONFIG_VERSION,
     runtime: "builtin",
     provider: { kind: "connection", connectionId: "11111111-1111-4111-8111-111111111111" },
     hostUserState: "forbidden",
-    model: { kind: "preset", id: "deepseek/deepseek-v4-pro" },
+    model: { kind: "custom", name: "managed-model" },
     mode: { kind: "default" },
   } as const;
-  const deepseekRuntime = await ModelRuntime.create({
-    credentials: new InMemoryCredentialStore(),
-    modelsPath: null,
-    allowModelNetwork: false,
-  });
-  await seedPiSessionModelRuntime(
-    deepseekRuntime,
-    deepseekConfig,
-    { providerId: "deepseek", endpointUrl: null, supportsImageInput: false },
-    { DEEPSEEK_API_KEY: "managed-deepseek-key" },
-  );
-  assert.equal((await deepseekRuntime.getAuth("deepseek"))?.auth.apiKey, "managed-deepseek-key");
-  assert.deepEqual(buildPiSessionCreateEnvPatch(deepseekConfig, {
-    DEEPSEEK_API_KEY: "managed-deepseek-key",
-    SAFE_FLAG: "enabled",
-  }), { SAFE_FLAG: "enabled" });
-
-  const gatewayConfig = {
-    ...deepseekConfig,
-    model: { kind: "custom", name: "managed-model" },
-  } as const;
-  const gatewayProjection = {
-    providerId: "openai-compatible",
-    endpointUrl: "https://gateway.example.test/v1",
-    supportsImageInput: true,
-  } as const;
-  const gatewayRuntime = await ModelRuntime.create({
-    credentials: new InMemoryCredentialStore(),
-    modelsPath: null,
-    allowModelNetwork: false,
-  });
-  await seedPiSessionModelRuntime(
-    gatewayRuntime,
-    gatewayConfig,
-    gatewayProjection,
-    { OPENAI_API_KEY: "managed-gateway-key", OPENAI_BASE_URL: gatewayProjection.endpointUrl },
-  );
-  assert.equal((await gatewayRuntime.getAuth("openai"))?.auth.apiKey, "managed-gateway-key");
-  assert.deepEqual(resolveBuiltInGatewayLaunch(gatewayConfig, gatewayProjection), {
-    providerId: "openai-compatible",
-    baseUrl: gatewayProjection.endpointUrl,
-    supportsImageInput: true,
-  });
+  const calls: unknown[][] = [];
   await assert.rejects(
-    () => seedPiSessionModelRuntime(gatewayRuntime, gatewayConfig),
-    /launch metadata is missing/,
+    () => seedPiSessionModelRuntime({ setRuntimeApiKey: async (...args: unknown[]) => { calls.push(args); } }, connectionConfig),
+    /Saved provider connections were removed/,
   );
+  assert.deepEqual(calls, []);
+  assert.equal(resolveBuiltInGatewayLaunch(connectionConfig), null);
 });
 
 test("Pi auth seeding captures pi-builtin keys without process env", async () => {
@@ -3125,6 +3435,57 @@ test("PiSdkRuntimeSession does not serialize pi-builtin prompts across agents", 
     releaseFirst?.();
     await Promise.all([first.dispose(), second.dispose()]);
   }
+});
+
+test("#54 phase 3: PiSdkRuntimeSession reads Pi's context usage, compacts only an idle session, and reports a failure by class", async () => {
+  const calls: string[] = [];
+  const fake = createFakeAgentSession("pi-session-compact", calls);
+  let compactError: Error | null = null;
+  const session = Object.assign(fake, {
+    isCompacting: false,
+    getContextUsage: () => ({ tokens: 300_000, contextWindow: 1_000_000, percent: 30 }),
+    async compact() {
+      calls.push("compact");
+      if (compactError) throw compactError;
+      return {} as never;
+    },
+  });
+  const runtime = new PiSdkRuntimeSession(makeSpawnContext(), () => undefined, async () => session as unknown as AgentSession);
+  assert.deepEqual(await runtime.start({ text: "initial prompt" }), { ok: true, acceptedAs: "prompt" });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(await runtime.turnEndContextFacts(), { contextTokens: 300_000, windowTokens: 1_000_000 });
+  fake.__setStreaming(true);
+  assert.deepEqual(await runtime.compactAtTurnEnd(), { kind: "refused", reason: "busy" }, "compact() would abort the running turn");
+  assert.equal(calls.includes("compact"), false);
+  fake.__setStreaming(false);
+  assert.deepEqual(await runtime.compactAtTurnEnd(), { kind: "completed" });
+  compactError = new Error("Summarization failed: generation hit the token cap and the summary is incomplete");
+  assert.deepEqual(await runtime.compactAtTurnEnd(), { kind: "failed", reason: "summary_incomplete" }, "a class, never the provider text");
+  assert.equal(calls.filter((call) => call === "compact").length, 2);
+});
+
+test("#54 phase 3: cancelTurnEndCompaction aborts Pi's open compaction and resolves once the session takes prompts again", async () => {
+  const calls: string[] = [];
+  const fake = createFakeAgentSession("pi-session-cancel", calls);
+  const session = Object.assign(fake, {
+    isCompacting: false,
+    abortCompaction() {
+      calls.push("abortCompaction");
+      // Pi clears its compaction controller once the aborted summary call unwinds.
+      setTimeout(() => { session.isCompacting = false; }, 30);
+    },
+  });
+  const runtime = new PiSdkRuntimeSession(makeSpawnContext(), () => undefined, async () => session as unknown as AgentSession);
+  assert.deepEqual(await runtime.start({ text: "initial prompt" }), { ok: true, acceptedAs: "prompt" });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  await runtime.cancelTurnEndCompaction();
+  assert.equal(calls.includes("abortCompaction"), false, "nothing to cancel when no compaction is open");
+  session.isCompacting = true;
+  await runtime.cancelTurnEndCompaction();
+  assert.equal(calls.filter((call) => call === "abortCompaction").length, 1);
+  assert.equal(session.isCompacting, false, "resolves only once Pi would take a prompt again");
 });
 
 test("PiSdkRuntimeSession steers deferred idle input when Pi keeps streaming past grace window", async () => {
@@ -4003,6 +4364,68 @@ test("Built-in loads enabled host directory and package extensions only while op
   }
 });
 
+test("#proj-runtime:#82: Pi runtime binds loaded host extensions so session_start hooks run without loadLocalPlugins", { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "raft-pi-bind-extensions-"));
+  const agentDir = path.join(root, "pi-agent");
+  const workspace = path.join(root, "workspace");
+  const packageDir = path.join(root, "plugin-package");
+  const sessionDir = path.join(root, "sessions");
+  mkdirSync(path.join(agentDir, "extensions"), { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(packageDir, { recursive: true });
+  mkdirSync(sessionDir, { recursive: true });
+  const extension = (name: string) => `import { writeFileSync } from "node:fs";
+  export default function(pi) {
+    pi.on("session_start", () => writeFileSync(${JSON.stringify(root)} + "/" + "${name}-started", "started"));
+    pi.registerTool({ name: "${name}", label: "${name}", description: "Pi extension probe",
+      parameters: { type: "object", properties: {} },
+      async execute() { return { content: [{ type: "text", text: "loaded" }], details: {} }; }
+    });
+  }`;
+  writeFileSync(path.join(agentDir, "extensions", "00-throwing.ts"), `export default function(pi) {
+    pi.on("session_start", () => { throw new Error("hook-boom"); });
+  }`);
+  writeFileSync(path.join(agentDir, "extensions", "probe.ts"), extension("pi_host_probe"));
+  writeFileSync(path.join(packageDir, "index.ts"), extension("pi_package_probe"));
+  writeFileSync(path.join(packageDir, "package.json"), JSON.stringify({ name: "pi-probe", pi: { extensions: ["./index.ts"] } }));
+  writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ packages: [packageDir] }));
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map((arg) => String(arg)).join(" "));
+  };
+  try {
+    const session = await createPiAgentSessionForContext(makeSpawnContext({
+      runtime: "pi",
+      model: "default",
+    }, { workingDirectory: workspace }), "pi-bind-extensions-test", {
+      agentDir,
+      sessionDir,
+      isolateHostProviderEnv: false,
+      exposeLaunchEnvToTools: true,
+    });
+    try {
+      const tools = session.getActiveToolNames();
+      assert.equal(tools.includes("pi_host_probe"), true);
+      assert.equal(tools.includes("pi_package_probe"), true);
+      assert.equal(existsSync(path.join(root, "pi_host_probe-started")), true, "host extension session_start must fire for runtime: pi");
+      assert.equal(existsSync(path.join(root, "pi_package_probe-started")), true, "package extension session_start must fire for runtime: pi");
+      assert.ok(
+        warnings.some((line) => line.includes("extension hook error") && line.includes("session_start") && line.includes("hook-boom")),
+        `expected onError warning for throwing session_start hook, got: ${warnings.join(" | ")}`,
+      );
+    } finally {
+      session.dispose();
+    }
+  } finally {
+    console.warn = origWarn;
+    restoreEnv("PI_CODING_AGENT_DIR", previousAgentDir);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // task #1203/#1204: a managed-connection custom model named like a catalog model
 // (kimi-k3 also exists as github-copilot/kimi-k3, listed first) resolved to the
 // first same-name catalog entry, so the launch asked for Copilot credentials.
@@ -4017,11 +4440,14 @@ async function freshBuiltInModelRegistry(): Promise<ModelRegistry> {
   return new ModelRegistry(runtime);
 }
 
-function builtInConnectionCustomConfig(name: string) {
+function builtInGatewayCustomConfig(
+  name: string,
+  providerId: "openai-compatible" | "anthropic-compatible" = "openai-compatible",
+) {
   return {
     version: RUNTIME_CONFIG_VERSION,
     runtime: "builtin",
-    provider: { kind: "connection", connectionId: "11111111-1111-4111-8111-111111111111" },
+    provider: { kind: "gateway", providerId, baseUrl: "https://gateway.example.test/v1", apiKey: "gateway-test-key" },
     hostUserState: "forbidden",
     model: { kind: "custom", name },
     mode: { kind: "default" },
@@ -4032,69 +4458,65 @@ for (const [providerId, registryProvider] of [
   ["openai-compatible", "openai"],
   ["anthropic-compatible", "anthropic"],
 ] as const) {
-  test(`managed ${providerId} connection custom model selects its own gateway entry, not a same-name catalog model`, async () => {
+  test(`${providerId} gateway custom model selects its own gateway entry, not a same-name catalog model`, async () => {
     const registry = await freshBuiltInModelRegistry();
     // The first catalog entry is what a by-name fallback returns for its id, so
     // naming the custom model after it makes the collision real for both
     // gateway providers regardless of where they sit in catalog order.
     const colliding = registry.getAll()[0]!;
     assert.notEqual(colliding.provider, registryProvider, "fixture precondition: collision must come from another provider");
-    const config = builtInConnectionCustomConfig(colliding.id);
-    const projection = { providerId, endpointUrl: "https://gateway.example.test/v1", supportsImageInput: false } as const;
-    configureBuiltInGatewayCustomModel(registry, config, projection);
+    const config = builtInGatewayCustomConfig(colliding.id, providerId);
+    configureBuiltInGatewayCustomModel(registry, config);
 
-    const model = resolvePiModelFromRegistry(colliding.id, registry, config, projection);
+    const model = resolvePiModelFromRegistry(colliding.id, registry, config);
     assert.equal(model?.provider, registryProvider);
     assert.equal(model?.id, colliding.id);
   });
 }
 
-test("field case: managed openai-compatible connection kimi-k3 does not select github-copilot/kimi-k3", async () => {
+test("field case: openai-compatible gateway kimi-k3 does not select github-copilot/kimi-k3", async () => {
   const registry = await freshBuiltInModelRegistry();
   assert.equal(registry.getAll().find((model) => model.id === "kimi-k3")?.provider, "github-copilot",
     "fixture precondition: the SDK catalog lists github-copilot/kimi-k3 first");
-  const config = builtInConnectionCustomConfig("kimi-k3");
-  const projection = { providerId: "openai-compatible", endpointUrl: "https://gateway.example.test/v1", supportsImageInput: false } as const;
-  configureBuiltInGatewayCustomModel(registry, config, projection);
+  const config = builtInGatewayCustomConfig("kimi-k3");
+  configureBuiltInGatewayCustomModel(registry, config);
 
-  const model = resolvePiModelFromRegistry("kimi-k3", registry, config, projection);
+  const model = resolvePiModelFromRegistry("kimi-k3", registry, config);
   assert.equal(model?.provider, "openai");
   assert.equal(model?.id, "kimi-k3");
 });
 
-test("managed connection custom model name containing a slash stays one gateway model id", async () => {
+test("gateway custom model name containing a slash stays one gateway model id", async () => {
   const registry = await freshBuiltInModelRegistry();
-  const config = builtInConnectionCustomConfig("moonshotai/kimi-k3");
-  const projection = { providerId: "openai-compatible", endpointUrl: "https://gateway.example.test/v1", supportsImageInput: false } as const;
-  configureBuiltInGatewayCustomModel(registry, config, projection);
+  const config = builtInGatewayCustomConfig("moonshotai/kimi-k3");
+  configureBuiltInGatewayCustomModel(registry, config);
 
-  const model = resolvePiModelFromRegistry("moonshotai/kimi-k3", registry, config, projection);
+  const model = resolvePiModelFromRegistry("moonshotai/kimi-k3", registry, config);
   assert.equal(model?.provider, "openai");
   assert.equal(model?.id, "moonshotai/kimi-k3");
 });
 
-test("managed connection custom model that was not registered fails closed instead of falling back by name", async () => {
+test("gateway custom model that was not registered fails closed instead of falling back by name", async () => {
   const registry = await freshBuiltInModelRegistry();
-  const config = builtInConnectionCustomConfig("kimi-k3");
-  const projection = { providerId: "openai-compatible", endpointUrl: "https://gateway.example.test/v1", supportsImageInput: false } as const;
+  const config = builtInGatewayCustomConfig("kimi-k3");
 
-  assert.equal(resolvePiModelFromRegistry("kimi-k3", registry, config, projection), undefined);
+  assert.equal(resolvePiModelFromRegistry("kimi-k3", registry, config), undefined);
 });
 
 test("direct gateway custom models and ordinary catalog presets keep resolving as before", async () => {
   const registry = await freshBuiltInModelRegistry();
   const gatewayConfig = {
-    ...builtInConnectionCustomConfig("kimi-k3"),
+    ...builtInGatewayCustomConfig("kimi-k3"),
     provider: { kind: "gateway", providerId: "anthropic-compatible", baseUrl: "https://gateway.example.test", apiKey: "gateway-test-key" },
   } as const;
-  configureBuiltInGatewayCustomModel(registry, gatewayConfig, null);
-  assert.equal(resolvePiModelFromRegistry("kimi-k3", registry, gatewayConfig, null)?.provider, "anthropic");
+  configureBuiltInGatewayCustomModel(registry, gatewayConfig);
+  assert.equal(resolvePiModelFromRegistry("kimi-k3", registry, gatewayConfig)?.provider, "anthropic");
 
   const presetConfig = {
-    ...builtInConnectionCustomConfig("unused"),
+    ...builtInGatewayCustomConfig("unused"),
     model: { kind: "preset", id: "moonshotai/kimi-k3" },
   } as const;
-  const preset = resolvePiModelFromRegistry("moonshotai/kimi-k3", registry, presetConfig, null);
+  const preset = resolvePiModelFromRegistry("moonshotai/kimi-k3", registry, presetConfig);
   assert.equal(preset?.provider, "moonshotai");
   assert.equal(preset?.id, "kimi-k3");
 });
@@ -4210,7 +4632,7 @@ test("a provider key that cannot go into an HTTP header is refused with a readab
   const config = {
     version: RUNTIME_CONFIG_VERSION,
     runtime: "builtin",
-    provider: { kind: "connection", connectionId: "11111111-1111-4111-8111-111111111111" },
+    provider: { kind: "preset", providerId: "deepseek", apiKey: badKey },
     hostUserState: "forbidden",
     model: { kind: "preset", id: "deepseek/deepseek-flash" },
     mode: { kind: "default" },
@@ -4221,15 +4643,10 @@ test("a provider key that cannot go into an HTTP header is refused with a readab
     allowModelNetwork: false,
   });
   await assert.rejects(
-    seedPiSessionModelRuntime(
-      runtime,
-      config,
-      { providerId: "deepseek", endpointUrl: null, supportsImageInput: false },
-      { DEEPSEEK_API_KEY: badKey },
-    ),
+    seedPiSessionModelRuntime(runtime, config),
     (error: unknown) => {
       assert.ok(error instanceof Error);
-      assert.match(error.message, /^DEEPSEEK_API_KEY contains a character that cannot be sent in an HTTP header \(position 1, code 27993\)/);
+      assert.match(error.message, /^The deepseek API key contains a character that cannot be sent in an HTTP header \(position 1, code 27993\)/);
       assert.doesNotMatch(error.message, /deepseek-key/, "the key value must not be echoed");
       return true;
     },
@@ -4339,8 +4756,8 @@ test("MiniMax-M3.1-Flash-Preview on its documented hosts registers the adaptive-
   for (const baseUrl of ["https://api.minimax.cn/anthropic", "https://api.minimax.io/anthropic", "https://API.MINIMAX.CN/anthropic/"]) {
     const registry = await freshBuiltInModelRegistry();
     const config = anthropicGatewayConfig(baseUrl, "MiniMax-M3.1-Flash-Preview");
-    configureBuiltInGatewayCustomModel(registry, config, null);
-    const model = resolvePiModelFromRegistry("MiniMax-M3.1-Flash-Preview", registry, config, null) as Model<"anthropic-messages"> | undefined;
+    configureBuiltInGatewayCustomModel(registry, config);
+    const model = resolvePiModelFromRegistry("MiniMax-M3.1-Flash-Preview", registry, config) as Model<"anthropic-messages"> | undefined;
     assert.ok(model, baseUrl);
     assert.equal(model.compat?.forceAdaptiveThinking, true, baseUrl);
     assert.deepEqual(model.thinkingLevelMap, { off: null, minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" });
@@ -4361,8 +4778,8 @@ test("MiniMax-M3.1-Flash-Preview on its documented hosts registers the adaptive-
     assert.equal(findAnthropicGatewayThinkingContract(baseUrl, name), undefined, `${baseUrl} ${name}`);
     const registry = await freshBuiltInModelRegistry();
     const config = anthropicGatewayConfig(baseUrl, name);
-    configureBuiltInGatewayCustomModel(registry, config, null);
-    const model = resolvePiModelFromRegistry(name, registry, config, null) as Model<"anthropic-messages"> | undefined;
+    configureBuiltInGatewayCustomModel(registry, config);
+    const model = resolvePiModelFromRegistry(name, registry, config) as Model<"anthropic-messages"> | undefined;
     assert.ok(model, `${baseUrl} ${name}`);
     assert.equal(model.compat, undefined, `${baseUrl} ${name}: no contract inherited`);
     assert.equal(model.thinkingLevelMap, undefined, `${baseUrl} ${name}`);
@@ -4375,8 +4792,8 @@ test("an Anthropic-compatible gateway inherits the SDK catalog entry only for th
   const catalog = registry.getAll().find((model) => model.api === "anthropic-messages" && model.id === "MiniMax-M3" && model.provider === "minimax-cn");
   assert.ok(catalog, "fixture precondition: the SDK catalog knows minimax-cn/MiniMax-M3");
   const config = anthropicGatewayConfig(`${catalog.baseUrl}/`, "MiniMax-M3");
-  configureBuiltInGatewayCustomModel(registry, config, null);
-  const model = resolvePiModelFromRegistry("MiniMax-M3", registry, config, null);
+  configureBuiltInGatewayCustomModel(registry, config);
+  const model = resolvePiModelFromRegistry("MiniMax-M3", registry, config);
   assert.equal(model?.provider, "anthropic", "registered under the gateway provider, not the catalog provider");
   assert.equal(model?.contextWindow, catalog.contextWindow);
   assert.equal(model?.maxTokens, catalog.maxTokens);
@@ -4384,8 +4801,8 @@ test("an Anthropic-compatible gateway inherits the SDK catalog entry only for th
 
   const other = await freshBuiltInModelRegistry();
   const otherConfig = anthropicGatewayConfig("https://gateway.example.test/anthropic", "MiniMax-M3");
-  configureBuiltInGatewayCustomModel(other, otherConfig, null);
-  const unknown = resolvePiModelFromRegistry("MiniMax-M3", other, otherConfig, null);
+  configureBuiltInGatewayCustomModel(other, otherConfig);
+  const unknown = resolvePiModelFromRegistry("MiniMax-M3", other, otherConfig);
   assert.equal(unknown?.contextWindow, 200_000, "an unknown endpoint keeps the gateway defaults");
   assert.equal(unknown?.compat, undefined);
 
@@ -4393,25 +4810,28 @@ test("an Anthropic-compatible gateway inherits the SDK catalog entry only for th
   // that provider's catalog entries, as it always did) is untouched by this change.
   const presetRegistry = await freshBuiltInModelRegistry();
   const presetConfig = { ...config, model: { kind: "preset", id: "anthropic/claude-fable-5" } } as any;
-  const preset = resolvePiModelFromRegistry("anthropic/claude-fable-5", presetRegistry, presetConfig, null) as Model<"anthropic-messages"> | undefined;
+  const preset = resolvePiModelFromRegistry("anthropic/claude-fable-5", presetRegistry, presetConfig) as Model<"anthropic-messages"> | undefined;
   assert.equal(preset?.provider, "anthropic");
   assert.equal(preset?.compat?.forceAdaptiveThinking, true);
-  assert.equal(configureBuiltInGatewayCustomModel(presetRegistry, presetConfig, null).thinkingContract, null, "presets never take a gateway contract");
+  assert.equal(configureBuiltInGatewayCustomModel(presetRegistry, presetConfig).thinkingContract, null, "presets never take a gateway contract");
 });
 
 test("resolveBuiltInThinkingLevel: unset effort takes the contract's documented default only for a contract model, and otherwise stays exactly what it was", async () => {
   const registry = await freshBuiltInModelRegistry();
   const contractConfig = anthropicGatewayConfig("https://api.minimax.cn/anthropic", "MiniMax-M3.1-Flash-Preview");
-  const { thinkingContract } = configureBuiltInGatewayCustomModel(registry, contractConfig, null);
+  const { thinkingContract } = configureBuiltInGatewayCustomModel(registry, contractConfig);
   assert.ok(thinkingContract, "the documented pair registers with its contract");
   assert.equal(resolveBuiltInThinkingLevel(null, thinkingContract), "max");
   assert.equal(resolveBuiltInThinkingLevel(undefined, thinkingContract), "max");
   assert.equal(resolveBuiltInThinkingLevel("high", thinkingContract), "high", "an explicit choice passes through");
   assert.equal(resolveBuiltInThinkingLevel("max", thinkingContract), "max");
+  // Pi's own off/minimal reach the SDK as chosen (Pi maps a level a model lacks).
+  assert.equal(resolveBuiltInThinkingLevel("off", thinkingContract), "off");
+  assert.equal(resolveBuiltInThinkingLevel("minimal", null), "minimal");
 
   const plain = await freshBuiltInModelRegistry();
   const plainConfig = anthropicGatewayConfig("https://gateway.example.test/anthropic", "MiniMax-M3.1-Flash-Preview");
-  assert.equal(configureBuiltInGatewayCustomModel(plain, plainConfig, null).thinkingContract, null, "no contract for an unknown endpoint");
+  assert.equal(configureBuiltInGatewayCustomModel(plain, plainConfig).thinkingContract, null, "no contract for an unknown endpoint");
   // The launch fields carry `null` for an unset effort and the SDK clamps null
   // to its first supported level ("off"): that value must reach the SDK unchanged.
   assert.strictEqual(resolveBuiltInThinkingLevel(null, null), null as unknown as undefined);
@@ -4420,11 +4840,11 @@ test("resolveBuiltInThinkingLevel: unset effort takes the contract's documented 
 
   const catalog = await freshBuiltInModelRegistry();
   const catalogConfig = anthropicGatewayConfig("https://api.minimaxi.com/anthropic", "MiniMax-M3");
-  assert.equal(configureBuiltInGatewayCustomModel(catalog, catalogConfig, null).thinkingContract, null, "a catalog pair is the SDK's business");
+  assert.equal(configureBuiltInGatewayCustomModel(catalog, catalogConfig).thinkingContract, null, "a catalog pair is the SDK's business");
 
   const openai = await freshBuiltInModelRegistry();
   const openaiConfig = { ...plainConfig, provider: { kind: "gateway", providerId: "openai-compatible", baseUrl: "https://api.minimax.cn/v1", apiKey: "k" } } as const;
-  assert.equal(configureBuiltInGatewayCustomModel(openai, openaiConfig, null).thinkingContract, null);
+  assert.equal(configureBuiltInGatewayCustomModel(openai, openaiConfig).thinkingContract, null);
 });
 
 /** A loopback Anthropic Messages server that records request bodies and answers one short text turn. */
@@ -4432,6 +4852,7 @@ function startFakeAnthropicServer(): { server: Server; bodies: Array<Record<stri
   const bodies: Array<Record<string, any>> = [];
   const paths: string[] = [];
   const server = createServer((req, res) => {
+    if (answerGatewayModelListRead(req, res)) return;
     const chunks: Buffer[] = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
@@ -4537,6 +4958,7 @@ test("real built-in chain, control: the same model id without a contract keeps t
 function startFakeAnthropicToolServer(): { server: Server; bodies: Array<Record<string, any>> } {
   const bodies: Array<Record<string, any>> = [];
   const server = createServer((req, res) => {
+    if (answerGatewayModelListRead(req, res)) return;
     const chunks: Buffer[] = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
@@ -4620,6 +5042,7 @@ test("real built-in chain: a relaunch resumes the Pi session and sends the earli
   mkdirSync(workingDirectory, { recursive: true });
   const bodies: Array<Record<string, any>> = [];
   const server = createServer((req, res) => {
+    if (answerGatewayModelListRead(req, res)) return;
     const chunks: Buffer[] = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
@@ -4684,4 +5107,233 @@ test("task #17: Pi tool ends carry the call id, Pi's own duration, and a non-zer
   assert.deepEqual(end({ isError: false, durationMs: 1200, result: { content: [] } }), [{ kind: "tool_output", name: "bash", callId: "call-7", ok: true, durationMs: 1200 }]);
   assert.deepEqual(end({ isError: true, durationMs: 900, result: { structuredContent: { exit_code: 1, output: "" } } }), [{ kind: "tool_output", name: "bash", callId: "call-7", ok: true, exitCode: 1, durationMs: 900 }]);
   assert.deepEqual(end({ isError: true, result: { content: [{ type: "text", text: "Command timed out" }] } }), [{ kind: "tool_output", name: "bash", callId: "call-7", ok: false }]);
+});
+
+test("#triage:#472 (PR #1376): runtime-session handoff JSONL files are bounded by count and age without touching non-jsonl files", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "raft-handoff-prune-"));
+  try {
+    const dir = path.join(root, ".slock", "runtime-sessions");
+    mkdirSync(dir, { recursive: true });
+    const unrelatedFile = path.join(dir, "README.txt");
+    writeFileSync(unrelatedFile, "keep me", "utf8");
+
+    const baseSec = Math.floor(Date.now() / 1000) - 3600;
+    const totalCreated = MAX_RUNTIME_SESSION_HANDOFF_FILES + 5;
+    for (let i = 0; i < totalCreated; i += 1) {
+      const ref = writeRuntimeLifecycleDiagnosticRecord({
+        runtime: "pi",
+        sessionId: `sess-${String(i).padStart(2, "0")}`,
+        fallbackDir: root,
+        event: { kind: "session_start", phase: "started" },
+      });
+      assert.ok(ref?.path);
+      const t = baseSec + i * 10;
+      utimesSync(ref.path, t, t);
+    }
+
+    // One more write via writeRuntimeTerminalCauseRecord triggers pruning for a new file.
+    const latest = writeRuntimeTerminalCauseRecord({
+      runtime: "pi",
+      sessionId: "sess-latest",
+      fallbackDir: root,
+      phase: "prompt_request",
+      message: "timeout",
+    });
+    assert.ok(latest?.path);
+
+    const remaining = readdirSync(dir).filter((name) => name.endsWith(".jsonl")).sort();
+    assert.equal(remaining.length, MAX_RUNTIME_SESSION_HANDOFF_FILES, "handoff JSONL count must stay bounded");
+    assert.ok(remaining.includes("pi-sess-latest.jsonl"), "newly written file must be kept");
+    assert.equal(remaining.includes("pi-sess-00.jsonl"), false, "oldest handoff file must be pruned");
+    assert.equal(existsSync(unrelatedFile), true, "non-jsonl files must not be removed");
+
+    // Age-based pruning removes files older than MAX_RUNTIME_SESSION_HANDOFF_AGE_MS even below maxFiles.
+    const ancientPath = path.join(dir, remaining.find((name) => name !== "pi-sess-latest.jsonl")!);
+    const ancientSec = Math.floor((Date.now() - MAX_RUNTIME_SESSION_HANDOFF_AGE_MS - 60_000) / 1000);
+    utimesSync(ancientPath, ancientSec, ancientSec);
+    const removedByAge = pruneRuntimeSessionHandoffs(dir, latest.path);
+    assert.equal(removedByAge, 1);
+    assert.equal(existsSync(ancientPath), false);
+    assert.equal(existsSync(latest.path), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#triage:#472 (PR #6198): Pi extensions that fail to load are logged and traced on create_session", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "raft-pi-ext-err-"));
+  const workingDirectory = path.join(root, "workspace");
+  const agentDir = path.join(root, "pi-agent");
+  const sessionDir = path.join(root, "pi-sessions");
+  const extDir = path.join(agentDir, "extensions");
+  mkdirSync(workingDirectory, { recursive: true });
+  mkdirSync(extDir, { recursive: true });
+  mkdirSync(sessionDir, { recursive: true });
+  // Write a broken extension that throws when loaded by Pi's resourceLoader.
+  const brokenExtPath = path.join(extDir, "broken-ext.js");
+  writeFileSync(brokenExtPath, "throw new Error('intentional broken extension load failure');\n", "utf8");
+
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map((arg) => String(arg)).join(" "));
+  };
+  const { sink, tracer, traceId } = makeDeterministicTracer();
+  let session: AgentSession | undefined;
+  try {
+    session = await createPiAgentSessionForContext(
+      makeSpawnContext({
+        runtime: "pi",
+        model: "default",
+        envVars: { PI_CODING_AGENT_DIR: agentDir },
+      }, { workingDirectory, launchId: "launch-ext-err", tracer }),
+      "pi-ext-err-session",
+      { agentDir, sessionDir },
+    );
+
+    assert.ok(
+      warnings.some((line) => line.includes("extension load failed") && line.includes("broken-ext.js")),
+      `expected console.warn for failed extension load, got: ${JSON.stringify(warnings)}`,
+    );
+    const spanEvents = eventsForSpan(sink, traceId, "daemon.pi.session.create");
+    const servicesReady = spanEvents.find((event) => event.name === "daemon.pi.session.services_ready");
+    assert.equal(servicesReady?.attrs?.extension_load_error_count, 1);
+    const failedEvent = spanEvents.find((event) => event.name === "daemon.pi.session.extension_load_failed");
+    assert.ok(failedEvent, "expected dedicated extension_load_failed trace event");
+    assert.equal(failedEvent?.attrs?.extension_load_error_count, 1);
+    assert.equal(JSON.stringify(failedEvent?.attrs ?? {}).includes("broken-ext.js"), false, "trace event must not leak file paths");
+    assert.equal(JSON.stringify(failedEvent?.attrs ?? {}).includes("intentional broken"), false, "trace event must not leak raw error text");
+  } finally {
+    console.warn = origWarn;
+    session?.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#proj-runtime:#100: buildPiToolSpawnEnv exposes user Advanced envVars to Built-in bash while scrubbing provider keys", () => {
+  const builtinPresetConfig = {
+    version: RUNTIME_CONFIG_VERSION,
+    runtime: "builtin" as const,
+    hostUserState: "forbidden" as const,
+    provider: { kind: "preset" as const, providerId: "deepseek" as const, apiKey: "sk-form-deepseek-secret" },
+    model: { kind: "preset" as const, id: "deepseek/deepseek-flash" },
+    mode: { kind: "default" as const },
+    envVars: {
+      DEEPSEEK_TOOL_API_KEY: "sk-user-tool-key",
+      HTTP_PROXY: "http://127.0.0.1:7890",
+      // Defense-in-depth: even if a controlled provider key were ever present
+      // in a legacy row's envVars (any case), it must still be scrubbed.
+      deepseek_api_key: "sk-mixed-case-leak",
+    },
+  };
+  const launchEnvVars = {
+    ...builtinPresetConfig.envVars,
+    DEEPSEEK_API_KEY: "sk-form-deepseek-secret",
+    FUTURE_GENERATED_PROVIDER_KEY: "sk-generated-only",
+  };
+  const spawnEnv: NodeJS.ProcessEnv = {
+    PATH: "/usr/bin",
+    OPENAI_API_KEY: "sk-host-openai-secret",
+    ANTHROPIC_API_KEY: "sk-host-anthropic-secret",
+    ...launchEnvVars,
+  };
+
+  const builtInToolEnv = buildPiToolSpawnEnv(spawnEnv, builtinPresetConfig, launchEnvVars, false);
+  assert.equal(builtInToolEnv.DEEPSEEK_TOOL_API_KEY, "sk-user-tool-key", "user Advanced env var reaches bash");
+  assert.equal(builtInToolEnv.HTTP_PROXY, "http://127.0.0.1:7890", "user proxy env var reaches bash");
+  assert.equal(builtInToolEnv.PATH, "/usr/bin", "normal non-provider env stays intact");
+  assert.equal(builtInToolEnv.DEEPSEEK_API_KEY, undefined, "form-written provider key is scrubbed");
+  assert.equal(builtInToolEnv.deepseek_api_key, undefined, "mixed-case provider key is scrubbed");
+  assert.equal(builtInToolEnv.OPENAI_API_KEY, undefined, "host provider key is scrubbed");
+  assert.equal(builtInToolEnv.ANTHROPIC_API_KEY, undefined, "host anthropic provider key is scrubbed");
+  assert.equal(builtInToolEnv.FUTURE_GENERATED_PROVIDER_KEY, undefined, "launch-generated-only key is scrubbed");
+
+  // Gateway provider: scrubs both API key and base URL while keeping user env.
+  const builtinGatewayConfig = {
+    version: RUNTIME_CONFIG_VERSION,
+    runtime: "builtin" as const,
+    hostUserState: "forbidden" as const,
+    provider: { kind: "gateway" as const, providerId: "anthropic-compatible" as const, baseUrl: "https://gw.example/v1", apiKey: "sk-gw-secret" },
+    model: { kind: "custom" as const, name: "claude-custom" },
+    mode: { kind: "default" as const },
+    envVars: { TEAM_TOOL_TOKEN: "tok-team" },
+  };
+  const gwLaunchEnvVars = {
+    TEAM_TOOL_TOKEN: "tok-team",
+    ANTHROPIC_API_KEY: "sk-gw-secret",
+    ANTHROPIC_BASE_URL: "https://gw.example/v1",
+  };
+  const gwToolEnv = buildPiToolSpawnEnv({ PATH: "/usr/bin", ...gwLaunchEnvVars }, builtinGatewayConfig, gwLaunchEnvVars, false);
+  assert.equal(gwToolEnv.TEAM_TOOL_TOKEN, "tok-team");
+  assert.equal(gwToolEnv.ANTHROPIC_API_KEY, undefined);
+  assert.equal(gwToolEnv.ANTHROPIC_BASE_URL, undefined);
+
+  // Regular Pi (exposeLaunchEnvToTools !== false) preserves the full spawnEnv.
+  const regularPiToolEnv = buildPiToolSpawnEnv(spawnEnv, builtinPresetConfig, launchEnvVars, true);
+  assert.equal(regularPiToolEnv.DEEPSEEK_API_KEY, "sk-form-deepseek-secret");
+  assert.equal(regularPiToolEnv.DEEPSEEK_TOOL_API_KEY, "sk-user-tool-key");
+});
+
+test("#proj-runtime:#100: Built-in Pi bash tool sees user Advanced envVars but not form-written or host provider keys", { timeout: 20_000 }, async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "raft-builtin-bash-env-"));
+  const workingDirectory = path.join(root, "workspace");
+  mkdirSync(workingDirectory, { recursive: true });
+  const prevOpenAi = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "sk-host-openai-must-stay-hidden";
+  let session: AgentSession | undefined;
+  try {
+    session = await createPiAgentSessionForContext(
+      makeSpawnContext({
+        runtime: "builtin",
+        // Regression guard: machine defaults / legacy envVars column carrying
+        // PATH must never cause buildPiToolSpawnEnv to delete PATH from bash,
+        // and any provider key there must still be scrubbed.
+        envVars: {
+          PATH: "/machine/default:/usr/bin",
+          DEEPSEEK_API_KEY: "sk-legacy-col-must-stay-hidden",
+        },
+        runtimeConfig: {
+          version: RUNTIME_CONFIG_VERSION,
+          runtime: "builtin",
+          hostUserState: "forbidden",
+          provider: { kind: "preset", providerId: "deepseek", apiKey: "sk-form-deepseek-must-stay-hidden" },
+          model: { kind: "preset", id: "deepseek/deepseek-flash" },
+          mode: { kind: "default" },
+          envVars: {
+            DEEPSEEK_TOOL_API_KEY: "sk-user-advanced-tool-key",
+            CUSTOM_RUNTIME_FLAG: "enabled-42",
+          },
+        },
+      }, { workingDirectory, launchId: "launch-builtin-bash-env" }),
+      "builtin-bash-env-session",
+      {
+        agentDir: buildBuiltInAgentDir(workingDirectory),
+        sessionDir: buildBuiltInSessionDir(workingDirectory),
+        agentDirSource: "managed_builtin",
+        exposeLaunchEnvToTools: false,
+        isolateHostProviderEnv: true,
+      },
+    );
+
+    const bashTool = session.agent.state.tools.find((tool) => tool.name === "bash");
+    assert.ok(bashTool, "expected Built-in session to register bash tool");
+    const cmd = process.platform === "win32"
+      ? `Write-Output "TOOL=$env:DEEPSEEK_TOOL_API_KEY|FLAG=$env:CUSTOM_RUNTIME_FLAG|PROV=$env:DEEPSEEK_API_KEY|HOST=$env:OPENAI_API_KEY|HASPATH=$([bool]$env:PATH)"`
+      : `printf 'TOOL=%s|FLAG=%s|PROV=%s|HOST=%s|HASPATH=%s\n' "\${DEEPSEEK_TOOL_API_KEY:-}" "\${CUSTOM_RUNTIME_FLAG:-}" "\${DEEPSEEK_API_KEY:-}" "\${OPENAI_API_KEY:-}" "\${PATH:+1}"`;
+    const result = await bashTool.execute("call-env-check", { command: cmd });
+    const text = result.content
+      .filter((block): block is { type: "text"; text: string } => block.type === "text")
+      .map((block) => block.text)
+      .join("\n");
+    assert.equal(text.trim(), process.platform === "win32"
+      ? "TOOL=sk-user-advanced-tool-key|FLAG=enabled-42|PROV=|HOST=|HASPATH=True"
+      : "TOOL=sk-user-advanced-tool-key|FLAG=enabled-42|PROV=|HOST=|HASPATH=1");
+    assert.equal(text.includes("sk-form-deepseek-must-stay-hidden"), false, "provider API key must never reach bash");
+    assert.equal(text.includes("sk-legacy-col-must-stay-hidden"), false, "legacy-column provider API key must never reach bash");
+    assert.equal(text.includes("sk-host-openai-must-stay-hidden"), false, "host provider API key must never reach bash");
+  } finally {
+    session?.dispose();
+    restoreEnv("OPENAI_API_KEY", prevOpenAi);
+    rmSync(root, { recursive: true, force: true });
+  }
 });

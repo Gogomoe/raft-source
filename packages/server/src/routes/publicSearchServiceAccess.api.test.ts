@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { eq, sql } from "drizzle-orm";
 import type { Request, RequestHandler, Response } from "express";
+import { vi } from "vitest";
 import {
   PUBLIC_SERVER_FEATURE_FLAG_KEY,
   PUBLIC_SERVER_SEARCH_INDEX_FEATURE_FLAG_KEY,
@@ -98,7 +99,6 @@ test("public search service access: per-request keys, no anonymous fallback, sha
   await withEnv({ RAFT_LANDING_SERVICE_RATE_PER_MINUTE: "12", RAFT_LANDING_SERVICE_MAX_IN_FLIGHT: "4" }, async () => {
     const app = await openTestApp("pglite://", 0, {
       humanActivityMuteFlagDefaultEnabled: true,
-      onboardingOpenerFlagDefaultEnabled: false,
       ...testHarness(createMemoryPublicSearchBucketStore()),
     });
     const logged: string[] = [];
@@ -106,6 +106,10 @@ test("public search service access: per-request keys, no anonymous fallback, sha
     for (const name of Object.keys(originals) as (keyof typeof originals)[]) {
       console[name] = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); };
     }
+    // The service bucket is keyed by wall-clock minute; freeze Date (timers stay
+    // real) so the 13 counted requests share one window. Pinned 1ms before a
+    // minute boundary: a clock that still moved would split them and the 429 below would fail.
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2026, 0, 1, 12, 0, 59, 999) });
     try {
       await setFlag(PUBLIC_SERVER_FEATURE_FLAG_KEY, true);
       await setFlag(PUBLIC_SERVER_SEARCH_INDEX_FEATURE_FLAG_KEY, true);
@@ -178,6 +182,7 @@ test("public search service access: per-request keys, no anonymous fallback, sha
         assert.ok(!logged.some((line) => line.includes(secret)), `no log line carries ${secret.slice(0, 6)}…`);
       }
     } finally {
+      vi.useRealTimers();
       Object.assign(console, originals);
       await app.close();
     }
@@ -187,7 +192,6 @@ test("public search service access: per-request keys, no anonymous fallback, sha
 test("public search service access: without an injected bucket the app refuses service traffic rather than counting it per process", async () => {
   const app = await openTestApp("pglite://", 0, {
     humanActivityMuteFlagDefaultEnabled: true,
-    onboardingOpenerFlagDefaultEnabled: false,
     publicSearchKeySource: createUncheckedTestKeySource(),
   });
   try {
@@ -296,10 +300,15 @@ test("public search service access: the in-flight cap holds a slot until the res
   assert.equal((await send(access)).res.statusCode, 429, "…so the cap is still exactly one");
 
   // Two replicas, one shared store: the third request in the minute is refused whichever gate takes it.
+  // Pin `now` (matching publicSearchServiceBucket.realRedis.test.ts) because the bucket is keyed by
+  // wall-clock minute; on the real clock the 3 sequential 30ms sends can straddle a minute rollover
+  // and split across two windows (staging run 46111133611).
+  const fixedMidMinute = new Date("2026-01-01T00:00:30.000Z");
   const shared = createMemoryPublicSearchBucketStore();
   const gate = () => createPublicSearchAccess({
     anonymousLimiter: passThrough, verifyLimiter: passThrough, keySource: keysNow, bucketStore: shared,
     limits: readPublicSearchServiceLimits({ RAFT_LANDING_SERVICE_RATE_PER_MINUTE: "2" }),
+    now: () => fixedMidMinute,
   });
   const [replicaA, replicaB] = [gate(), gate()];
   const outcomes: number[] = [];
@@ -359,7 +368,6 @@ test("public search service access: invalid limits make only the service path un
   await withEnv({ RAFT_LANDING_SERVICE_RATE_PER_MINUTE: "0" }, async () => {
     const app = await openTestApp("pglite://", 0, {
       humanActivityMuteFlagDefaultEnabled: true,
-      onboardingOpenerFlagDefaultEnabled: false,
       ...testHarness(createMemoryPublicSearchBucketStore()),
     });
     try {
@@ -377,7 +385,7 @@ test("public search service access: invalid limits make only the service path un
 });
 
 test("public search index: bounded pages walk every searchable entry exactly once, and a closed switch reads nothing", async () => {
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false, skipAuthRateLimit: true });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, skipAuthRateLimit: true });
   try {
     await setFlag(PUBLIC_SERVER_FEATURE_FLAG_KEY, true);
     await setFlag(PUBLIC_SERVER_SEARCH_INDEX_FEATURE_FLAG_KEY, false);
@@ -422,7 +430,7 @@ function lpadHex(n: number) {
 }
 
 test("public search index: past 500 candidates with no entries it stops with a forward cursor, and the eligible server after them appears exactly once", async () => {
-  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, onboardingOpenerFlagDefaultEnabled: false, skipAuthRateLimit: true });
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, skipAuthRateLimit: true });
   try {
     const db = getDb();
     await setFlag(PUBLIC_SERVER_FEATURE_FLAG_KEY, true);

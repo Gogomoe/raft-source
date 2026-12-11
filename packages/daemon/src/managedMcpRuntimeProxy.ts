@@ -9,12 +9,17 @@ import {
   writeFileSync,
 } from "node:fs";
 import http from "node:http";
+import { fetchWithRunnerCredential } from "./runnerCredentialRenewal";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import {
+  formatManagedMcpAccountChangeNotice,
+  formatManagedMcpAccountLabel,
+  type ManagedMcpAgentAccount,
   type ManagedMcpCallRequest,
   type ManagedMcpCallResult,
   type ManagedMcpRuntimeSnapshot,
+  type ManagedMcpRuntimeTool,
 } from "@botiverse/raft-shared";
 import { applyLoopbackNoProxyEnv } from "./loopbackNoProxy";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -25,6 +30,17 @@ import {
   type CallToolResult,
 } from "@modelcontextprotocol/sdk/types.js";
 import { logger } from "./logger";
+import { CONTINUATION_ANSWER_TOOL_NAME } from "@botiverse/raft-shared/src/continuations/index";
+import {
+  callContinuationAnswerTool,
+  continuationAnswerToolDefinition,
+  type ContinuationAnswerRunner,
+} from "./continuationAnswerTool";
+import { managedMcpRefusalGuidance } from "./managedMcpRefusal";
+import {
+  confirmRuntimeTurnOrigin,
+  type RuntimeTurnOriginReader,
+} from "./runtimeTurnOrigin";
 
 const HOST = "127.0.0.1";
 const MAX_REQUEST_BYTES = 1024 * 1024;
@@ -41,9 +57,24 @@ type ManagedMcpDiscoveryUnavailableReason =
 type Registration = {
   agentId: string;
   launchId: string | null;
+  /**
+   * The process this registration was created for, and that process's turn-origin getter. A call
+   * carries an origin only when the getter's snapshot names this same process instance -- never an
+   * agent-wide or "most recent" value (task #21, @peng).
+   */
+  processInstanceId?: string | null;
+  readTurnOrigin?: RuntimeTurnOriginReader;
   snapshot: ManagedMcpRuntimeSnapshot;
   loadSnapshot?: () => Promise<ManagedMcpRuntimeSnapshot>;
   callTool: (request: ManagedMcpCallRequest) => Promise<ManagedMcpCallResult>;
+  /**
+   * The launch offers the daemon-local `answer_continuation` tool
+   * (continuationAnswerTool.ts): who answers, with which `raft` and which
+   * environment, captured when the launch registered. Absent: the tool is
+   * neither listed nor callable. Every other tool comes from the Server's
+   * catalog and is forwarded to it; this one never is.
+   */
+  continuationRunner?: ContinuationAnswerRunner;
 };
 
 type ProxyState = {
@@ -52,6 +83,76 @@ type ProxyState = {
 };
 
 const registrations = new Map<string, Registration>();
+/** Each registration's answer_continuation calls in flight, by JSON-RPC request id (for `notifications/cancelled`). */
+const inFlightAnswers = new WeakMap<Registration, Map<string, AbortController>>();
+/** Last observed account per App for each registration (RFC 087 §8, O5: surface mid-session fallback). */
+const lastAccountByRegistration = new WeakMap<Registration, Map<string, ManagedMcpAgentAccount>>();
+
+const RAFT_APPS_RESERVED_ID = "7a17a995-0000-4000-8000-000000000000";
+
+function lastAccountsOf(
+  registration: Registration,
+  options: { seedMissing?: boolean; syncFromSnapshot?: boolean } = {},
+): Map<string, ManagedMcpAgentAccount> {
+  let map = lastAccountByRegistration.get(registration);
+  if (!map) {
+    map = new Map();
+    lastAccountByRegistration.set(registration, map);
+  }
+  if (options.seedMissing || options.syncFromSnapshot) {
+    for (const app of registration.snapshot.apps ?? []) {
+      if (!app.account) continue;
+      if (options.syncFromSnapshot || !map.has(app.mcpServerId)) {
+        map.set(app.mcpServerId, app.account);
+      }
+    }
+  }
+  return map;
+}
+
+function accountDescriptionSuffix(account: ManagedMcpAgentAccount | null | undefined): string {
+  // Shared is the default; only mark personal accounts in tool descriptions (Sage AX).
+  if (!account || account.kind !== "personal") return "";
+  return ` (${formatManagedMcpAccountLabel(account)})`;
+}
+
+function resolveAccountTarget(
+  snapshot: ManagedMcpRuntimeSnapshot,
+  tool: Pick<ManagedMcpRuntimeTool, "mcpServerId" | "serverName">,
+  args: Record<string, unknown> | undefined,
+): { trackingKey: string; serverName: string } {
+  if (tool.mcpServerId !== RAFT_APPS_RESERVED_ID) {
+    const matched = snapshot.apps?.find((app) => app.mcpServerId === tool.mcpServerId);
+    return { trackingKey: tool.mcpServerId, serverName: matched?.serverName ?? tool.serverName };
+  }
+  const rawApp = typeof args?.app === "string" ? args.app.trim() : "";
+  if (!rawApp) return { trackingKey: tool.mcpServerId, serverName: tool.serverName };
+  const matched = snapshot.apps?.find((app) => app.mcpServerId === rawApp || app.serverName === rawApp);
+  return { trackingKey: matched?.mcpServerId ?? rawApp, serverName: matched?.serverName ?? rawApp };
+}
+
+function inFlightAnswersOf(registration: Registration): Map<string, AbortController> {
+  let inFlight = inFlightAnswers.get(registration);
+  if (!inFlight) {
+    inFlight = new Map();
+    inFlightAnswers.set(registration, inFlight);
+  }
+  return inFlight;
+}
+
+/** A `notifications/cancelled` in this POST's body (one message or a batch) aborts the answer call it names. */
+function cancelAnswersNamedIn(registration: Registration, body: unknown): void {
+  const inFlight = inFlightAnswers.get(registration);
+  if (!inFlight || inFlight.size === 0) return;
+  for (const message of Array.isArray(body) ? body : [body]) {
+    if (!message || typeof message !== "object") continue;
+    const { method, params } = message as { method?: unknown; params?: { requestId?: unknown } };
+    if (method !== "notifications/cancelled") continue;
+    const requestId = params?.requestId;
+    if (typeof requestId !== "string" && typeof requestId !== "number") continue;
+    inFlight.get(String(requestId))?.abort();
+  }
+}
 const launchCleanups = new Map<string, Set<() => void>>();
 let proxyState: ProxyState | null = null;
 let proxyStart: Promise<ProxyState> | null = null;
@@ -203,10 +304,9 @@ export function installManagedMcpRuntimeJsonOverlay(input: {
   state.layers.set(layerId, { id: layerId, apply: input.apply });
   const rendered = renderJsonConfig(input.filePath, state);
   mkdirSync(path.dirname(input.filePath), { recursive: true });
-  writeFileSync(input.filePath, rendered, {
-    encoding: "utf8",
-    mode: state.originalMode ?? 0o600,
-  });
+  // `mode` only applies to a new file: narrow a user's 0644 file before it holds the token.
+  if (existsSync(input.filePath)) chmodSync(input.filePath, 0o600);
+  writeFileSync(input.filePath, rendered, { encoding: "utf8", mode: 0o600 });
   state.lastWritten = rendered;
 
   registerLaunchCleanup(input, () => {
@@ -220,10 +320,7 @@ export function installManagedMcpRuntimeJsonOverlay(input: {
     state.layers.delete(layerId);
     if (state.layers.size > 0) {
       const next = renderJsonConfig(input.filePath, state);
-      writeFileSync(input.filePath, next, {
-        encoding: "utf8",
-        mode: state.originalMode ?? 0o600,
-      });
+      writeFileSync(input.filePath, next, { encoding: "utf8", mode: 0o600 });
       state.lastWritten = next;
       return;
     }
@@ -261,10 +358,12 @@ async function requestAgentApi<T>(input: {
   path: string;
   body?: unknown;
 }): Promise<T> {
-  const response = await fetch(new URL(input.path, input.serverUrl), {
+  // #wg-rbac:#27: the launch's runner key as renewed; a 401
+  // agent_credential_expired renews it and sends once more.
+  const response = await fetchWithRunnerCredential(input.token, (token) => fetch(new URL(input.path, input.serverUrl), {
     method: input.body === undefined ? "GET" : "POST",
     headers: {
-      Authorization: `Bearer ${input.token}`,
+      Authorization: `Bearer ${token}`,
       "X-Slock-Agent-Active-Capabilities": "mcp",
       ...(input.body === undefined
         ? {}
@@ -272,19 +371,29 @@ async function requestAgentApi<T>(input: {
     },
     ...(input.body === undefined ? {} : { body: JSON.stringify(input.body) }),
     signal: AbortSignal.timeout(25_000),
-  });
+  }));
   const payload = (await response.json().catch(() => null)) as
     | T
-    | { error?: unknown; code?: unknown }
+    | { error?: unknown; code?: unknown; connectionRequested?: unknown; membersCanConnect?: unknown; suggestedNextAction?: unknown }
     | null;
   if (!response.ok) {
-    const detail =
+    // The Server's own sentence plus what happens next. Previously this surfaced only
+    // `HTTP 409 (some_code)`, which tells the model nothing it can act on.
+    const code =
       typeof (payload as { code?: unknown } | null)?.code === "string"
-        ? ` (${(payload as { code: string }).code})`
-        : "";
-    throw new Error(
-      `Raft MCP gateway request failed: HTTP ${response.status}${detail}`,
-    );
+        ? (payload as { code: string }).code
+        : null;
+    const message =
+      typeof (payload as { error?: unknown } | null)?.error === "string"
+        ? (payload as { error: string }).error
+        : `Raft MCP gateway request failed: HTTP ${response.status}`;
+    const connectionRequested =
+      (payload as { connectionRequested?: unknown } | null)?.connectionRequested === true;
+    const membersCanConnect =
+      (payload as { membersCanConnect?: unknown } | null)?.membersCanConnect === true;
+    const agentWorded =
+      typeof (payload as { suggestedNextAction?: unknown } | null)?.suggestedNextAction === "string";
+    throw new Error(managedMcpRefusalGuidance({ message, code, connectionRequested, membersCanConnect, agentWorded }));
   }
   return payload as T;
 }
@@ -336,20 +445,73 @@ function createMcpServer(registration: Registration): Server {
     { capabilities: { tools: {} } },
   );
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const nativeTools = await loadNativeTools(registration);
+    let nativeTools: Awaited<ReturnType<typeof loadNativeTools>>;
+    try {
+      nativeTools = await loadNativeTools(registration);
+    } catch (error) {
+      // Without the answer tool a failed catalog reload fails the list, as before.
+      if (!registration.continuationRunner) throw error;
+      // The answer tool is the daemon's own and needs nothing from the Server:
+      // it stays listed while the catalog cannot be read (the runtime was told
+      // to use it, RAFT_CONTINUATION_TOOL), and the catalog tools come back at
+      // the next list.
+      logger.warn(
+        `[Agent ${registration.agentId}] Managed MCP catalog reload failed; listing only ${CONTINUATION_ANSWER_TOOL_NAME} [reason=catalog_reload_failed${managedMcpDiscoveryFailureDetail(error)}]`,
+      );
+      nativeTools = [];
+    }
+    const appById = new Map((registration.snapshot.apps ?? []).map((app) => [app.mcpServerId, app]));
+    // Sync the model-visible baseline to what tools/list just reported (RFC 087 §8, O5).
+    lastAccountsOf(registration, { syncFromSnapshot: true });
     return {
-      tools: nativeTools.map(({ nativeName, tool }) => ({
-        name: nativeName,
-        ...(tool.title ? { title: tool.title } : {}),
-        description: tool.description
-          ? `${tool.description}\n\nManaged MCP source: ${tool.serverName} / ${tool.toolName}.`
-          : `Call ${tool.toolName} on ${tool.serverName}.`,
-        inputSchema: tool.inputSchema,
-        ...(tool.annotations ? { annotations: tool.annotations } : {}),
-      })),
+      tools: [
+        ...nativeTools.map(({ nativeName, tool }) => {
+          const accountSuffix = accountDescriptionSuffix(appById.get(tool.mcpServerId)?.account);
+          return {
+            name: nativeName,
+            ...(tool.title ? { title: tool.title } : {}),
+            description: tool.description
+              ? `${tool.description}\n\nManaged MCP source: ${tool.serverName} / ${tool.toolName}${accountSuffix}.`
+              : `Call ${tool.toolName} on ${tool.serverName}${accountSuffix}.`,
+            inputSchema: tool.inputSchema,
+            ...(tool.annotations ? { annotations: tool.annotations } : {}),
+          };
+        }),
+        // Daemon-local, unprefixed: a catalog tool is always `r<sha8>_...`, so the names cannot meet.
+        ...(registration.continuationRunner ? [continuationAnswerToolDefinition()] : []),
+      ],
     };
   });
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    // Read the turn origin FIRST, before any await: this is the turn the runtime issued the call in.
+    // It is re-confirmed just before forwarding, so a turn that ends during the snapshot reload
+    // sends the call without an origin instead of with the next turn's.
+    const capturedOrigin = registration.readTurnOrigin?.() ?? null;
+    // The answer tool runs here, in the daemon, as this registration's launch; it never reaches the Server.
+    if (request.params.name === CONTINUATION_ANSWER_TOOL_NAME) {
+      if (!registration.continuationRunner) {
+        return toolError(new Error(`Managed MCP tool ${CONTINUATION_ANSWER_TOOL_NAME} is not available to this Agent; answer in a shell with cont <id> <choice>`));
+      }
+      // Cancelled (an interrupted turn): the child is stopped, so a replay
+      // cannot send a message after the agent stopped waiting for it. The
+      // handler's signal aborts when this request's connection closes or its
+      // own transport is closed; a `notifications/cancelled` arrives as a
+      // separate POST in this stateless proxy, so it is matched here by
+      // request id (inFlightAnswers).
+      const controller = new AbortController();
+      const abort = (): void => controller.abort();
+      if (extra.signal.aborted) abort();
+      else extra.signal.addEventListener("abort", abort, { once: true });
+      const inFlight = inFlightAnswersOf(registration);
+      const requestKey = String(extra.requestId);
+      inFlight.set(requestKey, controller);
+      try {
+        return await callContinuationAnswerTool(registration.continuationRunner, request.params.arguments, { signal: controller.signal });
+      } finally {
+        extra.signal.removeEventListener("abort", abort);
+        if (inFlight.get(requestKey) === controller) inFlight.delete(requestKey);
+      }
+    }
     try {
       const nativeTools = await loadNativeTools(registration);
       const tool = nativeTools.find(
@@ -362,14 +524,46 @@ function createMcpServer(registration: Registration): Server {
           ),
         );
       }
+      const origin = confirmRuntimeTurnOrigin({
+        read: registration.readTurnOrigin,
+        captured: capturedOrigin,
+        expectedProcessInstanceId: registration.processInstanceId,
+      });
+      const trackedAccounts = lastAccountsOf(registration);
+      const target = resolveAccountTarget(registration.snapshot, tool, request.params.arguments);
       const result = await registration.callTool({
         mcpServerId: tool.mcpServerId,
         toolName: tool.toolName,
         arguments: request.params.arguments ?? {},
         expectedConfigVersion: tool.configVersion,
         expectedAssignmentVersion: tool.assignmentVersion,
+        ...(origin ? { origin } : {}),
       });
-      return result as CallToolResult;
+      if (!result.account) return result as CallToolResult;
+      const previousAccount = trackedAccounts.get(target.trackingKey);
+      const nextAccount: ManagedMcpAgentAccount = result.account.kind === "personal" && previousAccount?.kind === "personal" && previousAccount.authorizedBy
+        ? previousAccount
+        : { kind: result.account.kind };
+      trackedAccounts.set(target.trackingKey, nextAccount);
+      const content = previousAccount && previousAccount.kind !== result.account.kind
+        ? [
+            ...result.content,
+            {
+              type: "text" as const,
+              text: formatManagedMcpAccountChangeNotice({
+                serverName: target.serverName,
+                previous: previousAccount,
+                currentKind: result.account.kind,
+              }),
+            },
+          ]
+        : result.content;
+      return {
+        content,
+        isError: result.isError,
+        ...(result.structuredContent ? { structuredContent: result.structuredContent } : {}),
+        _meta: { raftAccount: result.account },
+      } as CallToolResult;
     } catch (error) {
       return toolError(error);
     }
@@ -383,9 +577,13 @@ async function handleRequest(
 ): Promise<void> {
   const pathname = new URL(request.url ?? "/", "http://managed-mcp.local")
     .pathname;
+  // The token is in the path, or (runtimes that read it from their own
+  // environment, so it never sits in a process's arguments) a bearer header.
   const token = pathname.startsWith("/mcp/")
     ? pathname.slice("/mcp/".length)
-    : "";
+    : pathname === "/mcp"
+      ? bearerToken(request.headers.authorization)
+      : "";
   const registration = registrations.get(token);
   if (!registration) {
     response.writeHead(404, { "content-type": "application/json" });
@@ -403,6 +601,12 @@ async function handleRequest(
   try {
     const body =
       request.method === "POST" ? await readJsonBody(request) : undefined;
+    cancelAnswersNamedIn(registration, body);
+    // The client went away before its answer (an interrupted turn aborting its
+    // fetch): closing the transport aborts this request's handler signal.
+    response.once("close", () => {
+      if (!response.writableFinished) void transport.close().catch(() => undefined);
+    });
     await server.connect(transport);
     await transport.handleRequest(request, response, body);
   } catch (error) {
@@ -458,19 +662,42 @@ async function ensureProxy(): Promise<ProxyState> {
   }
 }
 
+function bearerToken(header: string | undefined): string {
+  const match = /^Bearer\s+(\S+)$/i.exec(header ?? "");
+  return match ? match[1] : "";
+}
+
+/**
+ * A launch's managed MCP endpoint. `url` carries the token in its path, for
+ * runtimes that read it from a 0600 file or their own environment;
+ * `endpointUrl` + `token` (sent as `Authorization: Bearer`) is for config that
+ * would otherwise put the URL in a process's arguments, which other OS users
+ * can read.
+ */
+export interface ManagedMcpRuntimeEndpoint {
+  name: string;
+  url: string;
+  endpointUrl: string;
+  token: string;
+}
+
 export async function registerManagedMcpRuntimeProxy(
   input: Registration,
-): Promise<{ name: string; url: string }> {
+): Promise<ManagedMcpRuntimeEndpoint> {
   applyLoopbackNoProxyEnv(process.env);
   const state = await ensureProxy();
   const token = randomBytes(32).toString("base64url");
   registrations.set(token, input);
+  // Seed baseline from the initial snapshot before any tools/call reload can overwrite registration.snapshot.
+  lastAccountsOf(input, { seedMissing: true });
   const serverNameSuffix = token.replace(/[^a-zA-Z0-9]/g, "").slice(0, 6);
   return {
     // Alphanumeric and launch-unique keeps every supported runtime's config
     // grammar happy and cannot collide with a user's existing MCP server key.
     name: `${MANAGED_MCP_RUNTIME_SERVER_NAME_PREFIX}${serverNameSuffix}`,
     url: `${state.baseUrl}/mcp/${token}`,
+    endpointUrl: `${state.baseUrl}/mcp`,
+    token,
   };
 }
 
@@ -512,10 +739,23 @@ export function unregisterManagedMcpRuntimeProxiesForAgent(agentId: string): num
 export async function prepareManagedMcpRuntimeProxy(input: {
   agentId: string;
   launchId?: string | null;
+  processInstanceId?: string | null;
+  readTurnOrigin?: RuntimeTurnOriginReader;
   serverUrl?: string | null;
   agentCredentialKey?: string | null;
   onWarning?: (message: string) => void;
-}): Promise<{ name: string; url: string } | null> {
+  /**
+   * The launch's runner for the daemon-local answer tool
+   * (continuationAnswerRunnerForLaunch), or absent when it does not offer it.
+   */
+  continuationRunner?: ContinuationAnswerRunner | null;
+  /**
+   * Decides from the discovered snapshot whether this launch attaches the
+   * server at all. Refused: nothing is registered and no token is minted.
+   * Omitted: always attached (an empty catalog included).
+   */
+  admit?: (snapshot: ManagedMcpRuntimeSnapshot) => boolean | Promise<boolean>;
+}): Promise<ManagedMcpRuntimeEndpoint | null> {
   if (!input.serverUrl) {
     emitManagedMcpDiscoveryWarning(input, "missing_server_url");
     return null;
@@ -534,9 +774,13 @@ export async function prepareManagedMcpRuntimeProxy(input: {
       emitManagedMcpDiscoveryWarning(input, "unsupported_catalog_version");
       return null;
     }
+    if (input.admit && !(await input.admit(snapshot))) return null;
     return await registerManagedMcpRuntimeProxy({
       agentId: input.agentId,
       launchId: input.launchId ?? null,
+      processInstanceId: input.processInstanceId ?? null,
+      ...(input.readTurnOrigin ? { readTurnOrigin: input.readTurnOrigin } : {}),
+      ...(input.continuationRunner ? { continuationRunner: input.continuationRunner } : {}),
       snapshot,
       loadSnapshot: () =>
         requestAgentApi<ManagedMcpRuntimeSnapshot>({

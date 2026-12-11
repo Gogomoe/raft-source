@@ -1,6 +1,7 @@
 import { composerGeneratedPinyin } from "../generated/composerPinyinData";
 
-const COMPOSER_SUGGESTION_MAX_RESULTS = 30;
+export const COMPOSER_SUGGESTION_MAX_RESULTS = 30;
+const MAX_PREPARED_FIELD_CACHE_SIZE = 4096;
 
 export interface ComposerSuggestionSearchField {
   raw: string;
@@ -11,6 +12,13 @@ export interface ComposerSuggestionSearchEntry<T> {
   index: number;
   suggestion: T;
   fields: ComposerSuggestionSearchField[];
+  /**
+   * Ranked within a match band, lowest first (absent is 0; see `matchBand`): among the strong
+   * matches a lower tier comes first, but an exact name always leads and a loose fuzzy match
+   * always trails. (Global search no longer sets it: the server ranks channels and people by
+   * their status, docs/contracts/web-search.md.)
+   */
+  tier?: number;
 }
 
 interface ComposerSuggestionScore {
@@ -43,9 +51,9 @@ export function rankComposerSuggestions<T>(query: string, entries: ComposerSugge
   return entries
     .map((entry) => {
       const score = minScore(entry.fields.map((field) => scoreComposerSuggestionField(field, queryKey)));
-      return score ? { index: entry.index, suggestion: entry.suggestion, score } : null;
+      return score ? { index: entry.index, tier: entry.tier ?? 0, suggestion: entry.suggestion, score } : null;
     })
-    .filter((entry): entry is { index: number; suggestion: T; score: ComposerSuggestionScore } => entry != null)
+    .filter((entry): entry is { index: number; tier: number; suggestion: T; score: ComposerSuggestionScore } => entry != null)
     .sort((a, b) => compareRankedSuggestion(a, b))
     .slice(0, COMPOSER_SUGGESTION_MAX_RESULTS)
     .map((entry) => entry.suggestion);
@@ -68,10 +76,12 @@ export function rankBasicComposerSuggestions<T>(query: string, entries: Composer
         .filter((match): match is { rank: number; fieldPriority: number; position: number } => match != null)
         .sort((a, b) => a.rank - b.rank || a.fieldPriority - b.fieldPriority || a.position - b.position);
       const score = matches[0];
-      return score ? { index: entry.index, suggestion: entry.suggestion, score } : null;
+      return score ? { index: entry.index, tier: entry.tier ?? 0, suggestion: entry.suggestion, score } : null;
     })
-    .filter((entry): entry is { index: number; suggestion: T; score: { rank: number; fieldPriority: number; position: number } } => entry != null)
-    .sort((a, b) => a.score.rank - b.score.rank
+    .filter((entry): entry is { index: number; tier: number; suggestion: T; score: { rank: number; fieldPriority: number; position: number } } => entry != null)
+    .sort((a, b) => matchBand(a.score.rank) - matchBand(b.score.rank)
+      || a.tier - b.tier
+      || a.score.rank - b.score.rank
       || a.score.fieldPriority - b.score.fieldPriority
       || a.score.position - b.score.position
       || a.index - b.index)
@@ -153,16 +163,48 @@ function buildComposerSuggestionQueryKey(query: string): ComposerSuggestionQuery
   };
 }
 
+interface PreparedComposerSearchField {
+  rawLowercase: string;
+  normalized: ComposerNormalizedSearchText;
+  pinyinFull: string;
+  pinyinInitials: string;
+  isEmpty: boolean;
+}
+
+const preparedFieldCache = new Map<string, PreparedComposerSearchField>();
+
+function prepareComposerSearchField(raw: string): PreparedComposerSearchField {
+  const cached = preparedFieldCache.get(raw);
+  if (cached) return cached;
+
+  const rawLowercase = raw.toLowerCase();
+  const normalized = normalizeComposerSearchText(raw);
+  const pinyinFull = toComposerPinyinFull(raw);
+  const pinyinInitials = toComposerPinyinInitials(raw);
+  const prepared: PreparedComposerSearchField = {
+    rawLowercase,
+    normalized,
+    pinyinFull,
+    pinyinInitials,
+    isEmpty: !normalized.compact && !pinyinFull && !pinyinInitials,
+  };
+
+  if (preparedFieldCache.size >= MAX_PREPARED_FIELD_CACHE_SIZE) {
+    const oldestKey = preparedFieldCache.keys().next().value;
+    if (oldestKey !== undefined) preparedFieldCache.delete(oldestKey);
+  }
+  preparedFieldCache.set(raw, prepared);
+  return prepared;
+}
+
 function scoreComposerSuggestionField(
   field: ComposerSuggestionSearchField,
   query: ComposerSuggestionQueryKey,
 ): ComposerSuggestionScore | null {
-  const rawLowercase = field.raw.toLowerCase();
-  const normalized = normalizeComposerSearchText(field.raw);
-  const pinyinFull = toComposerPinyinFull(field.raw);
-  const pinyinInitials = toComposerPinyinInitials(field.raw);
+  if (!field.raw) return null;
+  const { rawLowercase, normalized, pinyinFull, pinyinInitials, isEmpty } = prepareComposerSearchField(field.raw);
 
-  if (!normalized.compact && !pinyinFull && !pinyinInitials) return null;
+  if (isEmpty) return null;
 
   return exactScore(field, query, normalized, pinyinFull)
     ?? prefixScore(field, query, normalized)
@@ -296,11 +338,23 @@ function boundedSubsequenceScore(candidate: string, query: string): ComposerSugg
   return gap > allowedGap ? null : { rank: 6, fieldPriority: 0, position: first, gap };
 }
 
+/**
+ * How much a tier may outrank match quality: an exact name always comes first, then the strong
+ * matches (prefix, word starts, substrings: ranks 1-5) by tier, then the loose fuzzy ones (6-7).
+ * So an archived channel or one you haven't joined still wins on its exact name (Enter goes to it,
+ * and the cap never drops it), and never loses to a loose match elsewhere.
+ */
+function matchBand(rank: number): number {
+  return rank === 0 ? 0 : rank <= 5 ? 1 : 2;
+}
+
 function compareRankedSuggestion<T>(
-  a: { index: number; score: ComposerSuggestionScore; suggestion: T },
-  b: { index: number; score: ComposerSuggestionScore; suggestion: T },
+  a: { index: number; tier: number; score: ComposerSuggestionScore; suggestion: T },
+  b: { index: number; tier: number; score: ComposerSuggestionScore; suggestion: T },
 ): number {
-  return a.score.rank - b.score.rank
+  return matchBand(a.score.rank) - matchBand(b.score.rank)
+    || a.tier - b.tier
+    || a.score.rank - b.score.rank
     || a.score.fieldPriority - b.score.fieldPriority
     || a.score.position - b.score.position
     || a.score.gap - b.score.gap
@@ -327,7 +381,7 @@ function isComposerSearchTokenChar(char: string): boolean {
 }
 
 function isLetterOrDigit(char: string): boolean {
-  return /^\p{L}$|^\p{N}$/u.test(char);
+  return isAsciiLetterOrDigit(char) || /^\p{L}$|^\p{N}$/u.test(char);
 }
 
 function isAsciiLetterOrDigit(char: string): boolean {

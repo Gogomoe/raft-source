@@ -46,17 +46,7 @@ const REMOVED_CAPABILITIES = [
 // route, the way permission-matrix and channel.md were: the retired name is the
 // marker, not the whole defect (Cat, 2026-09-23).
 const PENDING_REMOVAL: Record<string, readonly string[]> = {
-  // manageChannels left this page in this commit; the other two still stand.
-  "agent-knowledge/permission-matrix.md": ["manageAgents", "manageMachines"],
   "agent-knowledge/action-cards.md": ["manageServer"],
-  "agent-knowledge/server-management.md": ["manageServer", "manageMembers"],
-  "agent-knowledge/server.md": ["manageServer"],
-  "agent-knowledge/what-slock-doesnt-have.md": ["manageServer"],
-  "agent-knowledge/agent.md": ["manageAgents"],
-  "agent-knowledge/agent-profile.md": ["manageAgents"],
-  "agent-knowledge/server-role.md": ["manageAgents", "manageMachines"],
-  "agent-knowledge/computer.md": ["manageMachines"],
-  "agent-knowledge/membership.md": ["manageMembers"],
 };
 
 async function manualPages(): Promise<string[]> {
@@ -76,7 +66,8 @@ test("the permission model still has none of the five, and channel authority is 
 
   // Creating is a member capability; editing and archiving are channel-admin
   // capabilities; visibility, deletion and federation are neither.
-  assert.equal(hasServerCapability("member", "createChannels"), true);
+  assert.equal(hasServerCapability("member", "createPublicChannels"), true);
+  assert.equal(hasServerCapability("member", "createPrivateChannels"), true);
   for (const capability of ["editChannelMetadata", "archiveChannels"] as const) {
     assert.ok((CHANNEL_ADMIN_CAPABILITIES as readonly string[]).includes(capability));
     assert.equal(hasServerCapability("member", capability), false);
@@ -139,6 +130,7 @@ test("server-role.md does not present channel management as one admin-only gate"
   assert.ok(doc, "the topic must resolve");
   const line = doc.content.split("\n").find((l) => l.startsWith("- Channel management"));
   assert.ok(line, "the composition bullet must exist");
-  assert.match(line, /createChannels/, "the member half must be named");
+  assert.match(line, /createPublicChannels/, "the member half must be named");
+  assert.match(line, /createPrivateChannels/, "the member half must be named");
   assert.match(line, /channel-admin role/i, "the channel-admin path must be named");
 });
